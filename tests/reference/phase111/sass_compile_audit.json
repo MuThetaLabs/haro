@@ -1,0 +1,46 @@
+{
+  "compile_only": true,
+  "gpu_calls": 0,
+  "weights_hashed": false,
+  "binaries_hashed": false,
+  "caches_hashed": false,
+  "kernel": "haro_prefetch_111",
+  "arches": [
+    {
+      "sm": 75,
+      "registers": 16,
+      "stack": 0,
+      "spill_stores": 0,
+      "spill_loads": 0,
+      "LDL": 0,
+      "STL": 0
+    },
+    {
+      "sm": 86,
+      "registers": 18,
+      "stack": 0,
+      "spill_stores": 0,
+      "spill_loads": 0,
+      "LDL": 0,
+      "STL": 0
+    },
+    {
+      "sm": 89,
+      "registers": 18,
+      "stack": 0,
+      "spill_stores": 0,
+      "spill_loads": 0,
+      "LDL": 0,
+      "STL": 0
+    },
+    {
+      "sm": 120,
+      "registers": 26,
+      "stack": 0,
+      "spill_stores": 0,
+      "spill_loads": 0,
+      "LDL": 0,
+      "STL": 0
+    }
+  ]
+}

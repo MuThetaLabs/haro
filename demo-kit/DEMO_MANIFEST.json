@@ -1,0 +1,184 @@
+{
+  "schema": "haro-demo-kit-manifest/1.0",
+  "kit_id": "haro-v09-omni-demo-kit-r3",
+  "release_name": "Haro v0.9 Omni Demo Kit",
+  "license": "Apache-2.0",
+  "engine_release": "haro-v0.9",
+  "drafter_credit": "DFlash2 (df2) drafter weights",
+  "runtime_credit": "Haro Engine speculative-verification, CoW swarm, Splat-KV, and Metal runtime kernels",
+  "audio_behavior": "Fail-closed HTTP 503 (0.0 MiB VRAM leak) until an audio companion shard is loaded",
+  "cross_machine_parity": {
+    "cmake_feature_flags_identical": "19/19",
+    "cuda_functions_compiled": 3957,
+    "local_spills_sm89": 0,
+    "local_spills_sm86": 0
+  },
+  "max_tokens": 131072,
+  "repeat": 1,
+  "seed": 0,
+  "weights_hashed": false,
+  "binaries_hashed": false,
+  "caches_hashed": false,
+  "launchers": {
+    "windows_sm89_80w": {
+      "script": "start_demo_windows_sm89_80w.ps1",
+      "guard_module": "PowerGuard.ps1",
+      "env_bin_override": "HARO_WINDOWS_BIN",
+      "default_bin_ref": "haro-v09-r7f2-rc1-sm89-80w/bin/haro-server.exe",
+      "overlay": "kv5_ldlq (qwen4_mih42_kv5_ldlq_16gb_bf16.mih)",
+      "power_cap_mw_exact": 80000,
+      "temp_max_c": 83.0,
+      "battery_status_ac_required": 2,
+      "battery_missing_fail_closed": true,
+      "host_kv_coda": "on",
+      "default_splat_reserve_mib": 256,
+      "default_cow_shared_attn": 0,
+      "vision": "Native BF16 ON",
+      "url": "http://127.0.0.1:8080/#omni",
+      "max_tokens": 131072,
+      "seed": 0,
+      "repeat": 1
+    },
+    "linux_sm86_250w": {
+      "script": "start_demo_linux_sm86_250w.sh",
+      "guard_module": "guard_linux.sh",
+      "env_bin_override": "HARO_LINUX_BIN",
+      "default_bin_ref": "/home/mutheta/inference/build-haro-v13-r7f2-rc1-sm86/bin/haro-server",
+      "overlay": "kv6_ldlq (qwen4_mih42_kv6_ldlq_24gb_bf16.mih)",
+      "power_cap_mw_exact": 250000,
+      "temp_max_c": 83.0,
+      "default_splat_reserve_mib": 512,
+      "default_cow_shared_attn": 0,
+      "vision": "Native BF16 ON",
+      "max_tokens": 131072,
+      "seed": 0,
+      "repeat": 1
+    },
+    "macos_m4_16gb": {
+      "script": "start_demo_macos_m4_16gb.sh",
+      "env_bin_override": "HARO_MAC_BIN",
+      "default_bin_ref": "haro-metal/bin/haro-server",
+      "overlay": "qwen4_mih41_daily_bf16.mih",
+      "swapouts_baseline_required": 0,
+      "swapouts_delta_required": 0,
+      "sw_d_guard": 0,
+      "vision": "Native BF16 ON",
+      "max_tokens": 131072,
+      "seed": 0,
+      "repeat": 1
+    }
+  },
+  "haro_v09_live_receipts": {
+    "home_vm_rtx3090_250w_sm86": {
+      "64k_tok_s": 169.08,
+      "200k_tok_s": 166.52,
+      "retention_64k_to_200k_pct": 98.49,
+      "direct_vram_chunks": 610,
+      "direct_vram_mib": 1220,
+      "host_chunks": 0,
+      "vision": "PASS 4/4",
+      "audio_503_vram_delta_mib": 0.0
+    },
+    "laptop_rtx4090_80w_sm89": {
+      "flags": "--haro-splat-vram-reserve-mib 256 --host-kv-coda on",
+      "64k_tok_s": 97.23,
+      "128k_tok_s": 97.48,
+      "256k_tok_s": 93.09,
+      "swap_outs": 0.0,
+      "vision": "PASS 4/4"
+    },
+    "apple_m4_16gb_uma": {
+      "swapouts": 0,
+      "ruler_13task_mean_pct": 77.08,
+      "ruler_32k_pct": 84.62,
+      "ruler_64k_pct": 83.65,
+      "ruler_128k_pct": 82.69,
+      "vision": "PASS 4/4"
+    }
+  },
+  "public_benchmarks": {
+    "math500_full_500": {
+      "rtx3090_250w_kv6_ldlq": {
+        "bpw": 2.833,
+        "latex_equiv_pct": 88.8,
+        "vision": "PASS 4/4"
+      },
+      "laptop_rtx4090_80w_kv5_ldlq": {
+        "bpw": 2.625,
+        "latex_equiv_pct": 87.4,
+        "vision": "PASS 4/4"
+      }
+    },
+    "gpqa_diamond_full_198": {
+      "rtx3090_250w_kv6_ldlq": {
+        "overall_pct": 81.31,
+        "vision": "PASS 4/4"
+      },
+      "laptop_rtx4090_80w_kv5_ldlq": {
+        "overall_pct": 68.18,
+        "completed_only_pct": 87.66,
+        "timeouts_240s": 40,
+        "connection_errors": 4,
+        "power_temp_qualification": "2 transient 40 W AC-blip samples, 2 samples > 83 C (84 C peak), 1 sample missing limit",
+        "vision": "PASS 4/4"
+      }
+    },
+    "livecodebench_v6_full_175": {
+      "rtx3090_250w_kv6_ldlq": {
+        "bpw": 2.833,
+        "overall_pct": 62.86,
+        "vision": "PASS 4/4"
+      }
+    },
+    "aime_2024_2025_full_60": {
+      "rtx3090_250w_b1_greedy": {
+        "overall_pct": 90.0,
+        "vision": "PASS 4/4"
+      },
+      "rtx3090_250w_b8_quorum_5_8_cow_swarm": {
+        "overall_pct": 96.67,
+        "vision": "PASS 4/4"
+      },
+      "laptop_rtx4090_80w_kv5_ldlq": {
+        "overall_pct": 78.33,
+        "vision": "PASS 4/4"
+      }
+    },
+    "ocrbench_full_1000": {
+      "rtx3090_250w_kv6_ldlq": {
+        "bpw": 2.833,
+        "overall_pct": 85.2,
+        "vision": "PASS 4/4"
+      },
+      "apple_m4_16gb_native_bf16_vision": {
+        "overall_pct": 83.8,
+        "sw_d": 0,
+        "vision": "PASS 4/4"
+      }
+    },
+    "mmmu_validation_full_900": {
+      "rtx3090_250w_kv6_ldlq": {
+        "bpw": 2.833,
+        "overall_pct": 81.67,
+        "vision": "PASS 4/4"
+      },
+      "apple_m4_16gb_native_bf16_vision": {
+        "overall_pct": 76.11,
+        "sw_d": 0,
+        "vision": "PASS 4/4"
+      }
+    },
+    "ruler_13task_8k_to_128k": {
+      "apple_m4_16gb_uma": {
+        "mean_pct": 77.08,
+        "32K_pct": 84.62,
+        "64K_pct": 83.65,
+        "128K_pct": 82.69,
+        "vision": "PASS 4/4"
+      },
+      "qwen4_bf16_full_kv_reference_mean_pct": 98.97,
+      "streaming_llm_baseline_mean_pct": 7.18,
+      "h2o_keynorm_topk_baseline_mean_pct": 4.58
+    }
+  }
+}

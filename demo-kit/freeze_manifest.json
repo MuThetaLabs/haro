@@ -1,0 +1,22 @@
+{
+  "schema": "haro-freeze-manifest/1.0",
+  "kit_id": "demo-kit",
+  "n_files": 11,
+  "hash_mode": "sha256_lf",
+  "weights_hashed": false,
+  "binaries_hashed": false,
+  "caches_hashed": false,
+  "files": {
+    "DEMO_MANIFEST.json": "406dd95d2595c5e1d1156b178774dd10c80c0035874928e87acfed6947ce5c7b",
+    "freeze.py": "05fd62ac38f16c0952f36e726339e1dde7105f5a0c74ad3deaa40a3c025e36a9",
+    "guard_linux.sh": "c96d69e111dd6f3488ae778426938d6c83fd6813e61e898bab68c069b8a112c4",
+    "power_guard.awk": "1068956e8e2b0d44c7e5cbc4cdd96d0017a88cab3612d578e727854e3636ad50",
+    "PowerGuard.ps1": "e61e430d030de2424b8655d47d6fc4dc98a1509b1e8a62e28b2283972d1d624f",
+    "README.md": "a11e6d4a597db30910ccd72e75abb5ac4ee6b77cdc7661b7de1a42f4dbe9b9d4",
+    "require_guard.awk": "4b7cd4c5abc365fcf706553f3592850b8ca45c09ce5cc4ae55bf6d690ee6a7f1",
+    "start_demo_linux_sm86_250w.sh": "a404c8f94844957aba526a8d7f5c337e0e32a01e68fb325de0e5264f5d93f02b",
+    "start_demo_macos_m4_16gb.sh": "46aef8af5a52cecbf04d9c22a96b684f3e616ed6417033c8b80e3fb3a2d8091e",
+    "start_demo_windows_sm89_80w.ps1": "6fa73c4ddf9a00d394d1b86810d7377da445b72fe31b72313c30a043c2be9721",
+    "tests/test_demo_kit_v09_r3_cpu.py": "d63de049b42b3abf02220e6d7cdf943bac46ad735a21d192db85f91921fb4581"
+  }
+}
