@@ -57,6 +57,10 @@ public:
     /// X's padded row stride, taken only by HARO_PF_PAD's path (0 = K).
     /// On an MMQ build a beta = 0 product whose type is covered, whose K is a multiple of 256 values and whose matrix fits
     /// the card's shared memory runs through llama.cpp's int8 MMQ instead (opt-in: HARO_DENSE_MMQ=1).
+    // Resident Q8_0 weights, BF16 or FP16 activations. Returns false before
+    // dispatch if the legacy path must handle this tensor.
+    bool q8_direct(const uint16_t* X, const void* W, float* Y, int64_t T, int64_t N,
+                   int64_t K, int64_t ldy, int64_t ldx, bool bf16);
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0);
 

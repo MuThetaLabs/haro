@@ -68,6 +68,21 @@ public:
     void release();
 
     bool lora_active() const { return lora_active_; }
+
+    // Inspect the serialized request snapshot, including dynamic router masks.
+    // A resident pool can be idle. Unknown or nonfinite scales must fail closed.
+    static bool base_snapshot(int adapters, const std::vector<float>& scales,
+                              int layers, const std::vector<uint8_t>& biased) {
+        if (adapters<0 || layers<0 || size_t(adapters)!=scales.size() ||
+            size_t(layers)!=biased.size()) return false;
+        for (float s : scales) if (s!=0.f) return false;
+        for (uint8_t b : biased) if (b) return false;
+        return true;
+    }
+    bool base_only() const {
+        return (!lora_active_ || n_adapters_>0) && (!router_bias_dev_ || n_layers_>0) &&
+               base_snapshot(n_adapters_,cur_scales_,router_bias_dev_ ? n_layers_ : 0,router_layer_nonzero_);
+    }
     bool lora_hotswap_ready() const { return hotswap_enabled_ && d_scales_ != nullptr; }
     bool router_bias_active() const { return router_bias_dev_ != nullptr; }
     bool router_dynamic_ready() const { return router_dynamic_ && router_bias_dev_ != nullptr; }

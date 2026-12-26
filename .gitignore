@@ -1,45 +1,42 @@
-# Model weights, packs, checkpoints, and binary caches
-*.gguf
-*.safetensors
+# Build outputs
+build/
+out/
+dist/
+*.exe
+*.dll
+*.lib
+*.pdb
+*.so
+*.dylib
+*.a
+*.o
+*.obj
+*.ilk
+*.exp
+
+# Model weights and packed artifacts (never commit)
 *.mih
+*.gguf
 *.vxdf
-*.hctx
-*.bin
+*.safetensors
 *.pt
 *.pth
 *.onnx
-
-# Compiled binaries and GPU artifacts
-*.exe
-*.dll
-*.so
-*.dylib
+*.bin
 *.cubin
+*.fatbin
 *.ptx
-*.o
-*.obj
-*.lib
-*.a
-build/
-dist/
 
-# Python, test, and editor caches
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.mypy_cache/
+# Python and local environments
 .venv/
 venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+
+# Logs and local scratch
+*.log
 .DS_Store
 Thumbs.db
-
-# Logs, temporary runs, and secrets
-*.log
-*.tmp
-.env
-.env.*
-rclone.conf
-*.pem
-*.key
-credentials.json
-token.json

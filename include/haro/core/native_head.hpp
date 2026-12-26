@@ -12,6 +12,8 @@ struct BitplaneHeadHandle;
 }
 
 namespace haro::core {
+struct Projection7;
+struct ProjectionFitq2;
 
 /// Opt-in native output projection. Uploads unchanged GGUF blocks once at startup and owns its
 /// activation scratch. The normal canonical head remains available for numerical A/B comparisons.
@@ -33,7 +35,11 @@ public:
     bool on_host() const { return host_ != nullptr; }
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
     uint64_t weight_bytes() const { return bytes_; }
-    bool loaded() const { return weights_ != nullptr; }
+    void bind7(const Projection7*,uint64_t bytes);
+    const Projection7* ordinary7()const{return borrowed7_;}
+    void bind_fitq2(const ProjectionFitq2*, uint64_t bytes);
+    const ProjectionFitq2* fitq2() const { return borrowed_fitq2_; }
+    bool loaded() const { return weights_ != nullptr || borrowed7_ || borrowed_fitq2_; }
     /// Plan v0.3 P6: the GGUF blocks, for the verify window's multi-column head.
     const void* weights() const { return weights_; }
     const void* scratch() const { return scratch_; }   ///< the activation scratch the head's GEMV reads (captured with the weights)
@@ -61,6 +67,8 @@ public:
     void materialize_logits(float* head_logits_dev0, int T, void* stream0) const;
 
 private:
+    const Projection7* borrowed7_=nullptr;
+    const ProjectionFitq2* borrowed_fitq2_ = nullptr;
     void* weights_ = nullptr;
     void* host_ = nullptr;   // the pinned host buffer weights_ aliases when the head did not fit in VRAM
     void* scratch_ = nullptr;
@@ -93,6 +101,10 @@ private:
 class NativeEmbed {
 public:
     NativeEmbed() = default;
+    void bind7(const Projection7* p,uint64_t bytes){borrowed7_=p;bytes_=bytes;}
+    const Projection7* ordinary7()const{return borrowed7_;}
+    void bind_fitq2(const ProjectionFitq2* p, uint64_t bytes) { borrowed_fitq2_ = p; bytes_ = bytes; }
+    const ProjectionFitq2* fitq2() const { return borrowed_fitq2_; }
     ~NativeEmbed();
     NativeEmbed(const NativeEmbed&) = delete;
     NativeEmbed& operator=(const NativeEmbed&) = delete;
@@ -104,10 +116,12 @@ public:
     uint64_t bytes() const { return bytes_; }
     int type() const { return type_; }
     /// The table was placed in VRAM (HARO_EMBED_VRAM=1, or the pinned / alias fallbacks) rather than mapped.
-    bool in_vram() const { return dev_ != nullptr && host_ == nullptr; }
+    bool in_vram() const { return borrowed7_ || borrowed_fitq2_ || (dev_ != nullptr && host_ == nullptr); }
 
 private:
     void* host_ = nullptr;
+    const Projection7* borrowed7_=nullptr;
+    const ProjectionFitq2* borrowed_fitq2_ = nullptr;
     const void* dev_ = nullptr;
     uint64_t bytes_ = 0;
     size_t row_ = 0;

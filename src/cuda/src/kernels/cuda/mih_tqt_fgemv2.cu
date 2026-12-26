@@ -5,6 +5,8 @@
 //   4. CUDA-graph-safe grouped MoE entry point (`mih_expert_grouped_cuda`) for Verifier (ntok=1..16+)
 //   5. Exact C2 Viterbi GPU encoder (`mih_encode_tqt_c2_cuda`) + exact C57 Lloyd-Max GPU encoder (`mih_encode_res_lm_cuda`)
 #include "haro/core/continuation_contract.hpp"
+#include "haro/kernels/compact_groups.hpp"
+#include <type_traits>
 #include "haro/kernels/mih_tqt_fgemv2.hpp"
 #include "haro/kernels/mih_tqt_core.hpp"
 #include "haro/kernels/mih_mma_v2_engine.cuh"
@@ -25,6 +27,9 @@
 #include <mutex>
 #include <vector>
 
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+#include "haro/kernels/v095_mih.cuh"
+#endif
 namespace haro::kernels::mih {
 namespace {
 
@@ -1669,31 +1674,105 @@ haro_r98_widem_evict_first_probe_kernel(const uint32_t* __restrict__ cold_words,
 #endif
 }
 
-#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES
-template <int KV, int CAP_S = 2>
-#else
-template <int KV, int MAX_S = 2>
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+// Each four-lane group reads exactly one 48-byte circular C2 block.
+// The fourth word wraps inside that block, even at the end of an expert.
+// Keep native FP16 fragments, inverse rotation scales and FP32 reductions.
+__device__ __forceinline__ void v095_kv6_words(const uint32_t* p, int t, uint32_t (&w)[4]) {
+    w[0]=__ldg(p+3*t);
+    w[1]=__ldg(p+3*t+1);
+    w[2]=__ldg(p+3*t+2);
+    w[3]=__shfl_sync(0xffffffffu,w[0],(t+1)&3,4);
+}
+template<bool GU>
+__global__ void __launch_bounds__(128, 3) v095_kv6_exact(
+        MihLayerDispatch disp, const unsigned long long* __restrict__ ptr,
+        const int32_t* __restrict__ starts, const int32_t* __restrict__ groups,
+        const int32_t* __restrict__ index, const uint16_t* __restrict__ xb,
+        const float* __restrict__ inv, float* __restrict__ dst, float* __restrict__ up,
+        int stride, int max_slices) {
+    static_assert(TcLane<6>::NW==4 && kGroup==4 && kTileRows==16);
+    const int e=blockIdx.y;
+    if (e>=*groups) return;
+    const int first=starts[e], count=starts[e+1]-first;
+    const auto* slab=reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(ptr[e]));
+    const int warp=threadIdx.x>>5, lane=threadIdx.x&31, t=lane&3, g=lane>>2;
+    constexpr int nb=GU ? 16 : 4;
+    constexpr int tiles=GU ? 2 : 4;
+    __shared__ float2 red[4][tiles][32];
+    for (int base=0;base<count;base+=4) {
+        const int bslot=lane>>3;
+        const int xid=GU && base+bslot<count ? index[first+base+bslot] : 0;
+        const int sid=GU && base+t<count ? index[first+base+t] : 0;
+        const size_t slice=size_t(e)*max_slices+base/4;
+        float2 acc[tiles]={};
+        #pragma unroll 1
+        for (int cb=warp;cb<nb;cb+=4) {
+            const uint4* src=reinterpret_cast<const uint4*>(xb);
+            if constexpr (GU) src+=(size_t(xid)*nb+cb)*32+(lane&7);
+            else src+=slice*stride*128+cb*128+lane;
+            const float is=GU ? __ldg(inv+size_t(sid)*nb+cb) : __ldg(inv+slice*4*stride+t*nb+cb);
+            // Reuse one activation fragment across both roles or all four down tiles.
+            uint32_t bf[16];
+            #pragma unroll
+            for (int i=0;i<4;++i) {
+                const uint4 x=__ldg(src+i*(GU?8:32));
+                bf[4*i]=x.x; bf[4*i+1]=x.y; bf[4*i+2]=x.z; bf[4*i+3]=x.w;
+            }
+            #pragma unroll
+            for (int tile=0;tile<tiles;++tile) {
+                const int role=GU ? tile : 2;
+                const int row=(GU ? int(blockIdx.x) : int(blockIdx.x)*4+tile)*16+g;
+                const int ix=row*nb+cb;
+                const auto* w=reinterpret_cast<const uint32_t*>(slab+disp.base_codes_off[role])+ix*12;
+                const auto* sc=reinterpret_cast<const uint16_t*>(slab+disp.base_scales_off[role])+ix;
+                uint32_t a[4], b[4];
+                v095_kv6_words(w,t,a);
+                v095_kv6_words(w+8*nb*12,t,b);
+                const float da=fmul(h2f(__ldg(sc)),is), db=fmul(h2f(__ldg(sc+8*nb)),is);
+                float dot[4]={};
+                #pragma unroll
+                for (int z=0;z<8;++z) {
+                    mma_16816(dot,c2_pair_r<6>(tc_window<6>(a,2*z),kHMask,kHXor),
+                                  c2_pair_r<6>(tc_window<6>(b,2*z),kHMask,kHXor),
+                                  c2_pair_r<6>(tc_window<6>(a,2*z+1),kHMask,kHXor),
+                                  c2_pair_r<6>(tc_window<6>(b,2*z+1),kHMask,kHXor),bf[2*z],bf[2*z+1]);
+                }
+                const float u=fadd(dot[0],dot[1]), v=fadd(dot[2],dot[3]);
+                acc[tile].x=GU ? ffma(da,u,acc[tile].x) : fmul(da,u);
+                acc[tile].y=GU ? ffma(db,v,acc[tile].y) : fmul(db,v);
+            }
+        }
+        if (base) __syncthreads();
+        #pragma unroll
+        for (int j=0;j<tiles;++j) red[warp][j][lane]=acc[j];
+        __syncthreads();
+        if (warp<tiles && base+t<count) {
+            float2 val=red[0][warp][lane];
+            #pragma unroll
+            for (int w=1;w<4;++w) {
+                val.x=fadd(val.x,red[w][warp][lane].x);
+                val.y=fadd(val.y,red[w][warp][lane].y);
+            }
+            const int token=GU ? first+base+t : index[first+base+t];
+            const int row=(GU ? int(blockIdx.x) : int(blockIdx.x)*4+warp)*16+g;
+            float* y=(GU && warp ? up : dst)+size_t(token)*(GU?512:2048)+row;
+            y[0]=val.x; y[8]=val.y;
+        }
+    }
+}
 #endif
-#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES
-__global__ void __launch_bounds__(128, 2)
-#else
-__global__ void __launch_bounds__(32 * kGroup, 6)
-#endif
-haro_mih_gu_2048x512_kernel(const MihLayerDispatch disp,
+
+template <int KV, int MAX_S>
+__device__ __forceinline__ void mih_item_gu(int g_idx, const MihLayerDispatch disp,
                             const unsigned long long* __restrict__ grp_ptr,
                             const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
                             const int32_t* __restrict__ ent_tok,
                             const uint16_t* __restrict__ tok_xb, const float* __restrict__ tok_isig,
                             float* __restrict__ h_gate, float* __restrict__ h_up,
                             uint32_t hm, uint32_t hx) {
-#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES
-    constexpr int MAX_S = 1;
     using S = Stage<KV>;
-#else
-    using S = Stage<KV>;
-#endif
     using TL = TcLane<KV>;
-    const int g_idx = blockIdx.y;
     if (g_idx >= *n_groups) return;
     const int s0 = grp_start[g_idx];
     const int cnt = grp_start[g_idx + 1] - s0;
@@ -1989,6 +2068,53 @@ haro_mih_gu_2048x512_kernel(const MihLayerDispatch disp,
     }
 }
 
+#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES
+template <int KV, int CAP_S = 2>
+#else
+template <int KV, int MAX_S = 2>
+#endif
+#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES
+__global__ void __launch_bounds__(128, 2)
+#else
+__global__ void __launch_bounds__(32 * kGroup, 6)
+#endif
+haro_mih_gu_2048x512_kernel(const MihLayerDispatch disp,
+                            const unsigned long long* __restrict__ grp_ptr,
+                            const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+                            const int32_t* __restrict__ ent_tok,
+                            const uint16_t* __restrict__ tok_xb, const float* __restrict__ tok_isig,
+                            float* __restrict__ h_gate, float* __restrict__ h_up,
+                            uint32_t hm, uint32_t hx) {
+#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES
+    constexpr int MAX_S = 1;
+#endif
+    mih_item_gu<KV, MAX_S>(int(blockIdx.y), disp, grp_ptr, grp_start, n_groups, ent_tok,
+            tok_xb, tok_isig, h_gate, h_up, hm, hx);
+}
+
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+template <int KV>
+__global__ void __launch_bounds__(128, 2)
+mih1_compact_gu(int capacity, int tokens, const MihLayerDispatch disp,
+                            const unsigned long long* __restrict__ grp_ptr,
+                            const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+                            const int32_t* __restrict__ ent_tok,
+                            const uint16_t* __restrict__ tok_xb, const float* __restrict__ tok_isig,
+                            float* __restrict__ h_gate, float* __restrict__ h_up,
+                            uint32_t hm, uint32_t hx) {
+    const int count = compact::active(*n_groups, capacity);
+    const int stride = int(gridDim.y);
+    for (int group = int(blockIdx.y); group < count; group += stride) {
+        if (compact::span(grp_start[group], grp_start[group+1], capacity, tokens)) {
+            mih_item_gu<KV, 2>(group, disp, grp_ptr, grp_start, n_groups, ent_tok,
+            tok_xb, tok_isig, h_gate, h_up, hm, hx);
+        }
+        // Shared tile storage may still have readers in another warp.
+        if (group + stride < count) __syncthreads();
+    }
+}
+#endif
+
 __device__ __forceinline__ uint64_t mih_resolve_exp_id(const MihLayerDispatch& disp, uintptr_t exp_addr) {
     if (disp.shadow_slab_dev != nullptr && disp.shadow_exp_id != nullptr) {
         const uintptr_t sbase = reinterpret_cast<uintptr_t>(disp.shadow_slab_dev);
@@ -2197,13 +2323,11 @@ mih_grp_res_gu_add_kernel(const MihLayerDispatch disp, Centroids8 C,
 
 // Kernel 3: Fused SiLU(H_gate) * H_up -> optional plain H_act + pure-FP32 warp-shuffle Hadamard-128 -> xb_grp
 // 4 warps/CTA = 4 cb/CTA, loops over all cnt entries (32x fewer CTAs at d_ff=512, ZERO FP64 double, ZERO smem!)
-__global__ void __launch_bounds__(128, 8)
-mih_grp_silu_rot_h_kernel(const float* __restrict__ h_gate, const float* __restrict__ h_up,
+__device__ __forceinline__ void mih_item_silu(int g, const float* __restrict__ h_gate, const float* __restrict__ h_up,
                           float* __restrict__ h_act, bool save_plain,
                           const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
                           uint16_t* __restrict__ xb_grp, float* __restrict__ isig_grp,
                           int d_ff, int nbc_stride, int max_slices) {
-    const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int s0 = grp_start[g];
     const int cnt = grp_start[g + 1] - s0;
@@ -2246,6 +2370,34 @@ mih_grp_silu_rot_h_kernel(const float* __restrict__ h_gate, const float* __restr
         }
     }
 }
+
+__global__ void __launch_bounds__(128, 8)
+mih_grp_silu_rot_h_kernel(const float* __restrict__ h_gate, const float* __restrict__ h_up,
+                          float* __restrict__ h_act, bool save_plain,
+                          const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+                          uint16_t* __restrict__ xb_grp, float* __restrict__ isig_grp,
+                          int d_ff, int nbc_stride, int max_slices) {
+    mih_item_silu(int(blockIdx.y), h_gate, h_up, h_act, save_plain, grp_start, n_groups,
+            xb_grp, isig_grp, d_ff, nbc_stride, max_slices);
+}
+
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+__global__ void __launch_bounds__(128, 8)
+mih1_compact_silu(int capacity, int tokens, const float* __restrict__ h_gate, const float* __restrict__ h_up,
+                          float* __restrict__ h_act, bool save_plain,
+                          const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+                          uint16_t* __restrict__ xb_grp, float* __restrict__ isig_grp,
+                          int d_ff, int nbc_stride, int max_slices) {
+    const int count = compact::active(*n_groups, capacity);
+    const int stride = int(gridDim.y);
+    for (int group = int(blockIdx.y); group < count; group += stride) {
+        if (compact::span(grp_start[group], grp_start[group+1], capacity, tokens)) {
+            mih_item_silu(group, h_gate, h_up, h_act, save_plain, grp_start, n_groups,
+            xb_grp, isig_grp, d_ff, nbc_stride, max_slices);
+        }
+    }
+}
+#endif
 
 // Kernel 4a: Fast 2-tile pipelined Down TQT-c2 fgemv2 TC for d_ff == 512 (ngroups == 1, 32 rows/CTA, grid.z=1 -> 4x fewer CTAs!)
 template <int KV>
@@ -2385,8 +2537,7 @@ mih_grp_fgemv2_down_2tile_kernel(const MihLayerDispatch disp,
 // Kernel 4a-4tile: 4-Tile Pipelined Down TQT-c2 fgemv2 TC for d_ff == 512 (64 rows/CTA -> 2x fewer CTAs than 2-tile,
 // 4x fewer xb_grp/isig_grp reads when cnt <= 4, 4-stage pipelined weight prefetch; 0-ulp bit-exact!)
 template <int KV>
-__global__ void __launch_bounds__(32 * kGroup, 8)
-mih_grp_fgemv2_down_4tile_kernel(const MihLayerDispatch disp,
+__device__ __forceinline__ void mih_item_down(int g_idx, const MihLayerDispatch disp,
                                  const unsigned long long* __restrict__ grp_ptr,
                                  const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
                                  const int32_t* __restrict__ ent_dst,
@@ -2395,7 +2546,6 @@ mih_grp_fgemv2_down_4tile_kernel(const MihLayerDispatch disp,
                                  int nbc_stride, int max_slices, uint32_t hm, uint32_t hx) {
     using S = Stage<KV>;
     using TL = TcLane<KV>;
-    const int g_idx = blockIdx.y;
     if (g_idx >= *n_groups) return;
     const int s0 = grp_start[g_idx];
     const int cnt = grp_start[g_idx + 1] - s0;
@@ -2596,6 +2746,42 @@ mih_grp_fgemv2_down_4tile_kernel(const MihLayerDispatch disp,
         }
     }
 }
+
+template <int KV>
+__global__ void __launch_bounds__(32 * kGroup, 8)
+mih_grp_fgemv2_down_4tile_kernel(const MihLayerDispatch disp,
+                                 const unsigned long long* __restrict__ grp_ptr,
+                                 const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+                                 const int32_t* __restrict__ ent_dst,
+                                 const uint16_t* __restrict__ xb_grp, const float* __restrict__ isig_grp,
+                                 float* __restrict__ out_f32,
+                                 int nbc_stride, int max_slices, uint32_t hm, uint32_t hx) {
+    mih_item_down<KV>(int(blockIdx.y), disp, grp_ptr, grp_start, n_groups, ent_dst,
+            xb_grp, isig_grp, out_f32, nbc_stride, max_slices, hm, hx);
+}
+
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+template <int KV>
+__global__ void __launch_bounds__(128, 8)
+mih1_compact_down(int capacity, int tokens, const MihLayerDispatch disp,
+                                 const unsigned long long* __restrict__ grp_ptr,
+                                 const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
+                                 const int32_t* __restrict__ ent_dst,
+                                 const uint16_t* __restrict__ xb_grp, const float* __restrict__ isig_grp,
+                                 float* __restrict__ out_f32,
+                                 int nbc_stride, int max_slices, uint32_t hm, uint32_t hx) {
+    const int count = compact::active(*n_groups, capacity);
+    const int stride = int(gridDim.y);
+    for (int group = int(blockIdx.y); group < count; group += stride) {
+        if (compact::span(grp_start[group], grp_start[group+1], capacity, tokens)) {
+            mih_item_down<KV>(group, disp, grp_ptr, grp_start, n_groups, ent_dst,
+            xb_grp, isig_grp, out_f32, nbc_stride, max_slices, hm, hx);
+        }
+        // Shared tile storage may still have readers in another warp.
+        if (group + stride < count) __syncthreads();
+    }
+}
+#endif
 
 // Kernel 4: General Grouped Down TQT-c2 fgemv2 TC (for d_ff > 512) -> writes out[ent_dst[e], 0..d_model)
 template <int KV>
@@ -4641,7 +4827,7 @@ static int mih_expert_grouped_impl(const MihLayerDispatch& disp,
                                    void* scratch,
                                    float* out_f32,
                                    void* stream,
-                                   bool res_v2) {
+                                   bool res_v2, bool* compact_used = nullptr) {
     if (!grp_ptr || !grp_start || !n_groups || !ent_dst || !ent_tok || !x_f32 || !scratch || !out_f32) return 1;
     if (n_tok <= 0 || cap_groups <= 0 || (disp.d_model % 512) != 0 || (disp.d_ff % 512) != 0) return 1;
 
@@ -4652,14 +4838,38 @@ static int mih_expert_grouped_impl(const MihLayerDispatch& disp,
     const GroupedScratchView sv = carve_grouped_scratch(scratch, n_tok, cap_groups, cap_groups, disp.d_model, disp.d_ff,
                                                         nullptr, res_v2);
 
+    // Count the actual router plan even when the width or kernel selection
+    // excludes the specialized resident path. Empty staging lists count zero.
+    if (disp.base_resident && !disp.is_5trit && n_tok >= 2 &&
+        haro_vortex_moe_union_on() && g_vortex_moe_tally_dev != nullptr) {
+        haro_vortex_moe_plan_tally_kernel<<<1, 32, 0, st>>>(grp_start, n_groups, g_vortex_moe_tally_dev, 0);
+    }
     if (disp.is_5trit && disp.res_tier == 0) {
         return launch_mih5_expert_grouped(disp, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, n_tok, x_f32, sv, out_f32, st);
     }
 
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    if (v095k::eligible(disp) && n_tok <= 64 && cap_groups <= 65535) {
+        auto* xh = sv.tok_xb;
+        auto* hh = reinterpret_cast<uint16_t*>(sv.h_act);
+        const v095k::Plan table{grp_ptr,grp_start,n_groups,ent_tok,ent_dst,nullptr,0};
+        mma_v2::mih_mma_v2_rot_f32_to_f16_kernel<<<(n_tok*nbc_in+3)/4,128,0,st>>>(
+            x_f32,xh,int(n_tok),disp.d_model);
+        v095k::launch<true,true>(disp,table,int(cap_groups),int(n_tok),xh,sv.h_gate,sv.h_up,st);
+        mma_v2::mih_mma_v2_verify_silu_rot_kernel<<<dim3((nbc_ff+3)/4,cap_groups),128,0,st>>>(
+            sv.h_gate,sv.h_up,grp_start,n_groups,hh,disp.d_ff);
+        v095k::launch<false,true>(disp,table,int(cap_groups),int(n_tok),hh,out_f32,nullptr,st);
+        return cudaGetLastError()==cudaSuccess ? 0 : 2;
+    }
+#endif
     if (haro_mih_mma_verify_on() && disp.res_tier == 0 && !disp.is_5trit &&
         (disp.kv == 4 || disp.kv == 5 || disp.kv == 6) && n_tok <= 16 &&
         (disp.d_model % 256) == 0 && (disp.d_ff % 256) == 0 &&
         (disp.d_model % 16) == 0 && (disp.d_ff % 16) == 0) {
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+        if (haro::v095::mih_requested())
+            haro::v095::trace("mih_native_mma_override",n_tok,disp.kv);
+#endif
         static bool logged_v = false;
         if (!logged_v) {
             logged_v = true;
@@ -4764,6 +4974,9 @@ static int mih_expert_grouped_impl(const MihLayerDispatch& disp,
         const char* e = std::getenv("HARO_MIH_FUSED_GU_DOWN4");
         return !(e != nullptr && e[0] == '0');
     }();
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    bool exact_pair = false;
+#endif
     if (mih_fused_gu_down4) {
         const dim3 guf_grid(static_cast<unsigned>(disp.d_ff / kTileRows),
                             static_cast<unsigned>(cap_groups), 1u);
@@ -4779,6 +4992,43 @@ static int mih_expert_grouped_impl(const MihLayerDispatch& disp,
                    disp.base_codes_off[i] <= bytes && blocks * 8u * disp.kv <= bytes - disp.base_codes_off[i] &&
                    disp.base_scales_off[i] <= bytes && blocks * sizeof(uint16_t) <= bytes - disp.base_scales_off[i];
         };
+
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+        // Verifier only. Preserve explicit reference / alternative MMA paths.
+        if (compact_used && !mih_ref && !haro::v095::mih_requested() &&
+            disp.base_resident && disp.res_tier == 0 && !disp.is_5trit &&
+            disp.d_model == 2048 && disp.d_ff == 512 && disp.n_experts == 256 &&
+            (disp.kv == 4 || disp.kv == 5 || disp.kv == 6) &&
+            compact::resident_window(n_tok, cap_groups) && disp.base_expert_bytes % 16 == 0 &&
+            aligned(disp.base_layer_dev) && aligned(scratch) && aligned(sv.tok_xb) && aligned(sv.tok_isig) &&
+            aligned(sv.h_gate) && aligned(sv.h_up) && aligned(sv.xb_grp) && aligned(sv.isig_grp) &&
+            aligned(out_f32) && fits(0) && fits(1) && fits(2)) {
+            const int cap = int(cap_groups), tokens = int(n_tok);
+            const int gx = disp.d_ff/kTileRows, dx = disp.d_model/(4*kTileRows), sx = (nbc_ff+3)/4;
+            const dim3 gu(gx, compact::workers(gx, cap)), dn(dx, compact::workers(dx, cap));
+            const dim3 silu(sx, compact::workers(sx, cap));
+            const auto launch = [&](auto tag) {
+                constexpr int bits = decltype(tag)::value;
+                mih1_compact_gu<bits><<<gu,128,0,st>>>(cap, tokens, disp, grp_ptr, grp_start, n_groups,
+                    ent_tok, sv.tok_xb, sv.tok_isig, sv.h_gate, sv.h_up, kHMask, kHXor);
+                if (cudaGetLastError() != cudaSuccess) return 2;
+                mih1_compact_silu<<<silu,128,0,st>>>(cap, tokens, sv.h_gate, sv.h_up, sv.h_act, false,
+                    grp_start, n_groups, sv.xb_grp, sv.isig_grp, disp.d_ff, nbc_ff, max_slices);
+                if (cudaGetLastError() != cudaSuccess) return 2;
+                mih1_compact_down<bits><<<dn,128,0,st>>>(cap, tokens, disp, grp_ptr, grp_start, n_groups,
+                    ent_dst, sv.xb_grp, sv.isig_grp, out_f32, nbc_ff, max_slices, kHMask, kHXor);
+                if (cudaGetLastError() != cudaSuccess) return 2;
+                *compact_used = true;
+                return 0;
+            };
+            switch (disp.kv) {
+                case 4: return launch(std::integral_constant<int,4>{});
+                case 5: return launch(std::integral_constant<int,5>{});
+                case 6: return launch(std::integral_constant<int,6>{});
+                default: return 1;
+            }
+        }
+#endif
         // r90 Discovery A: Gate SMEM acc_s single-load strictly to PCIe/host-RAM offloaded layers (!disp.base_resident),
         // keeping the faster XOR-swizzled register kernel haro_mih_gu_2048x512_kernel<4/6,2> on 40/40 VRAM-resident layers
         // (0% SMEM regression on 40/40 ATH) while preserving +7.33% single-load speedup on offloaded layers!
@@ -4799,13 +5049,23 @@ static int mih_expert_grouped_impl(const MihLayerDispatch& disp,
             disp.base_layer_dev && disp.base_expert_bytes % 16 == 0 &&
             aligned(disp.base_layer_dev) && aligned(scratch) && aligned(sv.tok_xb) && aligned(sv.tok_isig) &&
             aligned(sv.h_gate) && aligned(sv.h_up) && fits(0) && fits(1)) {
-            if (haro_vortex_moe_union_on() && n_tok >= 2 && g_vortex_moe_tally_dev != nullptr) {
-                haro_vortex_moe_plan_tally_kernel<<<1, 32, 0, st>>>(grp_start, n_groups, g_vortex_moe_tally_dev, 0);
-            }
             switch (disp.kv) {
                 case 4: haro_mih_gu_2048x512_kernel<4, 2><<<guf_grid, 128, 0, st>>>(disp, grp_ptr, grp_start, n_groups, ent_tok, sv.tok_xb, sv.tok_isig, sv.h_gate, sv.h_up, kHMask, kHXor); break;
                 case 5: haro_mih_gu_2048x512_kernel<5, 2><<<guf_grid, 128, 0, st>>>(disp, grp_ptr, grp_start, n_groups, ent_tok, sv.tok_xb, sv.tok_isig, sv.h_gate, sv.h_up, kHMask, kHXor); break;
-                case 6: haro_mih_gu_2048x512_kernel<6, 2><<<guf_grid, 128, 0, st>>>(disp, grp_ptr, grp_start, n_groups, ent_tok, sv.tok_xb, sv.tok_isig, sv.h_gate, sv.h_up, kHMask, kHXor); break;
+                case 6:
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+                    // Use the two halves together only after the native resident
+                    // dispatch accepted the shape, window and reference setting.
+                    exact_pair = v095k::exact(disp) && fits(2) && aligned(sv.xb_grp) &&
+                                 aligned(sv.isig_grp) && aligned(out_f32);
+                    if (exact_pair) {
+                        v095_kv6_exact<true><<<guf_grid,128,0,st>>>(disp,grp_ptr,grp_start,n_groups,
+                            ent_tok,sv.tok_xb,sv.tok_isig,sv.h_gate,sv.h_up,0,0);
+                        haro::v095::trace("mih_kv6_gu_exact",n_tok,cap_groups);
+                        break;
+                    }
+#endif
+                    haro_mih_gu_2048x512_kernel<6, 2><<<guf_grid, 128, 0, st>>>(disp, grp_ptr, grp_start, n_groups, ent_tok, sv.tok_xb, sv.tok_isig, sv.h_gate, sv.h_up, kHMask, kHXor); break;
                 default: return 1;
             }
         } else if (!disp.base_resident && haro_vortex_moe_union_on() && n_tok >= 2 && (disp.kv == 5 || disp.kv == 6 || disp.kv == 8)) {
@@ -4932,6 +5192,10 @@ static int mih_expert_grouped_impl(const MihLayerDispatch& disp,
         if (cudaEventRecord(aux->join, aux->s) != cudaSuccess) return 2;
     }
 
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    if (!exact_pair && haro::v095::mih_requested() && !haro::v095::mih_on())
+        haro::v095::trace("mih_native_fallback",n_tok,disp.kv);
+#endif
     // 4. Grouped Down TQT-c2 fgemv2 TC -> out_f32[ent_dst[e]] (4-tile pipelined w/ xb reuse when cnt<=4!)
     if (mih_fused_gu_down4 && disp.d_ff == 512 && (disp.d_model % (4 * kTileRows)) == 0) {
         const dim3 dn4_grid(static_cast<unsigned>(disp.d_model / (4 * kTileRows)),
@@ -4939,7 +5203,16 @@ static int mih_expert_grouped_impl(const MihLayerDispatch& disp,
         switch (disp.kv) {
             case 4: mih_grp_fgemv2_down_4tile_kernel<4><<<dn4_grid, 128, 0, st>>>(disp, grp_ptr, grp_start, n_groups, ent_dst, sv.xb_grp, sv.isig_grp, out_f32, nbc_ff, max_slices, kHMask, kHXor); break;
             case 5: mih_grp_fgemv2_down_4tile_kernel<5><<<dn4_grid, 128, 0, st>>>(disp, grp_ptr, grp_start, n_groups, ent_dst, sv.xb_grp, sv.isig_grp, out_f32, nbc_ff, max_slices, kHMask, kHXor); break;
-            case 6: mih_grp_fgemv2_down_4tile_kernel<6><<<dn4_grid, 128, 0, st>>>(disp, grp_ptr, grp_start, n_groups, ent_dst, sv.xb_grp, sv.isig_grp, out_f32, nbc_ff, max_slices, kHMask, kHXor); break;
+            case 6:
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+                if (exact_pair) {
+                    v095_kv6_exact<false><<<dn4_grid,128,0,st>>>(disp,grp_ptr,grp_start,n_groups,
+                        ent_dst,sv.xb_grp,sv.isig_grp,out_f32,nullptr,nbc_ff,max_slices);
+                    haro::v095::trace("mih_kv6_down_exact",n_tok,cap_groups);
+                    break;
+                }
+#endif
+                mih_grp_fgemv2_down_4tile_kernel<6><<<dn4_grid, 128, 0, st>>>(disp, grp_ptr, grp_start, n_groups, ent_dst, sv.xb_grp, sv.isig_grp, out_f32, nbc_ff, max_slices, kHMask, kHXor); break;
             case 8: mih_grp_fgemv2_down_4tile_kernel<8><<<dn4_grid, 128, 0, st>>>(disp, grp_ptr, grp_start, n_groups, ent_dst, sv.xb_grp, sv.isig_grp, out_f32, nbc_ff, max_slices, kHMask, kHXor); break;
             default: return 1;
         }
@@ -5020,6 +5293,23 @@ int mih_expert_grouped_cuda(const MihLayerDispatch& disp,
                             void* stream) {
     return mih_expert_grouped_impl(disp, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, n_tok, x_f32, scratch,
                                    out_f32, stream, false);
+}
+
+int mih_expert_compact_cuda(const MihLayerDispatch& disp,
+                            const unsigned long long* grp_ptr,
+                            const int32_t* grp_start,
+                            const int32_t* n_groups,
+                            const int32_t* ent_dst,
+                            const int32_t* ent_tok,
+                            int64_t cap_groups,
+                            int64_t n_tok,
+                            const float* x_f32,
+                            void* scratch,
+                            float* out_f32,
+                            void* stream, bool v2, bool& used) {
+    used = false;
+    return mih_expert_grouped_impl(disp, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, n_tok, x_f32, scratch,
+                                   out_f32, stream, v2, &used);
 }
 
 bool haro_mih_grouped_v2_on() noexcept {
@@ -5348,9 +5638,12 @@ int mih_decode_role_f16_cuda(int kv, int res_tier,
 }
 
 int mih_decode_gu_interleaved_f16_cuda(const MihLayerDispatch& disp, int expert_idx,
-                                       uint16_t* out_gu_f16, void* stream) {
+                                       uint16_t* out_gu_f16, void* stream, uint64_t resolved) {
     if (!disp.base_layer_dev || !out_gu_f16 || expert_idx < 0 || expert_idx >= disp.n_experts) return 1;
-    const uint8_t* eb = disp.base_layer_dev + static_cast<uint64_t>(expert_idx) * disp.base_expert_bytes;
+    if (resolved && (disp.res_tier || (disp.kv!=5 && disp.kv!=6) || disp.is_5trit || (resolved&255u) ||
+                     !disp.base_expert_bytes || resolved>UINT64_MAX-disp.base_expert_bytes)) return 1;
+    const uint8_t* eb = resolved ? reinterpret_cast<const uint8_t*>(resolved)
+                                 : disp.base_layer_dev + static_cast<uint64_t>(expert_idx) * disp.base_expert_bytes;
     const uint8_t* er = nullptr;
     if (disp.res_tier >= 1 && disp.res_tier <= 3) {
         if (disp.res_expert_ptrs_host != nullptr) {
@@ -5391,9 +5684,12 @@ int mih_decode_gu_interleaved_f16_cuda(const MihLayerDispatch& disp, int expert_
 }
 
 int mih_decode_down_f16_cuda(const MihLayerDispatch& disp, int expert_idx,
-                             uint16_t* out_d_f16, void* stream) {
+                             uint16_t* out_d_f16, void* stream, uint64_t resolved) {
     if (!disp.base_layer_dev || !out_d_f16 || expert_idx < 0 || expert_idx >= disp.n_experts) return 1;
-    const uint8_t* eb = disp.base_layer_dev + static_cast<uint64_t>(expert_idx) * disp.base_expert_bytes;
+    if (resolved && (disp.res_tier || (disp.kv!=5 && disp.kv!=6) || disp.is_5trit || (resolved&255u) ||
+                     !disp.base_expert_bytes || resolved>UINT64_MAX-disp.base_expert_bytes)) return 1;
+    const uint8_t* eb = resolved ? reinterpret_cast<const uint8_t*>(resolved)
+                                 : disp.base_layer_dev + static_cast<uint64_t>(expert_idx) * disp.base_expert_bytes;
     const uint8_t* er = nullptr;
     if (disp.res_tier >= 1 && disp.res_tier <= 3) {
         if (disp.res_expert_ptrs_host != nullptr) {
@@ -5650,6 +5946,7 @@ struct MihMmaTileRing {
     static constexpr int kSlots = 16;
     static constexpr int kMaxTiles = 4096;
     static constexpr size_t kSlotBytes = static_cast<size_t>(kMaxTiles) * sizeof(mma_v2::MihMmaMTile);
+    static_assert(kSlotBytes*kSlots==(1u<<20));
     std::mutex mu;
     mma_v2::MihMmaMTile* host[kSlots] = {};
     cudaEvent_t ev[kSlots] = {};
@@ -5662,6 +5959,12 @@ struct MihMmaTileRing {
         for (int i = 0; i < kSlots; ++i) {
             if (cudaHostAlloc(reinterpret_cast<void**>(&host[i]), kSlotBytes, cudaHostAllocDefault) != cudaSuccess ||
                 cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming) != cudaSuccess) {
+                for (int j=0;j<=i;++j) {
+                    if (host[j]) cudaFreeHost(host[j]);
+                    if (ev[j]) cudaEventDestroy(ev[j]);
+                    host[j]=nullptr;
+                    ev[j]=nullptr;
+                }
                 (void) cudaGetLastError();
                 return false;
             }
@@ -5686,7 +5989,7 @@ void launch_prefill_pair(const MihLayerDispatch& disp,
                          uint16_t* hh_f16,
                          float* dm_f32,
                          int64_t total_rows,
-                         cudaStream_t st) {
+                         cudaStream_t st, const MihPrefillMap* timing) {
     const dim3 gu_grid(static_cast<unsigned>((2 * disp.d_ff) / 32), static_cast<unsigned>(n_m_tiles), 1u);
     if (indexed_src_dev != nullptr) {
         mma_v2::mih_mma_v2_grouped_prefill_indexed_gu_kernel<KV, CTA_M, 32, STAGES><<<gu_grid, 128, 0, st>>>(
@@ -5695,9 +5998,11 @@ void launch_prefill_pair(const MihLayerDispatch& disp,
         mma_v2::mih_mma_v2_grouped_prefill_kernel<KV, CTA_M, 32, STAGES, true><<<gu_grid, 128, 0, st>>>(
             disp, d_tiles, n_m_tiles, xs_f16, gu_f32);
     }
+    if (timing) timing->phase(MihPrefillMap::activation);
     const unsigned sw_grid = static_cast<unsigned>((total_rows * (disp.d_ff / 128) + 3) / 4);
     mma_v2::mih_mma_v2_swiglu_wht128_f16_kernel<<<sw_grid, 128, 0, st>>>(
         gu_f32, hh_f16, static_cast<int>(total_rows), disp.d_ff);
+    if (timing) timing->phase(MihPrefillMap::down);
     const dim3 dn_grid(static_cast<unsigned>(disp.d_model / 32), static_cast<unsigned>(n_m_tiles), 1u);
     mma_v2::mih_mma_v2_grouped_prefill_kernel<KV, CTA_M, 32, STAGES, false><<<dn_grid, 128, 0, st>>>(
         disp, d_tiles, n_m_tiles, hh_f16, dm_f32);
@@ -5713,26 +6018,26 @@ int dispatch_prefill_tiles(const MihLayerDispatch& disp,
                            uint16_t* hh_f16,
                            float* dm_f32,
                            int64_t total_rows,
-                           cudaStream_t st) {
+                           cudaStream_t st, const MihPrefillMap* timing) {
     if (cta_m == 16) {
         switch (disp.kv) {
-            case 4: launch_prefill_pair<4, 16, 4>(disp, d_tiles, n_m_tiles, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st); break;
-            case 5: launch_prefill_pair<5, 16, 4>(disp, d_tiles, n_m_tiles, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st); break;
-            case 6: launch_prefill_pair<6, 16, 4>(disp, d_tiles, n_m_tiles, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st); break;
+            case 4: launch_prefill_pair<4, 16, 4>(disp, d_tiles, n_m_tiles, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st, timing); break;
+            case 5: launch_prefill_pair<5, 16, 4>(disp, d_tiles, n_m_tiles, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st, timing); break;
+            case 6: launch_prefill_pair<6, 16, 4>(disp, d_tiles, n_m_tiles, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st, timing); break;
             default: return 1;
         }
     } else if (cta_m == 32) {
         switch (disp.kv) {
-            case 4: launch_prefill_pair<4, 32, 3>(disp, d_tiles, n_m_tiles, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st); break;
-            case 5: launch_prefill_pair<5, 32, 3>(disp, d_tiles, n_m_tiles, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st); break;
-            case 6: launch_prefill_pair<6, 32, 3>(disp, d_tiles, n_m_tiles, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st); break;
+            case 4: launch_prefill_pair<4, 32, 3>(disp, d_tiles, n_m_tiles, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st, timing); break;
+            case 5: launch_prefill_pair<5, 32, 3>(disp, d_tiles, n_m_tiles, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st, timing); break;
+            case 6: launch_prefill_pair<6, 32, 3>(disp, d_tiles, n_m_tiles, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st, timing); break;
             default: return 1;
         }
     } else {
         switch (disp.kv) {
-            case 4: launch_prefill_pair<4, 64, 2>(disp, d_tiles, n_m_tiles, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st); break;
-            case 5: launch_prefill_pair<5, 64, 2>(disp, d_tiles, n_m_tiles, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st); break;
-            case 6: launch_prefill_pair<6, 64, 2>(disp, d_tiles, n_m_tiles, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st); break;
+            case 4: launch_prefill_pair<4, 64, 2>(disp, d_tiles, n_m_tiles, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st, timing); break;
+            case 5: launch_prefill_pair<5, 64, 2>(disp, d_tiles, n_m_tiles, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st, timing); break;
+            case 6: launch_prefill_pair<6, 64, 2>(disp, d_tiles, n_m_tiles, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st, timing); break;
             default: return 1;
         }
     }
@@ -5815,7 +6120,7 @@ int dispatch_v3_buckets_kv(const MihLayerDispatch& disp,
                            uint16_t* hh_f16,
                            float* dm_f32,
                            int64_t total_rows,
-                           cudaStream_t st) {
+                           cudaStream_t st, const MihPrefillMap* timing) {
     // 1. Gate + Up across all non-empty M-buckets
     if (n128 > 0 && launch_v3_gu_bucket<KV, 128, 32, 2, 4, 2, 1>(disp, d_tiles + off128, n128, xs_f16, indexed_src_dev, gu_f32, st) != cudaSuccess) return 2;
     if (n64  > 0 && launch_v3_gu_bucket<KV,  64, 32, 1, 4, 2, 2>(disp, d_tiles + off64,  n64,  xs_f16, indexed_src_dev, gu_f32, st) != cudaSuccess) return 2;
@@ -5833,10 +6138,12 @@ int dispatch_v3_buckets_kv(const MihLayerDispatch& disp,
     }
 
     // 2. Single fused SwiGLU + WHT-128 across all rows
+    if (timing) timing->phase(MihPrefillMap::activation);
     const unsigned sw_grid = static_cast<unsigned>((total_rows * (disp.d_ff / 128) + 3) / 4);
     mma_v2::mih_mma_v2_swiglu_wht128_f16_kernel<<<sw_grid, 128, 0, st>>>(
         gu_f32, hh_f16, static_cast<int>(total_rows), disp.d_ff);
 
+    if (timing) timing->phase(MihPrefillMap::down);
     // 3. Down projection across all non-empty M-buckets (128x64 when d_model % 64 == 0)
     if (n128 > 0) {
         const cudaError_t e = ((disp.d_model % 64) == 0)
@@ -5866,11 +6173,11 @@ int dispatch_v3_buckets(const MihLayerDispatch& disp,
                         uint16_t* hh_f16,
                         float* dm_f32,
                         int64_t total_rows,
-                        cudaStream_t st) {
+                        cudaStream_t st, const MihPrefillMap* timing) {
     switch (disp.kv) {
-        case 4: return dispatch_v3_buckets_kv<4>(disp, d_tiles, off128, n128, off64, n64, off32, n32, off16, n16, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st);
-        case 5: return dispatch_v3_buckets_kv<5>(disp, d_tiles, off128, n128, off64, n64, off32, n32, off16, n16, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st);
-        case 6: return dispatch_v3_buckets_kv<6>(disp, d_tiles, off128, n128, off64, n64, off32, n32, off16, n16, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st);
+        case 4: return dispatch_v3_buckets_kv<4>(disp, d_tiles, off128, n128, off64, n64, off32, n32, off16, n16, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st, timing);
+        case 5: return dispatch_v3_buckets_kv<5>(disp, d_tiles, off128, n128, off64, n64, off32, n32, off16, n16, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st, timing);
+        case 6: return dispatch_v3_buckets_kv<6>(disp, d_tiles, off128, n128, off64, n64, off32, n32, off16, n16, xs_f16, indexed_src_dev, gu_f32, hh_f16, dm_f32, total_rows, st, timing);
         default: return 1;
     }
 }
@@ -5884,7 +6191,7 @@ int mih_mma_v2_prefill_layer_cuda(const MihLayerDispatch& disp,
                                   uint16_t* xs_f16, float* gu_f32, uint16_t* hh_f16, float* dm_f32,
                                   void* tile_scratch_dev, size_t tile_scratch_bytes,
                                   void* stream,
-                                  int64_t n_unique_tok) {
+                                  int64_t n_unique_tok, MihPrefillMap* resolved) {
     if (!disp.base_layer_dev || disp.res_tier != 0 || disp.is_5trit ||
         !(disp.kv == 4 || disp.kv == 5 || disp.kv == 6) ||
         (disp.d_model % 128) != 0 || (disp.d_ff % 128) != 0 ||
@@ -5893,10 +6200,39 @@ int mih_mma_v2_prefill_layer_cuda(const MihLayerDispatch& disp,
         return 1;
     }
     if (n_groups <= 0 || total_rows <= 0) return 0;
+    if (n_groups>disp.n_experts || total_rows>INT32_MAX || (uintptr_t(tile_scratch_dev)&15u) ||
+        (resolved && disp.kv!=5 && disp.kv!=6)) return 1;
 
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    if (v095k::eligible(disp)) {
+        for (int64_t gi=0; gi<n_groups; ++gi) {
+            const int e=order_host[gi];
+            if (e<0 || e>=disp.n_experts) return 1;
+            const int o=off_host[e], nr=cnt_host[e];
+            if (o<0 || nr<=0 || int64_t(o)+nr>total_rows) return 1;
+            const uint64_t addr_e = prefill_address(disp, e, resolved);
+            if (!addr_e) return 1;
+            const auto st=static_cast<cudaStream_t>(stream);
+            auto* xs=xs_f16+size_t(o)*2048;
+            mma_v2::mih_mma_v2_gather_wht128_f16_kernel<<<nr*4,128,0,st>>>(
+                mixed_h_f16,src_dev+o,xs,nr,2048);
+            const v095k::Plan one{nullptr,nullptr,nullptr,nullptr,nullptr,
+                               reinterpret_cast<const uint8_t*>(addr_e),nr};
+            auto* gu=gu_f32+size_t(o)*1024;
+            auto* hh=hh_f16+size_t(o)*512;
+            v095k::launch<true,false>(disp,one,1,nr,xs,gu,nullptr,st);
+            mma_v2::mih_mma_v2_swiglu_wht128_f16_kernel<<<nr,128,0,st>>>(gu,hh,nr,512);
+            v095k::launch<false,false>(disp,one,1,nr,hh,dm_f32+size_t(o)*2048,nullptr,st);
+        }
+        return cudaGetLastError()==cudaSuccess ? 0 : 2;
+    }
+#endif
     int32_t max_cnt = 1;
     for (int64_t gi = 0; gi < n_groups; ++gi) {
-        const int32_t c = cnt_host[order_host[gi]];
+        const int e=order_host[gi];
+        if (e<0 || e>=disp.n_experts) return 1;
+        const int32_t c = cnt_host[e];
+        if (c<1 || off_host[e]<0 || int64_t(off_host[e])+c>total_rows) return 1;
         if (c > max_cnt) max_cnt = c;
     }
     static const int ctam_override = [] {
@@ -5954,27 +6290,29 @@ int mih_mma_v2_prefill_layer_cuda(const MihLayerDispatch& disp,
         b16.reserve(static_cast<size_t>(n_groups));
         for (int64_t gi = 0; gi < n_groups; ++gi) {
             const int32_t e = order_host[gi];
+            const uint64_t addr=prefill_address(disp,e,resolved);
+            if (!addr) return 1;
             const int32_t o0 = off_host[e];
             int32_t r = 0;
             int32_t rem = cnt_host[e];
             while (v3_max_ctam >= 128 && rem >= 96) {
                 const int32_t rc = (rem < 128) ? rem : 128;
-                b128.push_back(mma_v2::MihMmaMTile{e, o0 + r, rc, 0});
+                b128.push_back(mma_v2::MihMmaMTile{addr, o0 + r, rc});
                 r += rc; rem -= rc;
             }
             while (v3_max_ctam >= 64 && rem >= 48) {
                 const int32_t rc = (rem < 64) ? rem : 64;
-                b64.push_back(mma_v2::MihMmaMTile{e, o0 + r, rc, 0});
+                b64.push_back(mma_v2::MihMmaMTile{addr, o0 + r, rc});
                 r += rc; rem -= rc;
             }
             while (rem >= 20) {
                 const int32_t rc = (rem < 32) ? rem : 32;
-                b32.push_back(mma_v2::MihMmaMTile{e, o0 + r, rc, 0});
+                b32.push_back(mma_v2::MihMmaMTile{addr, o0 + r, rc});
                 r += rc; rem -= rc;
             }
             while (rem > 0) {
                 const int32_t rc = (rem < 16) ? rem : 16;
-                b16.push_back(mma_v2::MihMmaMTile{e, o0 + r, rc, 0});
+                b16.push_back(mma_v2::MihMmaMTile{addr, o0 + r, rc});
                 r += rc; rem -= rc;
             }
         }
@@ -5992,12 +6330,14 @@ int mih_mma_v2_prefill_layer_cuda(const MihLayerDispatch& disp,
     } else {
         for (int64_t gi = 0; gi < n_groups; ++gi) {
             const int32_t e = order_host[gi];
+            const uint64_t addr=prefill_address(disp,e,resolved);
+            if (!addr) return 1;
             const int32_t o0 = off_host[e];
             const int32_t ne = cnt_host[e];
             for (int32_t r = 0; r < ne; r += cta_m) {
                 if (n_m_tiles >= MihMmaTileRing::kMaxTiles) return 3;
                 const int32_t rc = (ne - r < cta_m) ? (ne - r) : cta_m;
-                h_tiles[n_m_tiles++] = mma_v2::MihMmaMTile{e, o0 + r, rc, 0};
+                h_tiles[n_m_tiles++] = mma_v2::MihMmaMTile{addr, o0 + r, rc};
             }
         }
     }
@@ -6024,24 +6364,31 @@ int mih_mma_v2_prefill_layer_cuda(const MihLayerDispatch& disp,
             mixed_h_f16, src_dev, xs_f16, static_cast<int>(total_rows), disp.d_model);
     }
 
+    if (resolved) {
+        for (int j=0;j<n_m_tiles;++j) resolved->count(h_tiles[j].addr,disp.base_expert_bytes);
+        resolved->phase(MihPrefillMap::gu);
+    }
     const int rc = use_v3
         ? dispatch_v3_buckets(disp, d_tiles, off128, n128, off64, n64, off32, n32, off16, n16,
                               xs_f16, use_basis_persist ? src_dev : nullptr,
-                              gu_f32, hh_f16, dm_f32, total_rows, st)
+                              gu_f32, hh_f16, dm_f32, total_rows, st, resolved)
         : dispatch_prefill_tiles(disp, cta_m, d_tiles, n_m_tiles, xs_f16,
                                  use_basis_persist ? src_dev : nullptr,
-                                 gu_f32, hh_f16, dm_f32, total_rows, st);
-    if (rc != 0) return rc;
-
-    if (cudaEventRecord(ring.ev[slot], st) != cudaSuccess) return 2;
+                                 gu_f32, hh_f16, dm_f32, total_rows, st, resolved);
+    if (resolved) resolved->phase(MihPrefillMap::end);
+    // Fence even a partial dispatch before recycling the pinned page.
+    if (cudaEventRecord(ring.ev[slot], st) != cudaSuccess) {
+        (void)cudaStreamSynchronize(st);
+        return 2;
+    }
     ring.armed[slot] = true;
-    return 0;
+    return rc;
 }
 
 int mih_mma_v2_prefill_single_cuda(const MihLayerDispatch& disp, int expert_idx, int nr,
                                    uint16_t* xs_f16, float* gu_f32, uint16_t* hh_f16, float* dm_f32,
                                    void* tile_scratch_dev, size_t tile_scratch_bytes,
-                                   void* stream) {
+                                   void* stream, MihPrefillMap* resolved) {
     if (!disp.base_layer_dev || disp.res_tier != 0 || disp.is_5trit ||
         !(disp.kv == 4 || disp.kv == 5 || disp.kv == 6) ||
         expert_idx < 0 || expert_idx >= disp.n_experts ||
@@ -6050,6 +6397,20 @@ int mih_mma_v2_prefill_single_cuda(const MihLayerDispatch& disp, int expert_idx,
         return 1;
     }
     if (nr <= 0) return 0;
+    const uint64_t addr=prefill_address(disp,expert_idx,resolved);
+    if (!addr || (uintptr_t(tile_scratch_dev)&15u)) return 1;
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    if (v095k::eligible(disp)) {
+        const auto st=static_cast<cudaStream_t>(stream);
+        const v095k::Plan one{nullptr,nullptr,nullptr,nullptr,nullptr,
+                            reinterpret_cast<const uint8_t*>(addr),nr};
+        mma_v2::mih_mma_v2_gather_wht128_f16_kernel<<<nr*4,128,0,st>>>(xs_f16,nullptr,xs_f16,nr,2048);
+        v095k::launch<true,false>(disp,one,1,nr,xs_f16,gu_f32,nullptr,st);
+        mma_v2::mih_mma_v2_swiglu_wht128_f16_kernel<<<nr,128,0,st>>>(gu_f32,hh_f16,nr,512);
+        v095k::launch<false,false>(disp,one,1,nr,hh_f16,dm_f32,nullptr,st);
+        return cudaGetLastError()==cudaSuccess ? 0 : 2;
+    }
+#endif
     const int cta_m = (nr <= 16) ? 16 : ((nr <= 32) ? 32 : 64);
 
     auto& ring = mih_mma_tile_ring();
@@ -6073,35 +6434,35 @@ int mih_mma_v2_prefill_single_cuda(const MihLayerDispatch& disp, int expert_idx,
         while (rem >= 96) {
             if (n_m_tiles >= MihMmaTileRing::kMaxTiles) return 3;
             const int rc = (rem < 128) ? rem : 128;
-            h_tiles[n_m_tiles++] = mma_v2::MihMmaMTile{expert_idx, r, rc, 0};
+            h_tiles[n_m_tiles++] = mma_v2::MihMmaMTile{addr, r, rc};
             r += rc; rem -= rc; ++n128;
         }
         off64 = n_m_tiles;
         while (rem >= 48) {
             if (n_m_tiles >= MihMmaTileRing::kMaxTiles) return 3;
             const int rc = (rem < 64) ? rem : 64;
-            h_tiles[n_m_tiles++] = mma_v2::MihMmaMTile{expert_idx, r, rc, 0};
+            h_tiles[n_m_tiles++] = mma_v2::MihMmaMTile{addr, r, rc};
             r += rc; rem -= rc; ++n64;
         }
         off32 = n_m_tiles;
         while (rem >= 20) {
             if (n_m_tiles >= MihMmaTileRing::kMaxTiles) return 3;
             const int rc = (rem < 32) ? rem : 32;
-            h_tiles[n_m_tiles++] = mma_v2::MihMmaMTile{expert_idx, r, rc, 0};
+            h_tiles[n_m_tiles++] = mma_v2::MihMmaMTile{addr, r, rc};
             r += rc; rem -= rc; ++n32;
         }
         off16 = n_m_tiles;
         while (rem > 0) {
             if (n_m_tiles >= MihMmaTileRing::kMaxTiles) return 3;
             const int rc = (rem < 16) ? rem : 16;
-            h_tiles[n_m_tiles++] = mma_v2::MihMmaMTile{expert_idx, r, rc, 0};
+            h_tiles[n_m_tiles++] = mma_v2::MihMmaMTile{addr, r, rc};
             r += rc; rem -= rc; ++n16;
         }
     } else {
         for (int r = 0; r < nr; r += cta_m) {
             if (n_m_tiles >= MihMmaTileRing::kMaxTiles) return 3;
             const int rc = (nr - r < cta_m) ? (nr - r) : cta_m;
-            h_tiles[n_m_tiles++] = mma_v2::MihMmaMTile{expert_idx, r, rc, 0};
+            h_tiles[n_m_tiles++] = mma_v2::MihMmaMTile{addr, r, rc};
         }
     }
 
@@ -6118,15 +6479,22 @@ int mih_mma_v2_prefill_single_cuda(const MihLayerDispatch& disp, int expert_idx,
     mma_v2::mih_mma_v2_gather_wht128_f16_kernel<<<rot_grid, 128, 0, st>>>(
         xs_f16, nullptr, xs_f16, nr, disp.d_model);
 
+    if (resolved) {
+        for (int j=0;j<n_m_tiles;++j) resolved->count(h_tiles[j].addr,disp.base_expert_bytes);
+        resolved->phase(MihPrefillMap::gu);
+    }
     const int rc = use_v3
         ? dispatch_v3_buckets(disp, d_tiles, off128, n128, off64, n64, off32, n32, off16, n16,
-                              xs_f16, nullptr, gu_f32, hh_f16, dm_f32, nr, st)
-        : dispatch_prefill_tiles(disp, cta_m, d_tiles, n_m_tiles, xs_f16, nullptr, gu_f32, hh_f16, dm_f32, nr, st);
-    if (rc != 0) return rc;
-
-    if (cudaEventRecord(ring.ev[slot], st) != cudaSuccess) return 2;
+                              xs_f16, nullptr, gu_f32, hh_f16, dm_f32, nr, st, resolved)
+        : dispatch_prefill_tiles(disp, cta_m, d_tiles, n_m_tiles, xs_f16, nullptr, gu_f32, hh_f16, dm_f32, nr, st, resolved);
+    if (resolved) resolved->phase(MihPrefillMap::end);
+    // Fence even a partial dispatch before recycling the pinned page.
+    if (cudaEventRecord(ring.ev[slot], st) != cudaSuccess) {
+        (void)cudaStreamSynchronize(st);
+        return 2;
+    }
     ring.armed[slot] = true;
-    return 0;
+    return rc;
 }
 
 __global__ void mih_shadow_remap_ptrs_kernel(
@@ -6212,6 +6580,373 @@ int mih_shadow_remap_ptrs_cuda(const unsigned long long* p_ptr_in,
         base_expert_bytes,
         static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(shadow_bank_dev)),
         d_sh_ids, d_sh_cnt, cap_groups, p_ptr_out, d_stats);
+    return cudaGetLastError() == cudaSuccess ? 0 : 2;
+}
+
+// RI-569b: In-graph coalesced uint4 cold-miss bulk staging kernel for 8/12/16 GiB MIH1 partial-VRAM.
+// Hot CTAs exit in ~3 instructions; cold CTAs claim a ring slot atomically (overflow keeps original ptr safely).
+__global__ void mih1_stage_cold_groups_uint4_kernel(
+    const unsigned long long* __restrict__ p_ptr_in,
+    const int32_t* __restrict__ p_counts,
+    unsigned long long vram_slab_lo,
+    unsigned long long vram_slab_hi,
+    unsigned long long ring_base,
+    uint32_t ring_slots,
+    uint64_t expert_bytes,
+    uint32_t* __restrict__ d_ring_ctr,
+    unsigned long long* __restrict__ p_ptr_out)
+{
+    const int g = static_cast<int>(blockIdx.x);
+    if (g >= p_counts[0]) return;
+
+    const unsigned long long ptr = p_ptr_in[g];
+    if (ptr == 0ull || (ptr >= vram_slab_lo && ptr < vram_slab_hi) || (expert_bytes & 15ull) != 0ull) {
+        if (threadIdx.x == 0u) p_ptr_out[g] = ptr;
+        return;
+    }
+
+    __shared__ uint32_t s_slot;
+    if (threadIdx.x == 0u) {
+        s_slot = atomicAdd(d_ring_ctr, 1u);
+    }
+    __syncthreads();
+
+    const uint32_t slot = s_slot;
+    if (slot >= ring_slots) {
+        if (threadIdx.x == 0u) p_ptr_out[g] = ptr;
+        return;
+    }
+
+    const unsigned long long dst_addr = ring_base + static_cast<unsigned long long>(slot) * expert_bytes;
+    const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(static_cast<uintptr_t>(ptr));
+    uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(static_cast<uintptr_t>(dst_addr));
+    const size_t n_vec = static_cast<size_t>(expert_bytes >> 4);
+    for (size_t i = static_cast<size_t>(threadIdx.x); i < n_vec; i += static_cast<size_t>(blockDim.x)) {
+        uint4 v;
+#if defined(__CUDA_ARCH__)
+        asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "l"(src4 + i));
+#else
+        v = src4[i];
+#endif
+        dst4[i] = v;
+    }
+    if (threadIdx.x == 0u) {
+        p_ptr_out[g] = dst_addr;
+    }
+}
+
+int mih1_stage_cold_groups_cuda(const unsigned long long* p_ptr_in,
+                                const int32_t* p_counts,
+                                const uint8_t* vram_slab_base,
+                                uint64_t vram_slab_bytes,
+                                uint8_t* ring_base,
+                                uint32_t ring_slots,
+                                uint64_t expert_bytes,
+                                int cap_groups,
+                                uint32_t* d_ring_ctr_layer,
+                                unsigned long long* p_ptr_out,
+                                void* stream) {
+    if (!p_ptr_in || !p_counts || !vram_slab_base || !ring_base || !d_ring_ctr_layer || !p_ptr_out ||
+        cap_groups <= 0 || ring_slots == 0u || expert_bytes == 0u) {
+        return 1;
+    }
+    const auto st = reinterpret_cast<cudaStream_t>(stream);
+    if (cudaMemsetAsync(d_ring_ctr_layer, 0, sizeof(uint32_t), st) != cudaSuccess) {
+        return 2;
+    }
+    const unsigned long long lo = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vram_slab_base));
+    const unsigned long long hi = lo + static_cast<unsigned long long>(vram_slab_bytes);
+    const unsigned long long rb = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ring_base));
+    mih1_stage_cold_groups_uint4_kernel<<<static_cast<unsigned>(cap_groups), 256u, 0, st>>>(
+        p_ptr_in, p_counts, lo, hi, rb, ring_slots, expert_bytes, d_ring_ctr_layer, p_ptr_out);
+    return cudaGetLastError() == cudaSuccess ? 0 : 2;
+}
+
+// =================================================================================================
+// RI-586/RI-590 Compute-Near-Data Split-MoE (CPU/GPU Overlap, CUDA-Graph-safe mapped doorbell)
+// Zero edits to existing hot kernels above.
+// =================================================================================================
+
+static __device__ __forceinline__ uint32_t cnd_ld_acquire_sys_u32(const volatile uint32_t* ptr) {
+    uint32_t v = 0u;
+#if defined(__CUDA_ARCH__)
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+#else
+    v = *ptr;
+#endif
+    return v;
+}
+
+static __device__ __forceinline__ void cnd_st_release_sys_u32(volatile uint32_t* ptr, uint32_t v) {
+#if defined(__CUDA_ARCH__)
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(ptr), "r"(v) : "memory");
+#else
+    *ptr = v;
+#endif
+}
+
+__global__ void cnd_ring_doorbell_kernel(
+    const unsigned long long* __restrict__ p_ptr_in,
+    const int32_t* __restrict__ p_start_in,
+    const int32_t* __restrict__ p_counts_in,
+    const int32_t* __restrict__ p_dst_in,
+    const int32_t* __restrict__ p_tok_in,
+    const float* __restrict__ d_x_f32,
+    int n_tok,
+    int cap_groups,
+    int layer,
+    int d_model,
+    int d_ff,
+    int kv,
+    int max_ta,
+    unsigned long long vram_lo,
+    unsigned long long vram_hi,
+    unsigned long long host_lo,
+    unsigned long long host_hi,
+    unsigned long long expert_bytes,
+    int n_experts,
+    const int32_t* __restrict__ d_q4_slot,
+    uint32_t* __restrict__ d_seq_ctr,
+    uint32_t* __restrict__ d_active_seq,
+    unsigned long long* __restrict__ d_gpu_gp,
+    int32_t* __restrict__ d_gpu_gs,
+    int32_t* __restrict__ d_gpu_gn,
+    int32_t* __restrict__ d_gpu_p_dst,
+    int32_t* __restrict__ d_gpu_p_tok,
+    CndMailboxPod* __restrict__ mb)
+{
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+
+    int ng = p_counts_in[0];
+    if (ng < 0) ng = 0;
+    if (ng > cap_groups) ng = cap_groups;
+    if (ng > static_cast<int>(kCndMaxGpuCap)) ng = static_cast<int>(kCndMaxGpuCap);
+
+    const bool can_claim = (mb != nullptr) && (mb->shutdown == 0u) && (max_ta > 0) &&
+                           (d_model > 0 && d_model <= static_cast<int>(kCndMaxDim)) &&
+                           (d_ff > 0 && d_ff <= static_cast<int>(kCndMaxFf)) &&
+                           (n_tok > 0 && n_tok <= static_cast<int>(kCndMaxToks)) &&
+                           (host_hi > host_lo);
+
+    int tok_map[kCndMaxToks];
+    for (int t = 0; t < static_cast<int>(kCndMaxToks); ++t) tok_map[t] = -1;
+
+    uint32_t cpu_g = 0u;
+    uint32_t cpu_e = 0u;
+    uint32_t cpu_t = 0u;
+    uint64_t dma_g = 0ull;
+    int gpu_g = 0;
+    int gpu_e = 0;
+
+    for (int g = 0; g < ng; ++g) {
+        const unsigned long long ptr = p_ptr_in[g];
+        const int s0 = p_start_in[g];
+        const int cnt = p_start_in[g + 1] - s0;
+        if (cnt <= 0) continue;
+
+        const bool is_vram_hot = (ptr >= vram_lo && ptr < vram_hi);
+        const bool is_cold_host = (!is_vram_hot) && (ptr >= host_lo && ptr < host_hi);
+        bool has_q4 = true;
+        if (d_q4_slot != nullptr && is_cold_host && expert_bytes > 0ull && n_experts > 0) {
+            const uint64_t e = static_cast<uint64_t>(ptr - host_lo) / expert_bytes;
+            has_q4 = (e < static_cast<uint64_t>(n_experts)) &&
+                     (d_q4_slot[static_cast<size_t>(layer) * static_cast<size_t>(n_experts) + static_cast<size_t>(e)] >= 0);
+        }
+        const bool claim = can_claim && is_cold_host && has_q4 && (cnt <= max_ta) &&
+                           (cpu_g < kCndMaxGroups) &&
+                           (cpu_e + static_cast<uint32_t>(cnt) <= kCndMaxEnts) &&
+                           (gpu_e <= static_cast<int>(kCndMaxGpuCap));
+
+        bool tok_ok = claim;
+        if (claim) {
+            for (int i = 0; i < cnt; ++i) {
+                const int tok = p_tok_in[s0 + i];
+                if (tok < 0 || tok >= n_tok || tok >= static_cast<int>(kCndMaxToks)) {
+                    tok_ok = false;
+                    break;
+                }
+            }
+        }
+
+        if (tok_ok) {
+            mb->exp_off[cpu_g] = static_cast<uint64_t>(ptr - host_lo);
+            mb->grp_s0[cpu_g] = static_cast<uint16_t>(cpu_e);
+            mb->grp_cnt[cpu_g] = static_cast<uint16_t>(cnt);
+            for (int i = 0; i < cnt; ++i) {
+                const int tok = p_tok_in[s0 + i];
+                int tslot = tok_map[tok];
+                if (tslot < 0) {
+                    tslot = static_cast<int>(cpu_t++);
+                    tok_map[tok] = tslot;
+                    const float4* src4 = reinterpret_cast<const float4*>(d_x_f32 + static_cast<size_t>(tok) * d_model);
+                    float4* dst4 = reinterpret_cast<float4*>(mb->x_buf + static_cast<size_t>(tslot) * d_model);
+                    const int n4 = d_model >> 2;
+                    for (int k = 0; k < n4; ++k) dst4[k] = src4[k];
+                }
+                mb->ent_dst[cpu_e + i] = p_dst_in[s0 + i];
+                mb->ent_tok_slot[cpu_e + i] = static_cast<uint16_t>(tslot);
+            }
+            cpu_e += static_cast<uint32_t>(cnt);
+            ++cpu_g;
+        } else {
+            if (is_cold_host) ++dma_g;
+            if (gpu_g < static_cast<int>(kCndMaxGpuCap) &&
+                gpu_e + cnt <= static_cast<int>(kCndMaxGpuCap)) {
+                d_gpu_gp[gpu_g] = ptr;
+                d_gpu_gs[gpu_g] = gpu_e;
+                for (int i = 0; i < cnt; ++i) {
+                    d_gpu_p_dst[gpu_e + i] = p_dst_in[s0 + i];
+                    d_gpu_p_tok[gpu_e + i] = p_tok_in[s0 + i];
+                }
+                gpu_e += cnt;
+                ++gpu_g;
+            }
+        }
+    }
+
+    d_gpu_gs[gpu_g] = gpu_e;
+    d_gpu_gn[0] = gpu_g;
+    d_gpu_gn[1] = p_counts_in[1];
+    d_gpu_gn[2] = p_counts_in[2];
+    d_gpu_gn[3] = p_counts_in[3];
+
+    if (mb != nullptr) {
+        if (dma_g > 0ull) mb->gpu_dma_groups += dma_g;
+        if (cpu_g > 0u) mb->gpu_claimed_groups += static_cast<uint64_t>(cpu_g);
+    }
+
+    if (cpu_g > 0u) {
+        mb->layer = static_cast<uint32_t>(layer);
+        mb->n_groups = cpu_g;
+        mb->n_ents = cpu_e;
+        mb->n_toks = cpu_t;
+        mb->d_model = static_cast<uint32_t>(d_model);
+        mb->d_ff = static_cast<uint32_t>(d_ff);
+        mb->kv = static_cast<uint32_t>(kv);
+
+        uint32_t seq = *d_seq_ctr;
+        if (seq == 0u) seq = 1u;
+        *d_seq_ctr = seq + 1u;
+        *d_active_seq = seq;
+
+        __threadfence_system();
+        cnd_st_release_sys_u32(&mb->req_seq, seq);
+    } else {
+        *d_active_seq = 0u;
+    }
+}
+
+__global__ void cnd_wait_and_add_kernel(
+    const uint32_t* __restrict__ d_active_seq,
+    CndMailboxPod* __restrict__ mb,
+    int d_model,
+    float* __restrict__ dst_buf)
+{
+    __shared__ uint32_t s_ready;
+    __shared__ uint32_t s_n_ents;
+
+    if (threadIdx.x == 0u) {
+        s_ready = 0u;
+        s_n_ents = 0u;
+        const uint32_t my_seq = *d_active_seq;
+        if (my_seq != 0u && mb != nullptr) {
+            const long long t0 = clock64();
+            constexpr long long kTimeoutCycles = 5000000000LL;  // ~2 s safety cap against TDR hangs
+            for (;;) {
+                const uint32_t ds = cnd_ld_acquire_sys_u32(&mb->done_seq);
+                if (ds == my_seq) {
+                    s_ready = 1u;
+                    s_n_ents = mb->n_ents;
+                    break;
+                }
+                if (mb->shutdown != 0u) {
+                    break;
+                }
+                if ((clock64() - t0) > kTimeoutCycles) {
+                    mb->gpu_timeouts += 1ull;
+                    break;
+                }
+#if defined(__CUDA_ARCH__)
+                __nanosleep(200);
+#endif
+            }
+        }
+    }
+    __syncthreads();
+
+    if (s_ready == 0u) return;
+    const uint32_t n_ents = (s_n_ents <= kCndMaxEnts) ? s_n_ents : kCndMaxEnts;
+    const int n4 = d_model >> 2;
+    for (uint32_t e = 0u; e < n_ents; ++e) {
+        const int dst_row = mb->ent_dst[e];
+        const float4* src4 = reinterpret_cast<const float4*>(mb->y_ent_buf + static_cast<size_t>(e) * d_model);
+        float4* dst4 = reinterpret_cast<float4*>(dst_buf + static_cast<size_t>(dst_row) * d_model);
+        for (int k = static_cast<int>(threadIdx.x); k < n4; k += static_cast<int>(blockDim.x)) {
+            dst4[k] = src4[k];
+        }
+    }
+}
+
+int cnd_ring_doorbell_cuda(const unsigned long long* p_ptr_in,
+                           const int32_t* p_start_in,
+                           const int32_t* p_counts_in,
+                           const int32_t* p_dst_in,
+                           const int32_t* p_tok_in,
+                           const float* d_x_f32,
+                           int n_tok,
+                           int cap_groups,
+                           int layer,
+                           int d_model,
+                           int d_ff,
+                           int kv,
+                           int max_ta,
+                           const uint8_t* vram_slab_base,
+                           uint64_t vram_slab_bytes,
+                           const uint8_t* host_layer_dev,
+                           uint64_t host_layer_bytes,
+                           uint64_t expert_bytes,
+                           int n_experts,
+                           const int32_t* d_q4_slot,
+                           uint32_t* d_seq_ctr,
+                           uint32_t* d_active_seq,
+                           unsigned long long* d_gpu_gp,
+                           int32_t* d_gpu_gs,
+                           int32_t* d_gpu_gn,
+                           int32_t* d_gpu_p_dst,
+                           int32_t* d_gpu_p_tok,
+                           CndMailboxPod* mailbox_dev,
+                           void* stream) {
+    if (!p_ptr_in || !p_start_in || !p_counts_in || !p_dst_in || !p_tok_in || !d_x_f32 ||
+        !d_seq_ctr || !d_active_seq || !d_gpu_gp || !d_gpu_gs || !d_gpu_gn || !d_gpu_p_dst || !d_gpu_p_tok ||
+        !mailbox_dev || cap_groups <= 0) {
+        return 1;
+    }
+    const auto st = reinterpret_cast<cudaStream_t>(stream);
+    const unsigned long long vlo = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vram_slab_base));
+    const unsigned long long vhi = vlo + static_cast<unsigned long long>(vram_slab_bytes);
+    const unsigned long long hlo = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(host_layer_dev));
+    const unsigned long long hhi = hlo + static_cast<unsigned long long>(host_layer_bytes);
+    cnd_ring_doorbell_kernel<<<1u, 1u, 0, st>>>(
+        p_ptr_in, p_start_in, p_counts_in, p_dst_in, p_tok_in, d_x_f32,
+        n_tok, cap_groups, layer, d_model, d_ff, kv, max_ta,
+        vlo, vhi, hlo, hhi, static_cast<unsigned long long>(expert_bytes), n_experts, d_q4_slot,
+        d_seq_ctr, d_active_seq, d_gpu_gp, d_gpu_gs, d_gpu_gn, d_gpu_p_dst, d_gpu_p_tok,
+        mailbox_dev);
+    return cudaGetLastError() == cudaSuccess ? 0 : 2;
+}
+
+int cnd_wait_and_add_cuda(const uint32_t* d_active_seq,
+                          CndMailboxPod* mailbox_dev,
+                          int d_model,
+                          float* dst_buf,
+                          void* stream) {
+    if (!d_active_seq || !mailbox_dev || !dst_buf || d_model <= 0 || (d_model & 3) != 0) {
+        return 1;
+    }
+    const auto st = reinterpret_cast<cudaStream_t>(stream);
+    cnd_wait_and_add_kernel<<<1u, 256u, 0, st>>>(d_active_seq, mailbox_dev, d_model, dst_buf);
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 

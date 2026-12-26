@@ -39,6 +39,7 @@ struct DeviceView {
     int32_t n_sets = 0;
     int32_t n_slots = 0;
     bool cache_active = false;
+    bool deferred = false;
 };
 
 struct State {

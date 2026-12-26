@@ -20,6 +20,14 @@
 // Requires the default native decode configuration (native projections, fused GR, fused GDN, fast attention and
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
+#include "haro/core/ri556.hpp"
+#include "haro/core/tree_layout.hpp"
+#include "haro/core/ri510.hpp"
+#include "haro/core/mih5_commit.hpp"
+#include "haro/core/ri549.hpp"
+#include "haro/core/ri556_wave3.hpp"
+#include "haro/core/wave2_layout.hpp"
+namespace haro::wave2 { struct Wave2Arena; }
 
 #include <cstdio>
 
@@ -42,6 +50,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -87,6 +96,7 @@ struct AdaptGate {
 class NativeHead;
 class RemoteExpertOpt;
 class MihRuntime;
+struct Runtime6;
 class LoraRouterRuntime;
 
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
@@ -106,6 +116,13 @@ class Verifier {
 public:
     Verifier() = default;
     ~Verifier();
+    // A forest is one synchronized flight. Acquire fresh leases before each run.
+    bool bind_forest(wave2::Forest&,int root,int slot,int pos,int limit,int allowance,uint64_t epoch) const;
+    bool reserve_singletons(const std::vector<SessionState*>&,std::string& err);
+    bool supports_forest(const wave2::Forest&,std::string&) const;
+    bool run_forest(wave2::Forest&,wave2::Result&,std::string&);
+    bool commit_paths(const wave2::Forest&,const wave2::Result&,const std::atomic<bool>*,std::string&);
+    void discard_forest();
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; } // before init/capture
@@ -139,15 +156,19 @@ public:
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    const tree::GraphWork& last_work() const { return last_work_; }
+    int solo_tile() const { return solo_tile_; }
+    tree::ForkStats fork_stats() const { return fork_stats_; }
+    bool oracle_restore(std::string& err);
     bool supports_tree_window(int count) const {
 #if defined(HARO_GPU_METAL)
         return false;
 #else
-        return next_ == nullptr && lb_ == 0 && count > 1 && count <= max_t_ && count <= 16;
+        return next_ == nullptr && lb_ == 0 && count > 1 && count <= max_t_ && count <= haro::kernels::kVerifyMaxT && count <= haro::tree::wave;
 #endif
     }
     /// Vortex-D spine-plus-leaves window. Uses a single captured graph per T
-    /// across all tree topologies (0 recaptures); delegates directly to `run()` when `!tree.has_branches()`.
+    /// across all tree topologies (0 recaptures); a fused tree also supports an all-spine layout.
     bool run_tree(const haro::vxdf::VxdfTreeSpec& tree, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                   std::string& err);
     /// --lookup-max-t: capture the T-token window graph now instead of on first use.  false with `no_vram` set: the
@@ -160,6 +181,15 @@ public:
     /// target LM head in chunks of <= 8 rows using Verifier's existing scratch (0 extra VRAM), writing greedy
     /// argmax token ids into host `out[0..T-1]`.
     bool project_R_argmax(const float* R_rows, int T, int32_t* out, std::string& err);
+#if !defined(HARO_USE_HIP) && !defined(HARO_GPU_METAL)
+    bool refine510(ri510::Plan& plan,int64_t pos,std::string& err);
+    // Greedy proposal only. Absence of resident weights leaves candidate unchanged.
+    bool self_propose(int32_t anchor, int start, int end, int32_t& candidate, std::string& err);
+    // Stage A uses inclusive layer indices and one to eight independent inputs.
+    bool self_rows(const int32_t* anchors, int rows, int first, int last,
+                   int32_t* candidates, std::string& err, bool legacy=false,
+                   int64_t retained_pos=-1, bool last_only=false);
+#endif
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// #879 GUARD: the first row of the last finished window (run, run_slot_rows, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph
@@ -168,6 +198,9 @@ public:
     /// stage).  HARO_NAN_GUARD=0: off (always -1).  HARO_NAN_INJECT=<n>[,<n>...] (debug): the n-th window the
     /// guard checks in this process (counted from 1 over every stage-with-head verifier: prompt-tail windows, decode
     /// windows and batch windows alike) reports row 0 as non-finite, so the whole response can be tested.
+    bool numerical_discard() const {
+        return outcome_==haro::kernels::mih5::v42::Result::discard;
+    }
     int nonfinite_row() const { return next_ != nullptr && !last_stage() ? next_->nonfinite_row() : nf_row_; }
     int64_t nonfinite_pos() const { return next_ != nullptr && !last_stage() ? next_->nonfinite_pos() : nf_pos_; }
     /// Row t of the last window (a batch window: each slot's own rows) held a non-finite logit.
@@ -265,6 +298,9 @@ public:
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
     bool commit(int n_keep, std::string& err);
+    // Queue only a verified linear prefix. commit() still owns publication.
+    bool prepare_commit6(int n_keep, std::string& err);
+    bool ticketed6() const { return ticket6_; }
     /// Commit a Vortex-D v0.5 tree window: keeps spine nodes `0..spine_keep-1`, and if `accepted_leaf >= spine_keep`
     /// promotes that branch leaf's GDN/QSA/tap state into slot `spine_keep` before committing `spine_keep + 1` tokens.
     bool commit_tree(int spine_keep, int accepted_leaf, std::string& err);
@@ -296,10 +332,14 @@ public:
     bool run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user,
                        int32_t* out, std::string& err);
     /// Keep every row of the last batch window.
-    bool commit_slots(std::string& err);
+    bool commit_slots(std::string& err, mih5_commit::Permit permit={});
+    bool mih5_commit_requested() const { return mih5_batch_tile_ && !ri549_tile_ && mih5_commit::enabled(); }
+    bool mih5_pending() const {
+        return mih5_flight_state_.load(std::memory_order_acquire)==mih5_commit::pending;
+    }
     /// Commit an accepted prefix in each contiguous slot group of the last window. `keep` has
     /// one entry per slot (indexed by slot ID), each in 1..that slot's group length.
-    bool commit_slot_prefixes(const int* keep, std::string& err);
+    bool commit_slot_prefixes(const int* keep, std::string& err, mih5_commit::Permit permit={});
     /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU). 0 = unbounded.
     void set_batch_graph_limit(size_t n) {
         batch_graph_limit_ = n;
@@ -376,6 +416,8 @@ public:
     /// Waits for the last commit graph when commit() did not (an event recorded after it, not the whole device);
     /// false with `err` when it failed.  Free when nothing is pending.
     bool wait_commit(std::string& err);
+    // Order cross-stream consumers without resetting the host pending flag.
+    bool publish_to(cudaStream_t reader,std::string& err);
     /// #5188 (--prefill-head-alias): every captured window graph is destroyed, so the next window of each size captures
     /// again and reads the buffers where they are now (the output head came back at another address).  Refuses (false)
     /// while a prelaunched window is pending.  `dropped`: how many graphs were destroyed.
@@ -438,6 +480,7 @@ public:
     /// `extra_id` in the same row, and the last column is the target's log-probability in that row renormalized
     /// over every token but `extra_id` (both nan when they do not apply).  A layer split's earlier stage forwards
     /// to the stage that holds the head.
+    bool exact_row(int64_t pos,float* logits,std::string& err);
     bool window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out,
                          std::string& err);
 
@@ -448,10 +491,27 @@ public:
     /// each window in a device buffer, tap_dev() = [max_t][n_taps][n_embd] floats, valid until the next window.  Single-stage
     /// verifiers only; HARO_TAP_FILE (research dump) turns the same buffer on without this call.
     void set_taps(const std::vector<int>& layers) { tap_req_ = layers; }
-    const float* tap_dev() const { return tap_dev_; }
+    const float* tap_dev() const { return wave2_taps_ ? wave2_taps_ : tap_dev_; }
     bool tapping() const { return tap_on_; }
     /// Batch windows tap too (default off: the graphs of --batch windows carry no tap kernels): the slot drafters of DFlash2 read rows of tap_dev().  Before init.
     void set_batch_taps(bool on) { tap_batch_ = on; }
+    // Bind before init. This verifier always retires DFlash2 windows synchronously.
+    void set_df2_batch_flight(int tile,bool group_commit) {
+        ri549_tile_=tile;
+        ri549_group_=tile && group_commit;
+    }
+    // Borrow only after synchronous commit and before the next window.
+    const float* committed_df2_taps(int slot,int first,int count,int device,int taps,int width) const {
+        if (!ri549_tile_ || !tap_batch_ || !tap_on_ || !g_ || device_!=device || next_ ||
+            !h_commitb_ || slot<0 || size_t(slot)>=slots_.size() ||
+            taps!=int(tap_layers_.size()) || taps!=tap_total() || width!=g_->n_embd ||
+            last_batch_ || released_.load() || last_t_!=ri549_window_.size ||
+            mih5_flight_state_.load(std::memory_order_acquire)!=mih5_commit::idle ||
+            mih5_ticket_.nonce!=mih5_nonce_ || !mih5_ticket_.valid() || mih5_ticket_.prefixes.empty())
+            return nullptr;
+        return ri549::tap_span(tap_dev_,taps*width,last_rows_,last_t_,slot,first,count,
+                               h_commitb_[size_t(slot)*(max_t_+2)]);
+    }
     /// Haro v1.0 Wave 2B: --draft-tap block-input captures HC-mixed block input (`mixed_`) before attention.
     void set_tap_block_input(bool on) { tap_block_input_ = on; }
     /// Layer split (DFlash2): every stage of this chain keeps the requested layers inside its own range (set_taps on each stage before init).
@@ -548,6 +608,10 @@ public:
     bool reset_expert_hits();
 
 private:
+    wave2::Wave2Arena* wave2_=nullptr;
+    const float* wave2_taps_=nullptr;
+    SessionState* forest_slot(const wave2::Forest&,int) const;
+    void release_forest();
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
@@ -574,6 +638,36 @@ private:
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
         std::vector<int> k = batch_key(rows, S, hbase);
         k.push_back(ar_off_ ? 1 : 0);
+        if (mih6_generation_) {
+            k.push_back(-553); k.push_back(2); k.push_back(S); k.push_back(max_t_);
+            k.push_back(device_); k.push_back(int(mih6_schedule_));
+            for (auto u:identity6(S,true)) {
+                k.push_back(int(uint32_t(u))); k.push_back(int(u>>32));
+            }
+            for (uint64_t u : {mih6_generation_,uint64_t(uintptr_t(hits_.cache_base)),
+                   uint64_t(uintptr_t(hit_scratch_)),uint64_t(uintptr_t(m_plan_err_)),
+                   uint64_t(uintptr_t(map6_)),uint64_t(uintptr_t(slab6_)),
+                   uint64_t(uintptr_t(alias6_)),uint64_t(uintptr_t(gather6_)),uint64_t(uintptr_t(journal6_))}) {
+                k.push_back(int(uint32_t(u))); k.push_back(int(u>>32));
+            }
+        }
+        if (mih5_batch_tile_) {
+            auto append=[&](uint64_t v) { k.push_back(int(uint32_t(v))); k.push_back(int(v>>32)); };
+            if (ri549_tile_) {
+                k.push_back(-549); k.push_back(ri549_group_); k.push_back(tap_batch_);
+                append(uintptr_t(tap_dev_));
+            }
+            k.push_back(-542); k.push_back(int((mih5_sched_>>12)&1u)); k.push_back(S); k.push_back(max_t_);
+            // Frozen schedule includes layout, raw slots and requested GU workers.
+            k.push_back(mih5_gu_workers_); k.push_back(mih5_workers_);
+            k.push_back(mih5_batch_tile_); k.push_back(int(mih5_sched_)); k.push_back(device_);
+            append(mih5_scratch_gen_); append(mih5_pool_epoch_);
+            append(uintptr_t(hit_scratch_)); append(uintptr_t(plan_)); append(uintptr_t(parts_));
+            append(uintptr_t(hits_.cache_base)); append(uintptr_t(hits_.d_res));
+            append(uintptr_t(m_plan_err_)); append(uintptr_t(cs_)); append(uintptr_t(ids_));
+            append(uintptr_t(mixed_)); append(uintptr_t(hit_out_)); append(uintptr_t(w_));
+            append(uintptr_t(step_)); append(uintptr_t(slot_off_d_));
+        }
         // Launch arguments capture the boundary by value. Never share
         // an executable with a different authorization or prefix length.
         if (tc_cow_) { k.push_back(-489); k.push_back(batch_cow_shared_end_); k.push_back(splat_cow_limit(rows, S)); }
@@ -792,19 +886,144 @@ private:
     cudaGraphExec_t exec_[2][haro::kernels::kVerifyLongT + 1] = {};
     cudaGraphExec_t exec_nr_[2][haro::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
     cudaGraphExec_t exec_mih_base_[2][haro::kernels::kVerifyLongT + 1] = {};   // MihMax: 100%-VRAM Base TQT graph variant
-    cudaGraphExec_t exec_tree_[2][2][17] = {};   // VXDF spine-plus-leaves tree graph [sel_long][ar_off][T<=16]
+    cudaGraphExec_t exec_tree_[2][2][haro::tree::wave+1] = {};   // VXDF spine-plus-leaves tree graph [sel_long][ar_off][T<=48]
     bool launched_[2][haro::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][haro::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
     bool launched_mih_base_[2][haro::kernels::kVerifyLongT + 1] = {};
-    bool launched_tree_[2][2][17] = {};
+    bool launched_tree_[2][2][haro::tree::wave+1] = {};
     bool mih_base_only_ = false;
     bool tree_rec_ = false;
+    // A draft graph never aliases an executable for a target or tree window.
+    bool retain_rec_ = false;
+    int retain_first_ = -1, retain_last_ = -1;
+    cudaGraphExec_t retain_exec_[2][tree::wave+1] = {};
+    float *wave_anchor_=nullptr,*wave_previous_=nullptr,*wave_residual_=nullptr;
+    int32_t *wave_ids_=nullptr,*wave_bad_=nullptr;
+    float *wave_prob_=nullptr,*wave_embeddings_=nullptr;
+    // v2 graphs bind a single immutable resident pool and one stream-owned arena.
+    // Store tags only for slots captured by a v2 process. No device allocation.
+    struct Mih5Capture {
+        cudaGraphExec_t* slot;
+        cudaStream_t stream;
+        const void *workspace, *records, *plans, *outputs;
+        int schedule, device;
+        uint32_t v4_schedule;
+        uint64_t scratch_gen, pool_epoch;
+        int solo_tile;
+        const void *latch,*input,*ids;
+        const void *map6,*slab6,*alias6,*gather6,*journal6;
+        std::vector<uint64_t> dependency6;
+    };
+    std::vector<Mih5Capture> mih5_captures_;
+    // One ticket and a fixed successor address for each active session.
+    w3::Codec codec6_=w3::Codec::legacy;
+    bool ri549_6_=false, splat6_=false;
+    using Hot6=haro::kernels::HaroSplatKvState;
+    struct Overlay6 { Hot6* live=nullptr;Hot6 next{};uint64_t generation=0;int64_t cold=0; };
+    std::vector<Overlay6> hot6_;
+    std::map<uintptr_t,size_t> ranges6_;
+    std::map<uintptr_t,void*> images6_;
+    inline static std::atomic<Verifier*> coda_owner6_{nullptr};
+    bool lease6(const void*,size_t);
+    Hot6& overlay6(const Hot6&);
+    bool seal6(std::string&);
+    struct Region6 { void* live; size_t offset,bytes; bool pooled=false; };
+    struct Bank6 {
+        SessionState* root;
+        uint8_t* data=nullptr;
+        std::vector<Region6> fields;
+    };
+    // All slots in one replay have a single publication lock. The compute,
+    // copy and reader events are never shared with another verifier.
+    std::recursive_mutex publication6_;
+    ri556::Flight6 flight6_;
+    struct Cursor6 {
+        const SessionState* root=nullptr;
+        const void *state=nullptr, *history=nullptr, *index=nullptr;
+        int64_t prev0=0,prev1=0;
+        uint64_t stamp=0;
+    } cursor6_[48]{};
+    bool current6() const;
+    uint32_t folds6_=0;
+    bool ready6(std::string& err);
+    cudaError_t finish6();
+    bool ticket6_=false, batch_self6_=false;
+    unsigned fusion6_=0,sm_count6_=0;
+    uint32_t *h_trace6_=nullptr,*m_trace6_=nullptr;
+    void report6() const;
+    std::vector<Bank6> banks6_;
+    uint8_t* roots6_=nullptr;
+    size_t stride6_=0;
+    bool transfer6(bool publish);
+    cudaEvent_t compute6_=nullptr,copy6_=nullptr;
+    uint64_t replay6_=0, scratch6_=0;
+    int path6_[48]{}, length6_=0, prepared6_=0;
+    template<class A> A* private6(A* p) const {
+        if(ticket6_ && p && codec6_==w3::Codec::forest) {
+            auto it=images6_.find(uintptr_t(p));return it==images6_.end()?p:reinterpret_cast<A*>(it->second);
+        }
+        if(ticket6_ && p)for(const auto& b:banks6_)for(const auto& r:b.fields)
+            if(r.live==p)return reinterpret_cast<A*>(b.data+r.offset);
+        return p;
+    }
+    bool init6(SessionState*,std::string&);
+    bool free6(std::string&);
+    bool fault6(std::string&,const char*);
+    bool self6(int) const;
+    bool stage6(int,ri556::Route,std::string&);
+    bool join6(int,std::string&);
+    bool check6(int,bool,std::string&);
+    bool begin_commit6(const ri554::Journal&,std::string&);
+    bool publish6(std::string&);
+    bool copy_bank6(bool,std::string&);
+    ri556::Key key6() const;
+    std::vector<uint64_t> identity6(int,bool=false) const;
+
+    Runtime6* partial6_=nullptr;
+    const void *map6_=nullptr,*slab6_=nullptr,*alias6_=nullptr,*gather6_=nullptr;
+    int32_t *journal6_=nullptr,*snapshot6_=nullptr;
+    bool journal6_ready_=false,descriptors6_=false;
+    cudaError_t launch6(cudaGraphExec_t exec);
+    uint64_t mih6_generation_=0;
+    uint32_t mih6_schedule_=0;
+    bool mih6_bound(std::string& err) const;
+    int mih5_workers_=0, mih5_gu_workers_=0;
+    struct Mih5Trace {
+        unsigned long long replays=0, tc8=0, tc16=0, padded=0, nonce_errors=0;
+        unsigned long long fallback[6]{};
+    };
+    std::vector<Mih5Trace> mih5_trace_; // empty when tracing is off, indexed by physical S
+    int solo_tile_=0;
+    size_t solo_capacity_=0;
+    float* oracle_hist_=nullptr;
+    float* fork_snapshot_=nullptr;
+    tree::ForkStats fork_stats_{};
+    int solo_admit(int rows) const;
+    bool reset_plan(int rows,std::string& err,bool batch=false);
+    bool solo_complete(int rows,std::string& err);
+    int ri549_tile_=0;
+    bool ri549_group_=false;
+    ri549::Window ri549_window_{};
+    int mih5_batch_tile_=0, mih5_batch_request_=0;
+    uint32_t mih5_nonce_=0, mih5_sched_=0;
+    uint64_t mih5_scratch_gen_=0, mih5_pool_epoch_=0, mih5_fallbacks_=0;
+    // 0 idle, 1 running, 2 validated, 3 committing, 4 pending. Failed flights require reinitialization.
+    std::atomic<unsigned> mih5_flight_state_{0};
+    mih5_commit::Ticket mih5_ticket_;
+    uint64_t mih5_event_gen_=0, mih5_eligible_=0, mih5_faults_=0;
+    bool mih5_snapshot(mih5_commit::Ticket& dst, bool prefixes) const;
+    bool mih5_commit_failed(const char* why, std::string& err);
+    int drop_proposals(bool trees);
+#if !defined(HARO_USE_HIP) && !defined(HARO_GPU_METAL)
+    bool retained_rows(const int32_t*,int,int,int,int64_t,bool,int32_t*,std::string&);
+    bool retained_expert(int layer,int rows,cudaStream_t cs,std::string& err);
+#endif
     cudaGraphExec_t& active_exec(int s, int t) {
-        if (tree_rec_ && t >= 1 && t <= 16) return exec_tree_[s][ar_off_ ? 1 : 0][t];
+        if (tree_rec_ && t >= 1 && t <= haro::tree::wave) return exec_tree_[s][ar_off_ ? 1 : 0][t];
         if (mih_base_only_) return exec_mih_base_[s][t];
         return ar_off_ ? exec_nr_[s][t] : exec_[s][t];
     }
     bool& active_launched(int s, int t) {
-        if (tree_rec_ && t >= 1 && t <= 16) return launched_tree_[s][ar_off_ ? 1 : 0][t];
+        if (tree_rec_ && t >= 1 && t <= haro::tree::wave) return launched_tree_[s][ar_off_ ? 1 : 0][t];
         if (mih_base_only_) return launched_mih_base_[s][t];
         return ar_off_ ? launched_nr_[s][t] : launched_[s][t];
     }
@@ -830,7 +1049,7 @@ private:
     int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // T * kStepCount
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]
-    int32_t* h_tree_meta_ = nullptr; int32_t* m_tree_meta_ = nullptr; // VXDF [parent[0..15], spine_len, pos0, T]
+    int32_t* h_tree_meta_ = nullptr; int32_t* m_tree_meta_ = nullptr; // VXDF [parent[0..31], spine_len, pos0, T, order]
     float* h_ple_ = nullptr;     float* m_ple_ = nullptr;       // T * n_embd
     int32_t* h_out_ = nullptr;   int32_t* m_out_ = nullptr;     // T argmax ids
     // HARO_TAP_FILE (off by default; nothing is allocated or captured without it): the DFlash2 experiment's hook.
@@ -853,9 +1072,11 @@ private:
     std::vector<float> tap_split_host_;           ///< [max_t][all taps][n_embd]
     void tap_write(int T, const int32_t* tokens, int64_t pos0);
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
+    haro::kernels::mih5::v42::Result outcome_=haro::kernels::mih5::v42::Result::ok;
+    bool plan_complete(std::string& err);
     int nf_row_ = -1;                     ///< nonfinite_row()
     int64_t nf_pos_ = -1;                 ///< nonfinite_pos()
-    uint32_t nf_mask_ = 0;                ///< nonfinite_in(): bit t = row t
+    uint64_t nf_mask_ = 0;                ///< nonfinite_in(): bit t = row t
     void note_nonfinite(int T, const int64_t* pos_b);   ///< the window's flags (+ HARO_NAN_INJECT) -> nf_row_
     float* h_x_ = nullptr;       float* m_x_ = nullptr;         // doorbell payload: T * n_embd
     int32_t* h_ids_ = nullptr;   int32_t* m_ids_ = nullptr;     // T * k
@@ -900,6 +1121,12 @@ private:
     bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
     std::function<bool(cudaStream_t, std::string&)> pre_launch_;   // set_pre_launch
     int groups_[haro::kernels::kVerifyLongT + 1] = {};
+    // Mirror active_exec: resident, streamed, base-only, and two tree plans.
+    tree::GraphWork work_[2][5][haro::kernels::kVerifyLongT + 1]{}, last_work_{};
+    tree::GraphWork& config_work(int t) {
+        const int key = tree_rec_ ? 3+int(ar_off_) : mih_base_only_ ? 2 : int(ar_off_);
+        return work_[sel_long_][key][t];
+    }
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd
     PeerExperts* peer_ = nullptr;
     const MihRuntime* mih_ = nullptr;

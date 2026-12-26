@@ -55,6 +55,10 @@
 #include <cstdio>
 #include <vector>
 
+#include "haro/core/tree_layout.hpp"
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+#include "haro/kernels/v095_imma.cuh"
+#endif
 namespace haro::kernels {
 
 bool rdna_q6k_enabled();
@@ -2754,6 +2758,43 @@ std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
     return registry;
 }
 
+// Both native entry points can dispatch a registered SoA tensor before
+// falling through to the regular GGML code. Never reinterpret its bytes.
+inline void count_q8_n16(int n,bool tc) {
+    if (n>=9 && n<=16) {
+        if (auto* work=haro::tree::recording) {
+            if (tc) ++work->tc16;
+            else ++work->dp16;
+        }
+    }
+}
+
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+bool packed_tc_first(const void* weights,const void* x,float* y,int in,int out,int n,void* stream) {
+    if (!haro::v095::tc16_shape(n,in,out) || !haro::v095::tc_first_n16()) return false;
+    static const bool packed=[] {
+        const char* p=std::getenv("HARO_Q8P_TC16");
+        return !p || *p!='0';
+    }();
+    if (!packed || !dense_i8_tc_decode_enabled() || !dense_i8_tc_supported()) return false;
+    const auto& reg=q8_packed_registry();
+    const auto it=reg.find(weights);
+    if (it==reg.end()) return false;
+    const auto& w=it->second;
+    if (!w.qs || !w.d || w.n_in!=in || w.n_out!=out) return false;
+    validate_pointer(x);
+    validate_pointer(y);
+    validate_stream(stream);
+    // A CUDA launch failure is not a shape decline. Do not mask it by
+    // issuing a second kernel or running an unpacked fallback.
+    if (!dense_i8_tc_q8_packed_mmvq(w.qs,w.d,x,y,in,out,n,stream))
+        throw std::runtime_error("packed Q8 TC16 launch failed");
+    count_q8_n16(n,true);
+    haro::dispatch::kernel(haro::dispatch::kDense,30,8,in,out,n);
+    return true;
+}
+#endif
+
 template<int NCOLS>
 void q8_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
     const bool persist = w.n_in <= Q8P_PERSIST_MAX_IN;
@@ -2780,6 +2821,20 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
             validate_pointer(x_q8_1);
             validate_pointer(y);
             validate_stream(stream);
+            #if !defined(HARO_USE_HIP)
+            // Enter only through the authoritative registry, after shape validation.
+            const auto& w=found->second;
+            if (packed_tc_first(weights,x_q8_1,y,n_in,n_out,ncols,stream)) return true;
+            if (haro::v095::q8_requested() && !v095::dense_on() &&
+                haro::v095::q8_exact_shape(ncols,n_out,n_in,w.n_out,w.n_in) &&
+                w.qs && w.d && !(reinterpret_cast<uintptr_t>(w.qs)&3u) && v095::tensor_device()) {
+                v095::q8_tile_exact16<<<n_out/16,256,0,static_cast<cudaStream_t>(stream)>>>(
+                    w.qs,w.d,static_cast<const v095::X32*>(x_q8_1),y,ncols,n_out,n_in/32);
+                launch_check();
+                haro::v095::trace("q8_soa_exact16",ncols,n_out);
+                return true;
+            }
+#endif
             // Haro: Single-pass 1x-weight-read q8sm60 for ncols in [9..16] (bit-exact with T<=8 q8sm60!).
             static const bool q8_sm60_n16_on = [] {
                 const char* e = std::getenv("HARO_Q8_SM60_N16");
@@ -2789,6 +2844,7 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
                 if (q8sm60::launch_n16(found->second.qs, found->second.d,
                                        static_cast<const Q81Block*>(x_q8_1), y, n_in, n_out, ncols,
                                        static_cast<cudaStream_t>(stream))) {
+                    count_q8_n16(ncols,false);
                     launch_check();
                     return true;
                 }
@@ -2801,6 +2857,7 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
             }();
             if (q8p_tc_on && ncols >= 9 && ncols <= 32 && n_out >= 1024 && dense_i8_tc_decode_enabled()) {
                 if (dense_i8_tc_q8_packed_mmvq(found->second.qs, found->second.d, x_q8_1, y, n_in, n_out, ncols, stream)) {
+                    count_q8_n16(ncols,true);
                     launch_check();
                     return true;
                 }
@@ -2815,6 +2872,7 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
                                      y + std::size_t(j) * std::size_t(n_out), n_in, n_out, nj, static_cast<cudaStream_t>(stream));
             }
             if (all) {
+                count_q8_n16(ncols,false);
                 launch_check();
                 return true;
             }
@@ -3704,6 +3762,9 @@ void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x,
 
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    if (ggml_type == 8 && ncols >= 4 && v095::dense_on()) return false;
+#endif
     using F = SmallTraits<Q80Block, 8>;
     // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
     if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
@@ -3812,6 +3873,10 @@ bool native_q8_is_packed(const void* weights) noexcept {
 
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    if (ggml_type==8 && packed_tc_first(weights,x_q8_1,y,n_in,n_out,ncols,stream)) return;
+    if (ggml_type == 8 && v095::project(weights, x_q8_1, y, ncols, n_out, n_in, stream)) { launch_check(); return; }
+#endif
     // Haro: For packed SoA Q8_0 with ncols in [9..16], dispatch single-pass q8sm60::launch_n16 FIRST
     // (1x weight read, zero K-loop barriers, 100% bit-exact per column with T<=8 q8sm60!).
 #if !defined(__HIPCC__)
@@ -3827,6 +3892,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                 if (q8sm60::launch_n16(it->second.qs, it->second.d,
                                        static_cast<const Q81Block*>(x_q8_1), y, n_in, n_out, ncols,
                                        static_cast<cudaStream_t>(stream))) {
+                    count_q8_n16(ncols,false);
                     launch_check();
                     haro::dispatch::kernel(haro::dispatch::kDense, 29, ggml_type, n_in, n_out, ncols);
                     return;
@@ -3849,6 +3915,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
             const auto it = reg.find(weights);
             if (it != reg.end() && it->second.n_in == n_in && it->second.n_out == n_out) {
                 if (dense_i8_tc_q8_packed_mmvq(it->second.qs, it->second.d, x_q8_1, y, n_in, n_out, ncols, stream)) {
+                    count_q8_n16(ncols,true);
                     haro::dispatch::kernel(haro::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
                     return;
                 }
@@ -4308,6 +4375,10 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
 
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream) {
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    if (ggml_type==8 && packed_tc_first(weights,x_q8_1,y,n_in,n_out,ncols,stream)) return;
+    if (ggml_type == 8 && v095::project(weights, x_q8_1, y, ncols, n_out, n_in, stream)) { launch_check(); return; }
+#endif
     if (!native_mmvq_il_supported(ggml_type, ncols, n_out)) {
         native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
         return;

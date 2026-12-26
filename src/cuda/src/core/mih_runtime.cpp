@@ -1,5 +1,14 @@
 // src/core/mih_runtime.cpp - MIH1 fast sequential VRAM/mapped-host runtime loader for haro_haro (R27B).
 #include "haro/core/mih_runtime.hpp"
+#if defined(HARO_MIH5_CUDA)
+#include "haro/artifact/mih5.hpp"
+#include "haro/artifact/mih6.hpp"
+#include "haro/artifact/mih7.hpp"
+#include "haro/core/mih7_hotpin.hpp"
+#include "haro/core/mih7_ordinary.hpp"
+#include "haro/core/fitq2_ordinary.hpp"
+#include "haro/core/fitq2_hotpin.hpp"
+#endif
 #include "haro/core/expert_cache.hpp"
 #include "haro/kernels/haro_r99_fp8_lmhead.hpp"
 
@@ -21,9 +30,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <set>
 #include <sstream>
+
+#include "ri550_fence.inl"
+#if defined(HARO_MIH5_CUDA)
+#include "haro/core/ri554_runtime.hpp"
+#endif
 
 namespace haro::core {
 
@@ -215,7 +230,40 @@ MihRuntime::~MihRuntime() {
     close();
 }
 
+#if defined(HARO_MIH5_CUDA)
+#include "mih7_runtime.inl"
+#include "fitq2_runtime.inl"
+#endif
 void MihRuntime::close() {
+#if defined(HARO_MIH5_CUDA)
+    if(seven_ && contiguous_base_vram_) {cudaFree(contiguous_base_vram_);contiguous_base_vram_=nullptr;}
+    delete seven_;seven_=nullptr;
+    delete partial6_;partial6_=nullptr;
+    if (fitq2_vram_slab_) { cudaFree(fitq2_vram_slab_); fitq2_vram_slab_ = nullptr; }
+    if (fitq2_host_slab_) { cudaFreeHost(fitq2_host_slab_); fitq2_host_slab_ = nullptr; }
+    if (fitq2_gu_in_signs_slab_) { cudaFree(fitq2_gu_in_signs_slab_); fitq2_gu_in_signs_slab_ = nullptr; }
+    fitq2_gu_in_signs_dev_.clear();
+    if (fitq2_descs_dev_) { cudaFree(fitq2_descs_dev_); fitq2_descs_dev_ = nullptr; }
+    if (fitq2_ws_verify_) { cudaFree(fitq2_ws_verify_); fitq2_ws_verify_ = nullptr; }
+    if (fitq2_ws_prefill_) { cudaFree(fitq2_ws_prefill_); fitq2_ws_prefill_ = nullptr; }
+    fitq2_ws_verify_bytes_ = 0;
+    fitq2_ws_prefill_bytes_ = 0;
+    fitq2_active_ = false;
+#endif
+    hotpin_fence_.drain();
+    cnd_pool_.stop();
+    if (cnd_scratch_.d_seq_ctr) { cudaFree(cnd_scratch_.d_seq_ctr); cnd_scratch_.d_seq_ctr = nullptr; }
+    if (cnd_scratch_.d_active_seq) { cudaFree(cnd_scratch_.d_active_seq); cnd_scratch_.d_active_seq = nullptr; }
+    if (cnd_scratch_.d_gpu_gp) { cudaFree(cnd_scratch_.d_gpu_gp); cnd_scratch_.d_gpu_gp = nullptr; }
+    if (cnd_scratch_.d_gpu_gs) { cudaFree(cnd_scratch_.d_gpu_gs); cnd_scratch_.d_gpu_gs = nullptr; }
+    if (cnd_scratch_.d_gpu_gn) { cudaFree(cnd_scratch_.d_gpu_gn); cnd_scratch_.d_gpu_gn = nullptr; }
+    if (cnd_scratch_.d_gpu_p_dst) { cudaFree(cnd_scratch_.d_gpu_p_dst); cnd_scratch_.d_gpu_p_dst = nullptr; }
+    if (cnd_scratch_.d_gpu_p_tok) { cudaFree(cnd_scratch_.d_gpu_p_tok); cnd_scratch_.d_gpu_p_tok = nullptr; }
+    if (cnd_scratch_.d_q4_slot) { cudaFree(cnd_scratch_.d_q4_slot); cnd_scratch_.d_q4_slot = nullptr; }
+    cnd_scratch_.gpu_cap = 0u;
+    if (cnd_mailbox_host_) { cudaFreeHost(cnd_mailbox_host_); cnd_mailbox_host_ = nullptr; }
+    cnd_mailbox_dev_ = nullptr;
+    cnd_layers_meta_.clear();
     if (d_res_ != nullptr) {
         cudaFree(d_res_);
         d_res_ = nullptr;
@@ -301,6 +349,36 @@ void MihRuntime::close() {
     last_pwr_ts_ns_ = 0;
     cached_nvml_w_ = 0.0;
     last_nvml_poll_ns_ = 0;
+    if (hotpin_global_ && mih1_hotpin_.stats().accesses > 0u) {
+        std::fprintf(stderr, "%s\n", mih1_hotpin_.format_hits_line().c_str());
+    }
+    if (mih1_dma_ring_.active()) {
+        std::fprintf(stderr, "%s\n", mih1_dma_ring_.format_stats_line().c_str());
+    }
+    if (mih1_dma_stream_ != nullptr) {
+        (void) cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(mih1_dma_stream_));
+    }
+    if (mih1_dma_ev_ != nullptr) {
+        (void) cudaEventDestroy(reinterpret_cast<cudaEvent_t>(mih1_dma_ev_));
+        mih1_dma_ev_ = nullptr;
+    }
+    if (mih1_dma_stream_ != nullptr) {
+        (void) cudaStreamDestroy(reinterpret_cast<cudaStream_t>(mih1_dma_stream_));
+        mih1_dma_stream_ = nullptr;
+    }
+    if (d_decode_ring_ctr_ != nullptr) {
+        cudaFree(d_decode_ring_ctr_);
+        d_decode_ring_ctr_ = nullptr;
+    }
+    mih1_decode_stage_on_ = false;
+    if (mih1_dma_slab_ != nullptr) {
+        cudaFree(mih1_dma_slab_);
+        mih1_dma_slab_ = nullptr;
+    }
+    mih1_dma_dirty_ = false;
+    mih1_dma_ring_.reset();
+    mih1_hotpin_.reset();
+    hotpin_global_ = false;
     if (hotpin_vram_slab_ != nullptr) {
         cudaFree(hotpin_vram_slab_);
         hotpin_vram_slab_ = nullptr;
@@ -366,9 +444,241 @@ void MihRuntime::close() {
     stats_ = MihRuntimeStats{};
     active_tier_ = 0;
     active_5trit_ = false;
+    mih6_bytes_ = 0;
+    mih5_clusters_ = 0;
     active_base_expert_bytes_ = 0;
     active_ = false;
 }
+
+#if defined(HARO_MIH5_CUDA)
+#include "ri554_runtime.inl"
+
+bool MihRuntime::open_mih6(const std::string& path,uint32_t tier,int64_t keep_mib,
+                           const ModelGeometry& g,std::string& err,
+                           const std::vector<std::pair<int32_t,int32_t>>* profile) {
+    namespace m6 = ::haro::mih6;
+    const auto start=std::chrono::steady_clock::now();
+    auto fail=[&](const std::string& why) {
+        err="MIH6: "+why;
+        close();
+        return false;
+    };
+    if (g.n_layers!=m6::layers || g.n_expert!=m6::experts ||
+        g.n_embd!=m6::hidden || g.n_ff!=m6::inter || g.n_expert_used!=8)
+        return fail("expected a 40-layer 256-expert top-8 2048x512 trunk");
+    hotpin_cfg_.apply_env_fallback();
+    umf_cfg_.apply_env_fallback();
+    lookahead_cfg_.apply_env_fallback();
+    heat_cfg_.apply_env_fallback();
+    const bool want=umf_v2::env_flag_on("HARO_RI554");
+    if(want && (!hotpin_cfg_.enabled || ((heat_cfg_.enabled || lookahead_cfg_.enabled) && !umf_cfg_.enabled)))
+        return fail("RI554 requires hotpin; heat and lookahead require UMF DMA");
+    const char* max_l=std::getenv("HARO_MIH_BASE_MAX_VRAM_LAYERS");
+    if (tier!=0 || req_5trit_ || umf_v2::env_flag_on("HARO_MIH_5TRIT") ||
+        !pin_experts_.empty() || (max_l && *max_l && std::atoll(max_l)<m6::layers) ||
+        (!want && (hotpin_cfg_.enabled || umf_cfg_.enabled || lookahead_cfg_.enabled || heat_cfg_.enabled)) ||
+        wg_cfg_.enabled() || !wg_cfg_.dump_path.empty() || bvh_cull_cfg_.enabled)
+        return fail("requires resident base only, without tier repacking, pinning or expert offload");
+    if (engram_bloom_cfg_.enabled() || !engram_proj_path_.empty() || graph_cond_cfg_.enabled ||
+        power_router_cfg_.enabled || io_prof_cfg_.enabled || l2_pin_cfg_.enabled())
+        return fail("unsupported auxiliary overlay configuration");
+    auto backing=std::make_unique<m6::Reader>();
+    auto& image=*backing;
+    if(!image.open(path,err)) return false;
+    const auto& h=image.directory().h;
+    constexpr size_t index=m6::count*sizeof(int32_t);
+    uint64_t arena=h.bytes;
+    if (keep_mib<=0) keep_mib=1024;
+    if (const char* env=std::getenv("HARO_MIH_BASE_KEEP_FREE_MIB"); env && *env)
+        keep_mib=std::max<int64_t>(keep_mib,std::atoll(env));
+    const uint64_t free=uint64_t(mih_device_free_bytes());
+    uint64_t budget=0;
+    bool partial=false;
+    if(want) {
+        keep_mib=std::max<int64_t>(keep_mib,hotpin_cfg_.keep_free_mib>0?hotpin_cfg_.keep_free_mib:1536);
+        uint64_t avail=free;
+        if(!due6_ || uint64_t(keep_mib)>(UINT64_MAX>>20) ||
+           !ri554::charge(avail,due6_) || !ri554::charge(avail,54*ri554::Mi) ||
+           !ri554::admit(avail,2*ri554::Mi,uint64_t(keep_mib)<<20,budget))
+            return fail("fixed obligations plus free reserve exceed VRAM");
+        partial=arena>budget;
+        if(partial) {
+            if(umf_v2::env_flag_on("HARO_RI554_GATHER1") && !ri554::charge(budget,(h.lo==4?12:10)*ri554::Mi))
+                return fail("no room for one-token demand slab");
+            if(lookahead_cfg_.enabled && !ri554::charge(budget,ri554::quantum))
+                return fail("no room for prediction buffer");
+            arena=m6::payload;
+        }
+        std::fprintf(stderr,"haro ri554: free=%llu outstanding=%llu keep_mib=%lld pool_cap=%llu partial=%d\n",
+            (unsigned long long)free,(unsigned long long)due6_,(long long)keep_mib,
+            (unsigned long long)budget,int(partial));
+    }
+    if (arena>SIZE_MAX || arena+index>free || uint64_t(keep_mib)>((free-arena-index)>>20))
+        return fail("descriptor table, full payload and reserved headroom do not fit in VRAM");
+    if(mih6_generation_==UINT64_MAX) return fail("generation exhausted");
+    host_res_.resize(m6::count);
+    for(unsigned j=0;j<m6::count;j++) host_res_[j]=int32_t(j);
+    base_layer_dev_.resize(m6::layers);
+    layer_disp_.resize(m6::layers);
+    layer_disp_base_.resize(m6::layers);
+    if(cudaMalloc(reinterpret_cast<void**>(&contiguous_base_vram_),size_t(arena))!=cudaSuccess ||
+       cudaMalloc(reinterpret_cast<void**>(&d_res_),index)!=cudaSuccess)
+        return fail("cannot allocate resident directory and payload");
+    if(cudaMemcpy(contiguous_base_vram_,image.data(),m6::payload,cudaMemcpyHostToDevice)!=cudaSuccess ||
+       (!partial && cudaMemset(contiguous_base_vram_+h.end,0,m6::pad)!=cudaSuccess))
+        return fail("directory upload failed");
+    if(partial) {
+        std::vector<std::pair<int32_t,int32_t>> loaded;
+        if(!hotpin_cfg_.profile_path.empty()) {
+            int64_t slots=0;
+            if(!read_expert_profile(hotpin_cfg_.profile_path,40,256,loaded,slots,err) || loaded.empty())
+                return fail("invalid RI554 profile: "+err);
+            profile=&loaded;
+        }
+        std::vector<uint32_t> order;
+        std::vector<uint8_t> seen(m6::count,0);
+        auto add=[&](unsigned l,unsigned e){
+            auto id=256*l+e;if(!seen[id]){seen[id]=1;order.push_back(id);}
+        };
+        if(profile) for(auto [l,e]:*profile) {
+            if(unsigned(l)>=40 || unsigned(e)>=256)return fail("profile expert out of bounds");
+            add(l,e);
+        }
+        for(unsigned e=0;e<256;++e)for(unsigned l=0;l<40;++l)add(l,e);
+        partial6_=new Runtime6;
+        if(!partial6_->init(std::move(backing),contiguous_base_vram_,mih6_generation_+1,budget,
+                            uint64_t(keep_mib)<<20,order,umf_cfg_.enabled,heat_cfg_.enabled,
+                            lookahead_cfg_.enabled,err))return fail(err);
+    }
+    for(unsigned l=0;l<m6::layers;l++) {
+        const auto& entry=h.layer[l];
+        auto* dst=contiguous_base_vram_+(partial?4096ull+4096ull*l:entry.offset);
+        if(!partial && cudaMemcpy(dst,image.data()+entry.offset,size_t(entry.bytes),cudaMemcpyHostToDevice)!=cudaSuccess)
+            return fail("upload failed at layer "+std::to_string(l));
+        base_layer_dev_[l]=dst;
+        kernels::mih::MihLayerDispatch d{};
+        d.d_model=m6::hidden; d.d_ff=m6::inter; d.n_experts=m6::experts;
+        d.kv=0; d.base_resident=!partial; d.base_layer_dev=dst;
+        d.base_expert_bytes=sizeof(m6::Expert);
+        layer_disp_[l]=layer_disp_base_[l]=d;
+    }
+    if (cudaMemcpy(d_res_,host_res_.data(),index,cudaMemcpyHostToDevice)!=cudaSuccess ||
+        cudaStreamSynchronize(nullptr)!=cudaSuccess)
+        return fail("residency upload failed");
+    const uint64_t after=uint64_t(mih_device_free_bytes());
+    if ((after>>20)<uint64_t(keep_mib) || (partial && (after-(uint64_t(keep_mib)<<20))<due6_)) return fail("allocation crossed VRAM reserve");
+    unbound_cfg_.apply_env_fallback();
+    unbound_gate_.init(unbound_cfg_);
+    kernels::haro_r103_fused_res_rmsnorm_set(fused_res_rmsnorm_req_);
+    stats_.free_vram_before_bytes=free;
+    stats_.free_vram_after_bytes=after;
+    stats_.n_layers=m6::layers;
+    stats_.n_experts=m6::experts;
+    stats_.base_vram_layers=partial?0:m6::layers;
+    stats_.base_vram_bytes=arena+(partial?partial6_->pool.used:0);
+    stats_.load_s=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    // The resident router addresses directory records, never a constant-stride expert.
+    cache_base_dev_=contiguous_base_vram_+sizeof(m6::Header);
+    active_base_expert_bytes_=sizeof(m6::Expert);
+    ++mih6_generation_;
+    mih6_bytes_=h.bytes;
+    active_=true;
+    return true;
+}
+
+bool MihRuntime::open_mih5(const std::string& path,uint32_t tier,int64_t keep_mib,
+                           const ModelGeometry& g,std::string& err) {
+    namespace m5 = ::haro::mih5;
+    const auto start=std::chrono::steady_clock::now();
+    auto fail=[&](const std::string& why) {
+        err="MIH5: "+why;
+        close();
+        return false;
+    };
+    if (g.n_layers!=m5::layers || g.n_expert!=m5::experts ||
+        g.n_embd!=m5::hidden || g.n_ff!=m5::inter || g.n_expert_used!=8)
+        return fail("expected a 40-layer 256-expert top-8 2048x512 trunk");
+    hotpin_cfg_.apply_env_fallback();
+    umf_cfg_.apply_env_fallback();
+    lookahead_cfg_.apply_env_fallback();
+    heat_cfg_.apply_env_fallback();
+    const char* max_l=std::getenv("HARO_MIH_BASE_MAX_VRAM_LAYERS");
+    if (tier!=0 || req_5trit_ || umf_v2::env_flag_on("HARO_MIH_5TRIT") ||
+        !pin_experts_.empty() || (max_l && *max_l && std::atoll(max_l)<m5::layers) ||
+        hotpin_cfg_.enabled || umf_cfg_.enabled || lookahead_cfg_.enabled || heat_cfg_.enabled ||
+        wg_cfg_.enabled() || !wg_cfg_.dump_path.empty() || bvh_cull_cfg_.enabled)
+        return fail("requires resident base only, without tier repacking, pinning or expert offload");
+    if (engram_bloom_cfg_.enabled() || !engram_proj_path_.empty() || graph_cond_cfg_.enabled ||
+        power_router_cfg_.enabled || io_prof_cfg_.enabled || l2_pin_cfg_.enabled())
+        return fail("unsupported auxiliary overlay configuration");
+    m5::Reader image;
+    if (!image.open(path,err)) return false;
+    const auto& hdr=image.header();
+    constexpr size_t count=size_t(m5::layers)*m5::experts;
+    constexpr size_t stride=sizeof(m5::Expert);
+    constexpr size_t table=count*stride;
+    constexpr size_t index=count*sizeof(int32_t);
+    const uint64_t arena=table+hdr.total_bytes-m5::payload_offset;
+    if (keep_mib<=0) keep_mib=1024;
+    if (const char* env=std::getenv("HARO_MIH_BASE_KEEP_FREE_MIB"); env && *env)
+        keep_mib=std::max<int64_t>(keep_mib,std::atoll(env));
+    const uint64_t free=uint64_t(mih_device_free_bytes());
+    if (arena>SIZE_MAX || arena+index>free || uint64_t(keep_mib)>((free-arena-index)>>20))
+        return fail("descriptor table, full payload and reserved headroom do not fit in VRAM");
+    // Plan addresses are base + (layer*256 + expert)*8. A 32-bit byte
+    // offset is always relative to the individual layer, never the file.
+    host_res_.resize(count);
+    for (size_t j=0;j<count;++j) host_res_[j]=int32_t(j);
+    base_layer_dev_.resize(m5::layers);
+    layer_disp_.resize(m5::layers);
+    layer_disp_base_.resize(m5::layers);
+    if (cudaMalloc(reinterpret_cast<void**>(&contiguous_base_vram_),size_t(arena))!=cudaSuccess ||
+        cudaMalloc(reinterpret_cast<void**>(&d_res_),index)!=cudaSuccess)
+        return fail("resident allocation failed");
+    auto* payload=contiguous_base_vram_+table;
+    for (unsigned l=0;l<m5::layers;++l) {
+        const size_t len=image.layer_bytes(l);
+        auto* records=contiguous_base_vram_+l*m5::experts*stride;
+        if (cudaMemcpy(payload,image.layer(l),len,cudaMemcpyHostToDevice)!=cudaSuccess ||
+            cudaMemcpy(records,image.layer(l),m5::experts*stride,cudaMemcpyHostToDevice)!=cudaSuccess)
+            return fail("upload failed at layer "+std::to_string(l));
+        base_layer_dev_[l]=payload;
+        mih5_layer_bytes_[l]=len;
+        kernels::mih::MihLayerDispatch d{};
+        d.d_model=m5::hidden;
+        d.d_ff=m5::inter;
+        d.n_experts=m5::experts;
+        d.kv=0;
+        d.base_layer_dev=payload;
+        d.base_expert_bytes=stride;
+        d.base_resident=true;
+        layer_disp_[l]=layer_disp_base_[l]=d;
+        payload+=len;
+    }
+    if (cudaMemcpy(d_res_,host_res_.data(),index,cudaMemcpyHostToDevice)!=cudaSuccess ||
+        cudaStreamSynchronize(nullptr)!=cudaSuccess)
+        return fail("residency upload failed");
+    const uint64_t after=uint64_t(mih_device_free_bytes());
+    if ((after>>20)<uint64_t(keep_mib)) return fail("allocation crossed VRAM reserve");
+    unbound_cfg_.apply_env_fallback();
+    unbound_gate_.init(unbound_cfg_);
+    kernels::haro_r103_fused_res_rmsnorm_set(fused_res_rmsnorm_req_);
+    stats_.free_vram_before_bytes=free;
+    stats_.free_vram_after_bytes=after;
+    stats_.n_layers=m5::layers;
+    stats_.n_experts=m5::experts;
+    stats_.base_vram_layers=m5::layers;
+    stats_.base_vram_bytes=arena;
+    stats_.load_s=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+    cache_base_dev_=contiguous_base_vram_;
+    active_base_expert_bytes_=stride;
+    if (mih5_pool_epoch_==UINT64_MAX) return fail("MIH5 residency epoch exhausted");
+    ++mih5_pool_epoch_;
+    mih5_clusters_=hdr.k_clusters;
+    active_=true;
+    return true;
+}
+#endif
 
 bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t vram_keep_free_mib,
                       const ModelGeometry& g, std::string& err, bool verify_all_scales,
@@ -377,6 +687,33 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
     close();
     const auto t0 = std::chrono::steady_clock::now();
 
+#if defined(HARO_MIH5_CUDA)
+    {
+        char magic[8]{};
+        std::ifstream input(path,std::ios::binary);
+        input.read(magic,sizeof magic);
+        if(input.gcount()>=4 && !std::memcmp(magic,"MIH7",4))
+            return open_mih7(path,requested_tier,vram_keep_free_mib,g,err,expert_profile);
+        if(input.gcount()>=4 && !std::memcmp(magic,"MIH6",4))
+            return open_mih6(path,requested_tier,vram_keep_free_mib,g,err,expert_profile);
+        hotpin_cfg_.apply_env_fallback();
+        if (umf_v2::env_flag_on("HARO_RI554")) {
+            const bool is_mih1_magic = (input.gcount() >= 4 && !std::memcmp(magic, "MIH1", 4));
+            if (!mih1_hotpin::ri554_allows_mih1(is_mih1_magic, hotpin_cfg_.mih1_hotpin_mode)) {
+                err = "HARO_RI554 requires MIH6 v2 or MIH1 overlay";
+                return false;
+            }
+            if (hotpin_cfg_.mih1_hotpin_mode < 0) hotpin_cfg_.mih1_hotpin_mode = 1;
+        }
+        const auto format=::haro::mih5::detect_magic(magic,size_t(input.gcount()));
+        if (format==::haro::mih5::OverlayFormat::mih5)
+            return open_mih5(path,requested_tier,vram_keep_free_mib,g,err);
+        if (format==::haro::mih5::OverlayFormat::unknown) {
+            err="cannot read overlay magic or unknown overlay format";
+            return false;
+        }
+    }
+#endif
     // Open header/directory structurally without random-access mmap scale scan;
     // active tier(s) are validated inline during sequential read (zero extra I/O, zero unused-tier page faults).
     if (!reader_.open(path, err, /*verify_all_scales=*/false)) {
@@ -656,11 +993,205 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
         }
     }
 
-    // Fallback: either r97 Per-Expert Hot-VRAM Pinning (across ALL layers) OR legacy per-layer VRAM placement
+    // Fallback: RI-554 global per-expert Heat-LRU (auto-enabled on partial-VRAM MIH1; zero edits to 24 GiB all-VRAM fast path!)
+    // OR legacy whole-layer spillover when --haro-mih1-hotpin 0 / HARO_MIH1_HOTPIN=0.
     hotpin_cfg_.apply_env_fallback();
     std::vector<std::vector<int32_t>> hotpin_initial_order;
     uint16_t hotpin_init_heat = 0u;
-    if (contiguous_base_vram_ == nullptr && hotpin_cfg_.enabled && !active_5trit_ && !reader_.is_per_layer_kv()) {
+    const bool mih1_hp_enable = (contiguous_base_vram_ == nullptr) &&
+        mih1_hotpin::should_enable(
+            hotpin_cfg_.mih1_hotpin_mode, active_5trit_, reader_.is_per_layer_kv(),
+            free_before, hdr.base_slab_bytes, eff_keep_free_b);
+    if (mih1_hp_enable) {
+        // 1. Place full base weights in mapped pinned host RAM (100% scale-validated; prefill & cold-miss reads)
+        for (uint32_t l = 0u; l < L; ++l) {
+            const uint8_t* src = reader_.layer_base_ptr(l);
+            const uint64_t lb = reader_.layers()[l].base_bytes;
+            void* hptr = nullptr;
+            void* dptr = nullptr;
+            if (cudaHostAlloc(&hptr, static_cast<size_t>(lb), cudaHostAllocMapped) != cudaSuccess ||
+                cudaHostGetDevicePointer(&dptr, hptr, 0) != cudaSuccess) {
+                if (hptr) cudaFreeHost(hptr);
+                free_staging();
+                err = "MIH1-hotpin: failed to allocate mapped pinned host RAM for layer " + std::to_string(l);
+                close();
+                return false;
+            }
+            std::memcpy(hptr, src, static_cast<size_t>(lb));
+            if (verify_all_scales) {
+                uint64_t chk = 0u, bad = 0u;
+                reader_.validate_base_layer_scales(l, static_cast<const uint8_t*>(hptr), chk, bad);
+                vs.base_scales_checked += chk;
+                vs.nonfinite_or_unclamped_scales += bad;
+                if (bad != 0u) {
+                    cudaFreeHost(hptr);
+                    free_staging();
+                    err = "MIH1-hotpin: structural scale validation failed on base layer " + std::to_string(l);
+                    close();
+                    return false;
+                }
+            }
+            base_layer_host_[l] = hptr;
+            base_layer_dev_[l] = static_cast<const uint8_t*>(dptr);
+            stats_.base_host_layers++;
+            stats_.base_host_bytes += lb;
+        }
+
+        // 2. Discover expert-profile-40x256.bin (explicit override -> --expert-profile -> auto_profile_dirs -> uniform fallback)
+        std::vector<std::pair<int32_t, int32_t>> loaded_prof;
+        const std::vector<std::pair<int32_t, int32_t>>* active_prof = expert_profile;
+        std::string probe_path = hotpin_cfg_.profile_path;
+        if (probe_path.empty() && (active_prof == nullptr || active_prof->empty())) {
+            const auto cands = mih1_hotpin::profile_candidate_paths(hotpin_cfg_.auto_profile_dirs, /*check_is_file=*/true);
+            if (!cands.empty()) probe_path = cands.front();
+        }
+        if (!probe_path.empty()) {
+            std::string p_err;
+            int64_t p_slots = 0;
+            if (read_expert_profile(probe_path, static_cast<int64_t>(L),
+                                    static_cast<int64_t>(E), loaded_prof, p_slots, p_err) &&
+                !loaded_prof.empty()) {
+                active_prof = &loaded_prof;
+            } else {
+                std::fprintf(stderr, "haro mih1-hotpin: warning: profile %s ignored (%s)\n",
+                             probe_path.c_str(), p_err.c_str());
+            }
+        }
+
+        // 3. Size flat global VRAM expert slab across all L * E experts (+ optional RI-569 32-slot DMA scratch ring)
+        const uint64_t eb = hdr.base_expert_bytes;
+        size_t fb_raw = 0u, tb_raw = 0u;
+        (void) cudaMemGetInfo(&fb_raw, &tb_raw);
+        const uint64_t fb_hp = static_cast<uint64_t>(mih_device_free_bytes());
+        const uint64_t tb_hp = static_cast<uint64_t>(tb_raw > 0u ? tb_raw : fb_hp);
+        const uint64_t base_hp_keep_mib = (hotpin_cfg_.keep_free_mib > 0)
+                                              ? static_cast<uint64_t>(hotpin_cfg_.keep_free_mib)
+                                              : static_cast<uint64_t>(eff_base_keep_mib);
+        const uint64_t coda_hp_mib = (hotpin_cfg_.coda_reserve_mib > 0)
+                                         ? static_cast<uint64_t>(hotpin_cfg_.coda_reserve_mib)
+                                         : 0ull;
+        const bool want_dma_ring = mih1_hotpin::dma_stage_enabled_from_env();
+        const int ds_env_override = mih1_hotpin::decode_stage_env_override();
+        const uint64_t init_ring_slots = want_dma_ring
+                                             ? static_cast<uint64_t>(ds_env_override == 0
+                                                                         ? mih1_hotpin::Mih1DmaScratchRing::kCompactSlots
+                                                                         : mih1_hotpin::Mih1DmaScratchRing::kDefaultSlots)
+                                             : 0u;
+        const uint64_t base_hp_keep_b = base_hp_keep_mib << 20;
+        const uint64_t tier_cap_b = (hotpin_cfg_.tier_vram_cap_mib > 0)
+                                        ? (static_cast<uint64_t>(hotpin_cfg_.tier_vram_cap_mib) << 20)
+                                        : 0ull;
+        uint64_t dma_ring_slots = init_ring_slots;
+        uint64_t dma_ring_bytes = dma_ring_slots * eb;
+        const uint64_t splat_extra_b = mih1_hotpin::splat_extra_reserve_bytes(tier_cap_b, coda_hp_mib > 0u);
+        uint64_t extra_hp_res_b = (coda_hp_mib << 20) + splat_extra_b + dma_ring_bytes;
+        uint64_t avail_hp = mih1_hotpin::compute_capped_budget_bytes(
+            tb_hp, fb_hp, base_hp_keep_b, tier_cap_b, extra_hp_res_b);
+        auto hp_budget = mih1_hotpin::compute_budget(L, E, eb, avail_hp);
+        const char* ds_src = "auto";
+        const bool want_decode_stage = want_dma_ring &&
+                                       mih1_hotpin::resolve_decode_stage(hp_budget.n_vram, total_exp_u64, ds_env_override, &ds_src);
+        const uint64_t final_ring_slots = want_dma_ring
+                                              ? static_cast<uint64_t>(want_decode_stage
+                                                                          ? mih1_hotpin::Mih1DmaScratchRing::kDefaultSlots
+                                                                          : mih1_hotpin::Mih1DmaScratchRing::kCompactSlots)
+                                              : 0u;
+        if (final_ring_slots != dma_ring_slots) {
+            dma_ring_slots = final_ring_slots;
+            dma_ring_bytes = dma_ring_slots * eb;
+            extra_hp_res_b = (coda_hp_mib << 20) + splat_extra_b + dma_ring_bytes;
+            avail_hp = mih1_hotpin::compute_capped_budget_bytes(
+                tb_hp, fb_hp, base_hp_keep_b, tier_cap_b, extra_hp_res_b);
+            hp_budget = mih1_hotpin::compute_budget(L, E, eb, avail_hp);
+        }
+        const auto hp_plan = mih1_hotpin::build_plan(L, E, eb, hp_budget.n_vram, active_prof, 0u);
+
+        cache_base_dev_ = base_layer_dev_[0];
+        slot_off_host_.resize(static_cast<size_t>(total_exp_u64));
+        const uint64_t base_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cache_base_dev_));
+        for (uint32_t l = 0u; l < L; ++l) {
+            const uint64_t l_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(base_layer_dev_[l]));
+            for (uint32_t e = 0u; e < E; ++e) {
+                slot_off_host_[static_cast<size_t>(l) * E + e] = (l_addr + uint64_t(e) * eb) - base_addr;
+            }
+        }
+
+        if (hp_plan.n_vram >= L) {
+            if (cudaMalloc(reinterpret_cast<void**>(&hotpin_vram_slab_), static_cast<size_t>(hp_plan.vram_bytes)) == cudaSuccess) {
+                const uint64_t vram_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hotpin_vram_slab_));
+                bool copy_ok = true;
+                for (uint32_t s = 0u; s < hp_plan.n_vram && copy_ok; ++s) {
+                    const uint32_t id = static_cast<uint32_t>(hp_plan.slot_owner[s]);
+                    const uint32_t l = id / E;
+                    const uint32_t e = id % E;
+                    const uint8_t* h_layer = static_cast<const uint8_t*>(base_layer_host_[l]);
+                    uint8_t* dst = hotpin_vram_slab_ + static_cast<uint64_t>(s) * eb;
+                    const uint8_t* src_e = h_layer + static_cast<uint64_t>(e) * eb;
+                    cudaError_t ce = (copy_st != nullptr)
+                                         ? cudaMemcpyAsync(dst, src_e, static_cast<size_t>(eb), cudaMemcpyHostToDevice, copy_st)
+                                         : cudaMemcpy(dst, src_e, static_cast<size_t>(eb), cudaMemcpyHostToDevice);
+                    if (ce != cudaSuccess) {
+                        copy_ok = false;
+                        break;
+                    }
+                    slot_off_host_[id] = (vram_addr + static_cast<uint64_t>(s) * eb) - base_addr;
+                }
+                if (copy_st != nullptr && cudaStreamSynchronize(copy_st) != cudaSuccess) copy_ok = false;
+                if (copy_ok && mih1_hotpin_.init_from_plan(hp_plan)) {
+                    hotpin_active_ = true;
+                    hotpin_global_ = true;
+                    hotpin_slots_per_layer_ = L > 0u ? (hp_plan.n_vram / L) : 0u;
+                    hotpin_total_vram_experts_ = hp_plan.n_vram;
+                    hotpin_expert_bytes_ = eb;
+                    hotpin_vram_bytes_ = hp_plan.vram_bytes;
+                    stats_.base_vram_bytes = hp_plan.vram_bytes;
+                    if (want_dma_ring && dma_ring_bytes > 0u) {
+                        cudaStream_t ds = nullptr;
+                        cudaEvent_t de = nullptr;
+                        if (cudaMalloc(reinterpret_cast<void**>(&mih1_dma_slab_), static_cast<size_t>(dma_ring_bytes)) == cudaSuccess &&
+                            cudaMalloc(reinterpret_cast<void**>(&d_decode_ring_ctr_), static_cast<size_t>(L) * sizeof(uint32_t)) == cudaSuccess &&
+                            cudaMemset(d_decode_ring_ctr_, 0, static_cast<size_t>(L) * sizeof(uint32_t)) == cudaSuccess &&
+                            cudaStreamCreateWithFlags(&ds, cudaStreamNonBlocking) == cudaSuccess &&
+                            cudaEventCreateWithFlags(&de, cudaEventDisableTiming) == cudaSuccess &&
+                            mih1_dma_ring_.init(static_cast<uint32_t>(dma_ring_slots), eb)) {
+                            mih1_dma_stream_ = ds;
+                            mih1_dma_ev_ = de;
+                            mih1_dma_dirty_ = false;
+                            mih1_decode_stage_on_ = want_decode_stage;
+                            const double resident_pct = (total_exp_u64 > 0u)
+                                                            ? (100.0 * static_cast<double>(hp_plan.n_vram) /
+                                                               static_cast<double>(total_exp_u64))
+                                                            : 0.0;
+                            std::fprintf(stderr,
+                                         "haro mih1_dma_stage: active=1 ring_slots=%u decode_stage=%d (%s) resident_pct=%.1f%%\n",
+                                         static_cast<unsigned>(dma_ring_slots),
+                                         mih1_decode_stage_on_ ? 1 : 0,
+                                         ds_src,
+                                         resident_pct);
+                        } else {
+                            (void) cudaGetLastError();
+                            if (de) (void) cudaEventDestroy(de);
+                            if (ds) (void) cudaStreamDestroy(ds);
+                            if (d_decode_ring_ctr_) { cudaFree(d_decode_ring_ctr_); d_decode_ring_ctr_ = nullptr; }
+                            if (mih1_dma_slab_) { cudaFree(mih1_dma_slab_); mih1_dma_slab_ = nullptr; }
+                            mih1_decode_stage_on_ = false;
+                            mih1_dma_ring_.reset();
+                        }
+                    }
+                    std::fprintf(stderr, "%s\n", mih1_hotpin_.format_startup_line().c_str());
+                } else {
+                    (void) cudaGetLastError();
+                    free_staging();
+                    err = "MIH1-hotpin: incomplete initial global expert upload";
+                    close();
+                    return false;
+                }
+            } else {
+                (void) cudaGetLastError();
+                hotpin_vram_slab_ = nullptr;
+            }
+        }
+    } else if (contiguous_base_vram_ == nullptr && false) {
         // 1. Place full base weights in mapped pinned host RAM (100% scale-validated; prefill & cold-tail reads)
         for (uint32_t l = 0u; l < L; ++l) {
             const uint8_t* src = reader_.layer_base_ptr(l);
@@ -795,9 +1326,8 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
                             static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst)) - base_addr;
                     }
                 }
-                if (copy_ok && copy_st != nullptr) {
-                    if (cudaStreamSynchronize(copy_st) != cudaSuccess) copy_ok = false;
-                }
+                if (copy_st != nullptr && cudaStreamSynchronize(copy_st) != cudaSuccess)
+                    copy_ok = false;
                 if (copy_ok) {
                     hotpin_active_ = true;
                     hotpin_slots_per_layer_ = k_vram;
@@ -807,8 +1337,12 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
                     stats_.base_vram_bytes = slab_b;
                 } else {
                     (void) cudaGetLastError();
-                    cudaFree(hotpin_vram_slab_);
-                    hotpin_vram_slab_ = nullptr;
+                    // Some offsets may already point at the failed slab.
+                    // Fail initialization instead of publishing dangling slots.
+                    free_staging();
+                    err="MIH1-hotpin: incomplete initial expert upload";
+                    close();
+                    return false;
                 }
             } else {
                 (void) cudaGetLastError();
@@ -1631,6 +2165,114 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
         layer_disp_[l] = d;
     }
 
+    // 4z. RI-586/RI-590 Compute-Near-Data Split-MoE (zero HARO_* env vars; auto-per-tier defaults).
+    // Complete bypass on all-VRAM tiers (`contiguous_base_vram_ != nullptr`: 0 threads, 0 RAM, 0 graph change).
+    if (contiguous_base_vram_ == nullptr && hotpin_global_ && stats_.base_host_layers > 0 && active_tier_ == artifact::kMihTierBase) {
+        size_t fb_cnd = 0u, tb_cnd = 0u;
+        (void) cudaMemGetInfo(&fb_cnd, &tb_cnd);
+        const bool tier_le_16g = (hotpin_cfg_.tier_vram_cap_mib > 0) || (tb_cnd <= (17ull << 30));
+        const int eff_threads = (cnd_cfg_.cpu_threads >= 0) ? cnd_cfg_.cpu_threads : (tier_le_16g ? 2 : 4);
+        const int eff_max_ta = (cnd_cfg_.max_ta >= 0) ? cnd_cfg_.max_ta : (tier_le_16g ? 1 : 2);
+        if (eff_threads <= 0 || eff_max_ta <= 0) {
+            std::fprintf(stderr, "haro cnd-split-moe: enabled=0 threads=%d max_ta=%d reason=disabled\n",
+                         eff_threads, eff_max_ta);
+        } else {
+            void* mb_h = nullptr;
+            void* mb_d = nullptr;
+            const uint32_t gcap = kernels::mih::kCndMaxGpuCap;
+            const uint32_t init_seq = 1u;
+            const uint32_t zero_seq = 0u;
+            bool ok = (cudaHostAlloc(&mb_h, sizeof(cnd::HaroCndMailbox), cudaHostAllocMapped) == cudaSuccess) &&
+                      (cudaHostGetDevicePointer(&mb_d, mb_h, 0) == cudaSuccess) &&
+                      (cudaMalloc(&cnd_scratch_.d_seq_ctr, sizeof(uint32_t)) == cudaSuccess) &&
+                      (cudaMalloc(&cnd_scratch_.d_active_seq, sizeof(uint32_t)) == cudaSuccess) &&
+                      (cudaMalloc(&cnd_scratch_.d_gpu_gp, static_cast<size_t>(gcap) * sizeof(unsigned long long)) == cudaSuccess) &&
+                      (cudaMalloc(&cnd_scratch_.d_gpu_gs, static_cast<size_t>(gcap + 1u) * sizeof(int32_t)) == cudaSuccess) &&
+                      (cudaMalloc(&cnd_scratch_.d_gpu_gn, 4u * sizeof(int32_t)) == cudaSuccess) &&
+                      (cudaMalloc(&cnd_scratch_.d_gpu_p_dst, static_cast<size_t>(gcap) * sizeof(int32_t)) == cudaSuccess) &&
+                      (cudaMalloc(&cnd_scratch_.d_gpu_p_tok, static_cast<size_t>(gcap) * sizeof(int32_t)) == cudaSuccess) &&
+                      (cudaMemcpy(cnd_scratch_.d_seq_ctr, &init_seq, sizeof(uint32_t), cudaMemcpyHostToDevice) == cudaSuccess) &&
+                      (cudaMemcpy(cnd_scratch_.d_active_seq, &zero_seq, sizeof(uint32_t), cudaMemcpyHostToDevice) == cudaSuccess);
+            if (ok) {
+                std::memset(mb_h, 0, sizeof(cnd::HaroCndMailbox));
+                cnd_mailbox_host_ = static_cast<cnd::HaroCndMailbox*>(mb_h);
+                cnd_mailbox_dev_ = static_cast<kernels::mih::CndMailboxPod*>(mb_d);
+                cnd_scratch_.gpu_cap = gcap;
+                cnd_layers_meta_.assign(L, {});
+                for (uint32_t l = 0u; l < L; ++l) {
+                    const auto& d = layer_disp_[l];
+                    cnd::CndLayerMeta lm{};
+                    lm.base_host = static_cast<const uint8_t*>(base_layer_host_[l]);
+                    lm.base_dev = base_layer_dev_[l];
+                    lm.base_bytes = (lm.base_host != nullptr) ? reader_.layers()[l].base_bytes : 0ull;
+                    lm.expert_bytes = d.base_expert_bytes;
+                    for (int r = 0; r < 3; ++r) {
+                        lm.codes_off[r] = d.base_codes_off[r];
+                        lm.scales_off[r] = d.base_scales_off[r];
+                    }
+                    lm.kv = static_cast<uint32_t>(d.kv);
+                    lm.res_tier = static_cast<uint32_t>(d.res_tier);
+                    lm.d_model = static_cast<uint32_t>(d.d_model);
+                    lm.d_ff = static_cast<uint32_t>(d.d_ff);
+                    lm.n_experts = E;
+                    cnd_layers_meta_[l] = lm;
+                }
+                std::vector<uint8_t> init_hot_mask(static_cast<size_t>(L) * E, 0u);
+                for (uint32_t l = 0u; l < L; ++l) {
+                    for (uint32_t e = 0u; e < E; ++e) {
+                        const int32_t vs = mih1_hotpin_.slot_of(l, e);
+                        init_hot_mask[static_cast<size_t>(l) * E + e] = (vs >= 0) ? 1u : 0u;
+                    }
+                }
+                const auto cnd_fmt = cnd::parse_mirror_fmt(cnd_cfg_.mirror_fmt);
+                const double cnd_res_gib = (cnd_cfg_.reserve_gib >= 0.0) ? cnd_cfg_.reserve_gib : 5.0;
+                if (cnd_pool_.start(eff_threads, eff_max_ta, cnd_mailbox_host_, cnd_layers_meta_, &init_hot_mask, cnd_cfg_.mirror_gib, cnd_fmt, cnd_res_gib)) {
+                    const auto& qm = cnd_pool_.q4_slot_map();
+                    if (!qm.empty() &&
+                        cudaMalloc(&cnd_scratch_.d_q4_slot, qm.size() * sizeof(int32_t)) == cudaSuccess) {
+                        if (cudaMemcpy(cnd_scratch_.d_q4_slot, qm.data(), qm.size() * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice) != cudaSuccess) {
+                            cudaFree(cnd_scratch_.d_q4_slot);
+                            cnd_scratch_.d_q4_slot = nullptr;
+                        }
+                    }
+                    std::fprintf(stderr,
+                                 "haro cnd-split-moe: enabled=1 threads=%d max_ta=%d abi=%s_0_32_rot_vpmaddubsw mirror_experts=%u mirror_mib=%.1f reserve_gib=%.1f pack_ms=%.1f q4_gate=%d avail_after_mib=%.1f\n",
+                                 cnd_pool_.n_threads(), cnd_pool_.max_ta(),
+                                 cnd_pool_.fmt_name(),
+                                 cnd_pool_.mirror_experts(), cnd_pool_.mirror_mib(), cnd_pool_.reserve_gib(),
+                                 cnd_pool_.mirror_pack_ms(),
+                                 cnd_scratch_.d_q4_slot != nullptr ? 1 : 0,
+                                 static_cast<double>(cnd::query_avail_physical_ram_bytes()) / 1048576.0);
+                } else {
+                    if (cnd_scratch_.d_seq_ctr) { cudaFree(cnd_scratch_.d_seq_ctr); cnd_scratch_.d_seq_ctr = nullptr; }
+                    if (cnd_scratch_.d_active_seq) { cudaFree(cnd_scratch_.d_active_seq); cnd_scratch_.d_active_seq = nullptr; }
+                    if (cnd_scratch_.d_gpu_gp) { cudaFree(cnd_scratch_.d_gpu_gp); cnd_scratch_.d_gpu_gp = nullptr; }
+                    if (cnd_scratch_.d_gpu_gs) { cudaFree(cnd_scratch_.d_gpu_gs); cnd_scratch_.d_gpu_gs = nullptr; }
+                    if (cnd_scratch_.d_gpu_gn) { cudaFree(cnd_scratch_.d_gpu_gn); cnd_scratch_.d_gpu_gn = nullptr; }
+                    if (cnd_scratch_.d_gpu_p_dst) { cudaFree(cnd_scratch_.d_gpu_p_dst); cnd_scratch_.d_gpu_p_dst = nullptr; }
+                    if (cnd_scratch_.d_gpu_p_tok) { cudaFree(cnd_scratch_.d_gpu_p_tok); cnd_scratch_.d_gpu_p_tok = nullptr; }
+                    cnd_scratch_.gpu_cap = 0u;
+                    cudaFreeHost(mb_h);
+                    cnd_mailbox_host_ = nullptr;
+                    cnd_mailbox_dev_ = nullptr;
+                    cnd_layers_meta_.clear();
+                }
+            } else {
+                (void) cudaGetLastError();
+                if (cnd_scratch_.d_seq_ctr) { cudaFree(cnd_scratch_.d_seq_ctr); cnd_scratch_.d_seq_ctr = nullptr; }
+                if (cnd_scratch_.d_active_seq) { cudaFree(cnd_scratch_.d_active_seq); cnd_scratch_.d_active_seq = nullptr; }
+                if (cnd_scratch_.d_gpu_gp) { cudaFree(cnd_scratch_.d_gpu_gp); cnd_scratch_.d_gpu_gp = nullptr; }
+                if (cnd_scratch_.d_gpu_gs) { cudaFree(cnd_scratch_.d_gpu_gs); cnd_scratch_.d_gpu_gs = nullptr; }
+                if (cnd_scratch_.d_gpu_gn) { cudaFree(cnd_scratch_.d_gpu_gn); cnd_scratch_.d_gpu_gn = nullptr; }
+                if (cnd_scratch_.d_gpu_p_dst) { cudaFree(cnd_scratch_.d_gpu_p_dst); cnd_scratch_.d_gpu_p_dst = nullptr; }
+                if (cnd_scratch_.d_gpu_p_tok) { cudaFree(cnd_scratch_.d_gpu_p_tok); cnd_scratch_.d_gpu_p_tok = nullptr; }
+                if (mb_h) cudaFreeHost(mb_h);
+                std::fprintf(stderr, "haro cnd-split-moe: enabled=0 reason=alloc_failed\n");
+            }
+        }
+    }
+
     // 5. Laptop r96 Sealed Part-B Pack + r97 Per-Expert Hot-VRAM Pinning.
     // Strictly opt-in default-OFF; when 40/40 layers are VRAM-resident (base_host_layers == 0), allocate 0 B VRAM.
     umf_cfg_.apply_env_fallback();
@@ -1684,7 +2326,9 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
             }
         }
 
-        if (hotpin_active_) {
+        if (hotpin_global_) {
+            // Global flat-slab RI-554 MIH1 Heat-LRU is already initialized from plan (no legacy per-layer tracker).
+        } else if (hotpin_active_) {
             // Unified r97 Hot-Pin + RI-366b Shadow-LRU pool: all hotpin_slots_per_layer_ slots across ALL L layers
             // are managed directly through slot_off_d_ with 0 duplicate VRAM slab and 0 remap kernel overhead!
             heat_cfg_.enabled = true;
@@ -1790,8 +2434,82 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
                      static_cast<double>(stats_.base_host_bytes) / 1048576.0, (long long) stats_.base_host_layers, L,
                      (long long) eff_base_keep_mib);
     }
+    if (hotpin_active_ && !hotpin_global_ && ri550::requested() && L==ri550::layers && E==ri550::experts &&
+        ri550::supported(true,true,true,layer_disp_[0])) {
+        bool ok=expert_heat_.active() && hotpin_expert_bytes_==ri550::bytes &&
+                ri550::staging()>=0 && slot_off_host_.size()==L*E;
+        for (unsigned l=0;ok && l<L;++l) {
+            const auto& d=layer_disp_[l];
+            ok=ri550::supported(true,true,true,d) && d.base_layer_dev && d.base_layer_host &&
+               reader_.layers()[l].base_bytes==E*ri550::bytes;
+            for (int r=0;r<3;++r)
+                ok=ok && d.base_codes_off[r]<=ri550::bytes-327680 &&
+                    d.base_scales_off[r]<=ri550::bytes-16384 &&
+                    !(d.base_codes_off[r]%16) && !(d.base_scales_off[r]%2);
+        }
+        if (!ok || cudaGetDevice(&hotpin_fence_.device)!=cudaSuccess) {
+            err="MIH1-hotpin: invalid RI550 owner map, device, geometry or staging mode";
+            close();
+            return false;
+        }
+        hotpin_fence_.epoch=1;
+        hotpin_fence_.enabled=true;
+        std::fprintf(stderr,"haro ri550: hotpin_prefill=1 stage=%d slots=%u/%u device=%d\n",
+                     ri550::staging(),hotpin_slots_per_layer_,E,hotpin_fence_.device);
+    }
     active_ = true;
     return true;
+}
+
+uint64_t MihRuntime::mih1_dma_stage_lookup(uint32_t layer, uint32_t expert) noexcept {
+    // Stale-slot safety invariant: never D2D-promote from a scratch ring overwritten per layer inside the decode graph.
+    if (!mih1_hotpin::allow_d2d_promote_lookup(mih1_decode_stage_active())) return 0ull;
+    if (!mih1_dma_stage_active() || layer >= stats_.n_layers || expert >= stats_.n_experts) return 0ull;
+    const int32_t flat_id = static_cast<int32_t>(layer * stats_.n_experts + expert);
+    const int32_t slot = mih1_dma_ring_.acquire_for_d2d_promote(flat_id);
+    if (slot < 0) return 0ull;
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+        mih1_dma_slab_ + static_cast<uint64_t>(slot) * mih1_dma_ring_.expert_bytes()));
+}
+
+uint64_t MihRuntime::mih1_dma_stage_expert(uint32_t layer, uint32_t expert, const uint8_t* src_host, uint64_t bytes, void* compute_stream) noexcept {
+    if (!mih1_dma_stage_active() || src_host == nullptr || bytes != mih1_dma_ring_.expert_bytes() ||
+        layer >= stats_.n_layers || expert >= stats_.n_experts || mih1_dma_stream_ == nullptr) {
+        return 0ull;
+    }
+    const int32_t flat_id = static_cast<int32_t>(layer * stats_.n_experts + expert);
+    bool need_h2d = false;
+    const int32_t slot = mih1_dma_ring_.stage_or_reuse(flat_id, need_h2d);
+    if (slot < 0) return 0ull;
+    uint8_t* dst = mih1_dma_slab_ + static_cast<uint64_t>(slot) * bytes;
+    if (need_h2d) {
+        auto ds = reinterpret_cast<cudaStream_t>(mih1_dma_stream_);
+        if (compute_stream != nullptr && mih1_dma_ev_ != nullptr) {
+            auto cs = reinterpret_cast<cudaStream_t>(compute_stream);
+            auto ev = reinterpret_cast<cudaEvent_t>(mih1_dma_ev_);
+            // Prevent WAR overwrite when ring wraps before compute_stream finishes reading this slot.
+            if (cudaEventRecord(ev, cs) == cudaSuccess) {
+                (void) cudaStreamWaitEvent(ds, ev, 0);
+            }
+        }
+        if (cudaMemcpyAsync(dst, src_host, static_cast<size_t>(bytes), cudaMemcpyHostToDevice, ds) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0ull;
+        }
+        mih1_dma_dirty_ = true;
+    }
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dst));
+}
+
+void MihRuntime::mih1_dma_stage_wait(void* compute_stream) noexcept {
+    if (!mih1_dma_dirty_ || mih1_dma_stream_ == nullptr || mih1_dma_ev_ == nullptr || compute_stream == nullptr) return;
+    auto ds = reinterpret_cast<cudaStream_t>(mih1_dma_stream_);
+    auto cs = reinterpret_cast<cudaStream_t>(compute_stream);
+    auto ev = reinterpret_cast<cudaEvent_t>(mih1_dma_ev_);
+    if (cudaEventRecord(ev, ds) == cudaSuccess) {
+        (void) cudaStreamWaitEvent(cs, ev, 0);
+    }
+    mih1_dma_dirty_ = false;
 }
 
 void MihRuntime::configure_l2_stream(void* stream) const {
@@ -2122,13 +2840,16 @@ std::string MihRuntime::format_partb_stats_kv() const {
     }
     const auto& hs = expert_heat_.stats();
     const uint64_t pcie_xfer_b = hs.pcie_bytes_missed + umf_dma_.stats().bytes_transferred + lookahead_.stats().bytes_prefetched;
-    char hp_buf[384];
+    char hp_buf[768];
     std::snprintf(
         hp_buf, sizeof(hp_buf),
         "expert_hotpin_enabled=%d expert_hotpin_slots_per_layer=%u "
         "expert_hotpin_total_vram_experts=%u expert_hotpin_vram_mib=%.1f "
         "expert_hotpin_static_hit_rate=%.4f expert_hotpin_lru_hit_rate=%.4f "
-        "expert_hotpin_total_vram_hit_rate=%.4f expert_hotpin_pcie_bytes_transferred=%llu",
+        "expert_hotpin_total_vram_hit_rate=%.4f expert_hotpin_pcie_bytes_transferred=%llu "
+        "mih1_hotpin_global=%d mih1_hotpin_hits=%llu mih1_hotpin_misses=%llu mih1_hotpin_hit_rate=%.4f mih1_hotpin_swaps=%llu "
+        "mih1_dma_stage_active=%d mih1_decode_stage_active=%d mih1_dma_ring_slots=%u mih1_dma_staged_experts=%llu mih1_dma_d2d_promotes=%llu "
+        "cnd_enabled=%d cnd_threads=%d cnd_max_ta=%d cnd_cpu_groups=%llu cnd_dma_groups=%llu cnd_cpu_calls=%llu cnd_timeouts=%llu cnd_claimed_gpu=%llu cnd_q4_groups=%llu cnd_lut16_fb=%llu",
         hotpin_active_ ? 1 : 0,
         hotpin_slots_per_layer_,
         hotpin_total_vram_experts_,
@@ -2136,7 +2857,27 @@ std::string MihRuntime::format_partb_stats_kv() const {
         hs.static_pin_hit_rate(),
         hs.dynamic_lru_hit_rate(),
         hs.hit_rate(),
-        static_cast<unsigned long long>(pcie_xfer_b));
+        static_cast<unsigned long long>(pcie_xfer_b),
+        hotpin_global_ ? 1 : 0,
+        static_cast<unsigned long long>(mih1_hotpin_.stats().hits),
+        static_cast<unsigned long long>(mih1_hotpin_.stats().misses),
+        mih1_hotpin_.stats().hit_rate_pct() / 100.0,
+        static_cast<unsigned long long>(mih1_hotpin_.stats().promotions),
+        mih1_dma_stage_active() ? 1 : 0,
+        mih1_decode_stage_active() ? 1 : 0,
+        mih1_dma_ring_.n_slots(),
+        static_cast<unsigned long long>(mih1_dma_ring_.staged_experts()),
+        static_cast<unsigned long long>(mih1_dma_ring_.d2d_promotes()),
+        cnd_pool_.active() ? 1 : 0,
+        cnd_pool_.n_threads(),
+        cnd_pool_.max_ta(),
+        static_cast<unsigned long long>(cnd_pool_.stats().cpu_groups),
+        static_cast<unsigned long long>(cnd_pool_.stats().dma_groups),
+        static_cast<unsigned long long>(cnd_pool_.stats().cpu_calls),
+        static_cast<unsigned long long>(cnd_pool_.stats().timeouts),
+        static_cast<unsigned long long>(cnd_pool_.stats().claimed_groups_gpu),
+        static_cast<unsigned long long>(cnd_pool_.stats().q4_groups),
+        static_cast<unsigned long long>(cnd_pool_.stats().lut16_fallback_groups));
     const auto wgs = waveguide_.stats();
     char wg_buf[384];
     std::snprintf(

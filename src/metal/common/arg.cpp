@@ -2780,10 +2780,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("HARO_SPLAT_SPILL"));
     add_opt(common_arg(
-        {"--vortexd-v21"},
-        "enable Vortex-D Turbo adaptive confidence-pruned neural drafting + Copy-Ptr + Engram (opt-in, default: off)",
+        {"--haro-spec-turbo"},
+        "enable adaptive confidence-pruned neural drafting + Copy-Ptr + Engram (opt-in, default: off)",
         [](common_params & /*params*/) {
-            setenv("HARO_VORTEXD_V21", "1", 1);
+            setenv("HARO_SPEC_TURBO", "1", 1);
             setenv("HARO_DFLASH2_BLOCK_MAX", "8", 0);
         }
     ));

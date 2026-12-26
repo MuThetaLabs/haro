@@ -75,6 +75,20 @@ int mih_expert_grouped_cuda(const MihLayerDispatch& disp,
                             float* out_f32,
                             void* stream);
 
+/// Resident verifier. Unsupported shapes retain the selected grouped implementation.
+int mih_expert_compact_cuda(const MihLayerDispatch& disp,
+                            const unsigned long long* grp_ptr,
+                            const int32_t* grp_start,
+                            const int32_t* n_groups,
+                            const int32_t* ent_dst,
+                            const int32_t* ent_tok,
+                            int64_t cap_groups,
+                            int64_t n_tok,
+                            const float* x_f32,
+                            void* scratch,
+                            float* out_f32,
+                            void* stream, bool v2, bool& used);
+
 /// Part B (D2): the grouped expert pass, v2 (same contract and the same output bits as
 /// `mih_expert_grouped_cuda`; see mih_tqt_fgemv2.cu for the schedule). The engine's verify path takes it when
 /// HARO_MIH_GROUPED_V2=1.
@@ -145,13 +159,54 @@ int mih_decode_role_f16_cuda(int kv, int res_tier,
                              const float* centroids_host,
                              int rows, int cols, uint16_t* out_f16, void* stream);
 
+// Private prefill ring ABI. Only the 16-byte value crosses the PCIe link.
+// Keep logical expert identity in the host bucket builder.
+namespace mma_v2 {
+struct alignas(16) MihMmaMTile {
+    uint64_t addr;
+    int32_t row_off;
+    int32_t row_cnt;
+};
+static_assert(sizeof(MihMmaMTile)==16 && alignof(MihMmaMTile)==16 &&
+              offsetof(MihMmaMTile,addr)==0 && offsetof(MihMmaMTile,row_off)==8 &&
+              offsetof(MihMmaMTile,row_cnt)==12);
+}
+
+// Host-side metadata for one scheduled, base-only kv5 layer. Never captured
+// by a device kernel. Count actual M tiles, including split expert entries.
+struct MihPrefillMap {
+    uint64_t addr[256]{};
+    uint64_t mapped_base=0, tiles=0, mapped_tiles=0;
+    void* timer=nullptr;
+    enum Phase { gu, activation, down, end };
+    void (*mark)(void*,Phase)=nullptr;
+    void phase(Phase p) const { if (mark) mark(timer,p); }
+    void count(uint64_t address, uint64_t bytes) {
+        ++tiles;
+        mapped_tiles+=address>=mapped_base && address-mapped_base<256*bytes;
+    }
+};
+
+// Same flat address for every legacy arm. The hotpin arm supplies a
+// fenced physical address for each routed logical expert.
+inline uint64_t prefill_address(const MihLayerDispatch& d, int e, const MihPrefillMap* map) {
+    if (!d.base_layer_dev || e<0 || e>=d.n_experts || !d.base_expert_bytes) return 0;
+    if (map) {
+        if ((d.kv!=5 && d.kv!=6) || d.n_experts!=256 || d.res_tier || d.is_5trit ||
+            (map->addr[e]&255u) || map->addr[e]>UINT64_MAX-d.base_expert_bytes) return 0;
+        return map->addr[e];
+    }
+    const uint64_t base=uint64_t(uintptr_t(d.base_layer_dev));
+    return uint64_t(e)+1 <= (UINT64_MAX-base)/d.base_expert_bytes ? base+uint64_t(e)*d.base_expert_bytes : 0;
+}
+
 /// Interleaved [gate; up] FP16 decode for Prefill (`row 2*r = gate[r], row 2*r+1 = up[r]`, matching `iq_dequant_gu_f16`).
 int mih_decode_gu_interleaved_f16_cuda(const MihLayerDispatch& disp, int expert_idx,
-                                       uint16_t* out_gu_f16, void* stream);
+                                       uint16_t* out_gu_f16, void* stream, uint64_t resolved = 0);
 
 /// Down-projection FP16 decode for Prefill (`[d_model, d_ff]` row-major FP16).
 int mih_decode_down_f16_cuda(const MihLayerDispatch& disp, int expert_idx,
-                             uint16_t* out_d_f16, void* stream);
+                             uint16_t* out_d_f16, void* stream, uint64_t resolved = 0);
 
 /// Opt-in zero-materialization Ada sm_89+ Mih-MMA v2/v3 (HARO_MIH_MMA=1 or HARO_MIH_MMA_PREFILL=1, default OFF; ScaleShift=OFF on sm_89).
 bool haro_mih_mma_on() noexcept;
@@ -173,13 +228,13 @@ int mih_mma_v2_prefill_layer_cuda(const MihLayerDispatch& disp,
                                   uint16_t* xs_f16, float* gu_f32, uint16_t* hh_f16, float* dm_f32,
                                   void* tile_scratch_dev, size_t tile_scratch_bytes,
                                   void* stream,
-                                  int64_t n_unique_tok = 0);
+                                  int64_t n_unique_tok = 0, MihPrefillMap* resolved = nullptr);
 
 /// Single-expert zero-materialization Mih-MMA v2 prefill MoE pass (layer-major, +0 B extra VRAM).
 int mih_mma_v2_prefill_single_cuda(const MihLayerDispatch& disp, int expert_idx, int nr,
                                    uint16_t* xs_f16, float* gu_f32, uint16_t* hh_f16, float* dm_f32,
                                    void* tile_scratch_dev, size_t tile_scratch_bytes,
-                                   void* stream);
+                                   void* stream, MihPrefillMap* resolved = nullptr);
 
 /// Exact C2 CUDA Viterbi encoder (kv=4 or 5, block_size=128, rotated Hadamard-128, 0x7BFF finite scale clamp).
 int mih_encode_tqt_c2_cuda(int kv, int n_cand, const float* d_w_f32, int64_t n_blocks,
@@ -229,6 +284,19 @@ int mih_shadow_remap_ptrs_cuda(const unsigned long long* p_ptr_in,
                                unsigned long long* d_stats,
                                void* stream);
 
+/// RI-569b: CUDA-graph-safe coalesced uint4 cold-miss bulk staging kernel for MIH1 partial-VRAM tiers.
+int mih1_stage_cold_groups_cuda(const unsigned long long* p_ptr_in,
+                                const int32_t* p_counts,
+                                const uint8_t* vram_slab_base,
+                                uint64_t vram_slab_bytes,
+                                uint8_t* ring_base,
+                                uint32_t ring_slots,
+                                uint64_t expert_bytes,
+                                int cap_groups,
+                                uint32_t* d_ring_ctr_layer,
+                                unsigned long long* p_ptr_out,
+                                void* stream);
+
 /// r88 4-Pillar Vortex-D (--vortex-moe-union 1, default OFF): Single-load multi-slice KV=5/6/8 grouped Gate+Up
 /// kernel (eliminates 2x-4x duplicate VRAM/PCIe weight reloads across cnt=5..16 tokens per unique expert)
 /// + real device router coalescing telemetry counters (0 host syncs on hot path).
@@ -250,5 +318,77 @@ void haro_l2_evict_first_set(bool on) noexcept;
 bool haro_l2_evict_first_on() noexcept;
 void haro_widem_dense_set(bool on) noexcept;
 bool haro_widem_dense_on() noexcept;
+
+// RI-586/RI-590 Compute-Near-Data Split-MoE shared POD mailbox (zero OS headers; NVCC + MSVC safe).
+inline constexpr uint32_t kCndMaxGroups = 32u;
+inline constexpr uint32_t kCndMaxEnts = 32u;
+inline constexpr uint32_t kCndMaxToks = 16u;
+inline constexpr uint32_t kCndMaxDim = 2048u;
+inline constexpr uint32_t kCndMaxFf = 512u;
+inline constexpr uint32_t kCndMaxGpuCap = 512u;
+
+struct alignas(64) CndMailboxPod {
+    alignas(64) volatile uint32_t req_seq;
+    alignas(64) volatile uint32_t done_seq;
+    alignas(64) volatile uint32_t shutdown;
+
+    uint32_t layer;
+    uint32_t n_groups;
+    uint32_t n_ents;
+    uint32_t n_toks;
+    uint32_t d_model;
+    uint32_t d_ff;
+    uint32_t kv;
+    uint32_t pad0;
+
+    uint64_t exp_off[kCndMaxGroups];
+    uint16_t grp_s0[kCndMaxGroups];
+    uint16_t grp_cnt[kCndMaxGroups];
+    int32_t ent_dst[kCndMaxEnts];
+    uint16_t ent_tok_slot[kCndMaxEnts];
+
+    alignas(64) volatile uint64_t gpu_dma_groups;
+    alignas(64) volatile uint64_t gpu_timeouts;
+    alignas(64) volatile uint64_t gpu_claimed_groups;
+
+    alignas(64) float x_buf[static_cast<size_t>(kCndMaxToks) * kCndMaxDim];
+    alignas(64) float y_ent_buf[static_cast<size_t>(kCndMaxEnts) * kCndMaxDim];
+};
+
+int cnd_ring_doorbell_cuda(const unsigned long long* p_ptr_in,
+                           const int32_t* p_start_in,
+                           const int32_t* p_counts_in,
+                           const int32_t* p_dst_in,
+                           const int32_t* p_tok_in,
+                           const float* d_x_f32,
+                           int n_tok,
+                           int cap_groups,
+                           int layer,
+                           int d_model,
+                           int d_ff,
+                           int kv,
+                           int max_ta,
+                           const uint8_t* vram_slab_base,
+                           uint64_t vram_slab_bytes,
+                           const uint8_t* host_layer_dev,
+                           uint64_t host_layer_bytes,
+                           uint64_t expert_bytes,
+                           int n_experts,
+                           const int32_t* d_q4_slot,
+                           uint32_t* d_seq_ctr,
+                           uint32_t* d_active_seq,
+                           unsigned long long* d_gpu_gp,
+                           int32_t* d_gpu_gs,
+                           int32_t* d_gpu_gn,
+                           int32_t* d_gpu_p_dst,
+                           int32_t* d_gpu_p_tok,
+                           CndMailboxPod* mailbox_dev,
+                           void* stream);
+
+int cnd_wait_and_add_cuda(const uint32_t* d_active_seq,
+                          CndMailboxPod* mailbox_dev,
+                          int d_model,
+                          float* dst_buf,
+                          void* stream);
 
 }  // namespace haro::kernels::mih

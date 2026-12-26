@@ -10,6 +10,7 @@
 
 #include "haro/artifact/mih_reader.hpp"
 #include "haro/core/geometry.hpp"
+#include "haro/core/ri550.hpp"
 #include "haro/kernels/mih_tqt_fgemv2.hpp"
 #ifndef HARO_ENABLE_CUDA_RUNTIME
 #define HARO_ENABLE_CUDA_RUNTIME 1
@@ -17,6 +18,8 @@
 #include "haro/core/haro_umf_v2_dma.hpp"
 #include "haro/core/haro_moe_lookahead_l1.hpp"
 #include "haro/core/haro_expert_heat_lru.hpp"
+#include "haro/core/mih1_hotpin.hpp"
+#include "haro/core/cnd_split_moe.hpp"
 #include "haro/core/haro_l2_pin_window.hpp"
 #include "haro/core/haro_unbound_ctx_gate.hpp"
 #include "haro/core/haro_engram_bloom.hpp"
@@ -33,7 +36,13 @@
 #include <utility>
 #include <vector>
 
+#include "haro/kernels/mih7.hpp"
+#include "haro/kernels/fitq2_moe.hpp"
 namespace haro::core {
+struct Runtime7;
+class Ordinary7;
+class OrdinaryFitq2;
+struct Runtime6;
 
 struct MihRuntimeStats {
     uint32_t kv = 0;
@@ -108,11 +117,19 @@ public:
     /// RI-411 UMF v2 DMA + RI-413 L+1 Lookahead + RI-366b Shadow-LRU Expert Heat.
     struct HotPinConfig {
         bool enabled = false;             // Strictly opt-in default-OFF (--haro-expert-hotpin 0|1)
+        int mih1_hotpin_mode = -1;        // MIH1 partial-VRAM RI-554 Heat-LRU: -1=auto (ON), 0=off (A/B spillover), 1=on
         std::string profile_path;         // Optional override (--haro-hotpin-profile <path>)
+        std::vector<std::string> auto_profile_dirs;  // Auto-discovery hints (--pack, --native, overlay dir)
         int64_t keep_free_mib = 0;        // 0 = auto (max(vram_keep_free, 1536 MiB) minus Lookahead)
+        int64_t coda_reserve_mib = 0;     // Extra headroom reserved so CoDA keeps all 8,192 slots (144 MiB)
+        int64_t tier_vram_cap_mib = 0;    // Optional simulated VRAM cap (8090 MiB for 8gb, 12032 MiB for 12gb)
 
         void apply_env_fallback() {
             if (!enabled && umf_v2::env_flag_on("HARO_EXPERT_HOTPIN")) enabled = true;
+            if (mih1_hotpin_mode < 0) {
+                const int ov = mih1_hotpin::env_override_flag();
+                if (ov >= 0) mih1_hotpin_mode = ov;
+            }
             if (keep_free_mib <= 0) {
                 const int64_t kf = l2_pin::env_i64_or("HARO_HOTPIN_KEEP_FREE_MIB", 0);
                 if (kf > 0) keep_free_mib = kf;
@@ -129,6 +146,16 @@ public:
     void set_lookahead_config(const lookahead::LookaheadL1Config& c) { lookahead_cfg_ = c; }
     void set_expert_heat_config(const heat_lru::ExpertHeatConfig& c) { heat_cfg_ = c; }
     void set_hotpin_config(const HotPinConfig& c) { hotpin_cfg_ = c; }
+    void set_cnd_config(const cnd::CndConfig& c) { cnd_cfg_ = c; }
+    bool cnd_active() const noexcept { return cnd_pool_.active() && cnd_mailbox_dev_ != nullptr; }
+    int cnd_threads() const noexcept { return cnd_pool_.n_threads(); }
+    int cnd_max_ta() const noexcept { return cnd_pool_.max_ta(); }
+    cnd::CndStats cnd_stats() const noexcept { return cnd_pool_.stats(); }
+    kernels::mih::CndMailboxPod* cnd_mailbox_dev() const noexcept { return cnd_mailbox_dev_; }
+    const cnd::CndDeviceScratch& cnd_scratch() const noexcept { return cnd_scratch_; }
+    uint64_t cnd_layer_base_bytes(uint32_t layer) const noexcept {
+        return (layer < cnd_layers_meta_.size()) ? cnd_layers_meta_[layer].base_bytes : 0ull;
+    }
     void set_l2_pin_config(const l2_pin::L2PinConfig& c) { l2_pin_cfg_ = c; }
     void set_unbound_gate_config(const unbound_ctx::UnboundCtxGateConfig& c) { unbound_cfg_ = c; }
     void set_engram_bloom_config(const engram_bloom::EngramBloomConfig& c) { engram_bloom_cfg_ = c; }
@@ -181,12 +208,36 @@ public:
     void close();
 
     bool active() const noexcept { return active_; }
+    Runtime6* partial6() const noexcept {return partial6_;}
+    void outstanding6(uint64_t bytes) {due6_=bytes;}
+    void bind_ordinary7(const Ordinary7* p){ordinary7_=p;}
+    const Ordinary7* ordinary7()const{return ordinary7_;}
+    bool is_mih7() const noexcept {return seven_!=nullptr;}
+    void bind_ordinary_fitq2(const OrdinaryFitq2* p){ordinary_fitq2_=p;}
+    const OrdinaryFitq2* ordinary_fitq2() const noexcept {return ordinary_fitq2_;}
+    bool is_fitq2() const noexcept {return fitq2_active_;}
+    bool open_fitq2(const OrdinaryFitq2& ord, int64_t vram_keep_free_mib, const ModelGeometry& g, std::string& err);
+    bool run_fitq2_moe(unsigned layer, unsigned n_tok, const float* x, const int32_t* ids, const float* gates,
+                       const float* shared, const float* sh_gate, float* out, bool is_prefill, void* stream) const;
+    bool indexed() const noexcept {return is_mih6() || is_mih7();}
+    kernels::mih7::Request request7(unsigned,unsigned,const float*,const int*,const float*,unsigned*,void* temp=nullptr)const;
+    bool is_mih6() const noexcept {return mih6_bytes_!=0;}
+    uint64_t mih6_generation() const noexcept {return mih6_generation_;}
+    uint64_t mih6_bytes() const noexcept {return mih6_bytes_;}
+    const uint8_t* mih6_file() const noexcept {return is_mih6()?contiguous_base_vram_:nullptr;}
+    bool is_mih5() const noexcept { return mih5_clusters_!=0; }
+    uint64_t mih5_pool_epoch() const noexcept { return mih5_pool_epoch_; }
+    unsigned mih5_clusters() const noexcept { return mih5_clusters_; }
+    uint64_t mih5_layer_bytes(unsigned layer) const noexcept {
+        return is_mih5() && layer<40 ? mih5_layer_bytes_[layer] : 0;
+    }
     const artifact::MihReader& reader() const noexcept { return reader_; }
     const MihRuntimeStats& stats() const noexcept { return stats_; }
 
     uint32_t active_tier() const noexcept { return active_tier_; }
-    uint32_t kv() const noexcept { return reader_.header().kv; }
+    uint32_t kv() const noexcept { return (is_mih5() || indexed() || is_fitq2()) ? 0 : reader_.header().kv; }
     int64_t n_experts_total() const noexcept {
+        if (is_mih5() || indexed() || is_fitq2()) return static_cast<int64_t>(stats_.n_layers)*stats_.n_experts;
         return static_cast<int64_t>(reader_.header().n_layers) * static_cast<int64_t>(reader_.header().n_experts);
     }
     uint64_t base_expert_bytes() const noexcept { return active_base_expert_bytes_ > 0 ? active_base_expert_bytes_ : reader_.header().base_expert_bytes; }
@@ -255,16 +306,61 @@ public:
                engram_bloom_.active() || graph_cond_.requested() ||
                power_router_.active() || io_prof_.active() || bvh_cull_state_.active ||
                waveguide_.is_enabled() || wg_dump_fp_ != nullptr ||
-               engram_proj_loaded_ || kernels::haro_r103_fused_res_rmsnorm_enabled();
+               engram_proj_loaded_ || kernels::haro_r103_fused_res_rmsnorm_enabled() || cnd_pool_.active();
     }
     std::string format_partb_stats_kv() const;
 
     /// Laptop r97 Per-Expert Hot-VRAM Pinning accessors (unified VRAM hot-pool across all 40 layers).
+    ri550::Fence& hotpin_fence() const noexcept { return hotpin_fence_; }
+    size_t offset_count() const noexcept { return slot_off_host_.size(); }
     bool hotpin_active() const noexcept { return hotpin_active_; }
+    bool mih1_hotpin_global() const noexcept { return hotpin_global_; }
+    mih1_hotpin::Mih1HotpinCache& mih1_hotpin() noexcept { return mih1_hotpin_; }
+    const mih1_hotpin::Mih1HotpinCache& mih1_hotpin() const noexcept { return mih1_hotpin_; }
+    bool mih1_dma_stage_active() const noexcept { return mih1_dma_ring_.active() && mih1_dma_slab_ != nullptr; }
+    bool mih1_decode_stage_active() const noexcept {
+        return hotpin_global_ && mih1_decode_stage_on_ && mih1_dma_slab_ != nullptr && d_decode_ring_ctr_ != nullptr;
+    }
+    uint8_t* mih1_hotpin_vram_slab() const noexcept { return hotpin_vram_slab_; }
+    uint8_t* mih1_dma_slab() const noexcept { return mih1_dma_slab_; }
+    uint32_t mih1_dma_ring_slots() const noexcept { return mih1_dma_ring_.n_slots(); }
+    uint32_t* mih1_decode_ring_ctr_layer(uint32_t layer) const noexcept {
+        return (d_decode_ring_ctr_ != nullptr && layer < stats_.n_layers) ? (d_decode_ring_ctr_ + layer) : nullptr;
+    }
+    uint64_t mih1_dma_stage_lookup(uint32_t layer, uint32_t expert) noexcept;
+    uint64_t mih1_dma_stage_expert(uint32_t layer, uint32_t expert, const uint8_t* src_host, uint64_t bytes, void* compute_stream = nullptr) noexcept;
+    void mih1_dma_stage_wait(void* compute_stream) noexcept;
+    const mih1_hotpin::Mih1DmaScratchRing& mih1_dma_ring() const noexcept { return mih1_dma_ring_; }
     uint32_t hotpin_slots_per_layer() const noexcept { return hotpin_slots_per_layer_; }
     uint32_t hotpin_total_vram_experts() const noexcept { return hotpin_total_vram_experts_; }
     uint64_t hotpin_vram_bytes() const noexcept { return hotpin_vram_bytes_; }
+    uint8_t* hotpin_global_slot_dev_ptr(int32_t slot) const noexcept {
+        if (!hotpin_active_ || !hotpin_global_ || hotpin_vram_slab_ == nullptr || slot < 0 ||
+            static_cast<uint32_t>(slot) >= hotpin_total_vram_experts_) {
+            return nullptr;
+        }
+        return hotpin_vram_slab_ + static_cast<uint64_t>(slot) * hotpin_expert_bytes_;
+    }
+    bool hotpin_global_update_slot_offset(uint32_t layer, uint32_t expert, int32_t vram_slot) noexcept {
+        const uint32_t L = reader_.header().n_layers;
+        const uint32_t E = reader_.header().n_experts;
+        if (!hotpin_active_ || !hotpin_global_ || cache_base_dev_ == nullptr || layer >= L || expert >= E ||
+            slot_off_host_.size() < static_cast<size_t>(L) * E) {
+            return false;
+        }
+        const uint64_t base_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cache_base_dev_));
+        const uint64_t vram_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hotpin_vram_slab_));
+        const uint64_t host_l_addr = (layer < base_layer_dev_.size() && base_layer_dev_[layer] != nullptr)
+                                         ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(base_layer_dev_[layer]))
+                                         : 0ull;
+        if (vram_slot < 0 && host_l_addr == 0ull) return false;
+        if (vram_slot >= 0 && (vram_addr == 0ull || static_cast<uint32_t>(vram_slot) >= hotpin_total_vram_experts_)) return false;
+        slot_off_host_[static_cast<size_t>(layer) * E + expert] =
+            mih1_hotpin::resolve_slot_offset(layer, expert, E, hotpin_expert_bytes_, vram_slot, vram_addr, host_l_addr, base_addr);
+        return true;
+    }
     uint8_t* hotpin_slot_dev_ptr(uint32_t layer, int16_t slot) const noexcept {
+        if (hotpin_global_) return hotpin_global_slot_dev_ptr(static_cast<int32_t>(slot));
         if (!hotpin_active_ || hotpin_vram_slab_ == nullptr || slot < 0 ||
             static_cast<uint32_t>(slot) >= hotpin_slots_per_layer_ ||
             layer >= reader_.header().n_layers) {
@@ -334,6 +430,30 @@ public:
     }
 
 private:
+    uint64_t mih6_generation_=0, mih6_bytes_=0;
+    const Ordinary7* ordinary7_=nullptr; // owned by the single-device serving session
+    const OrdinaryFitq2* ordinary_fitq2_=nullptr;
+    bool fitq2_active_=false;
+    uint8_t* fitq2_vram_slab_=nullptr;
+    void* fitq2_host_slab_=nullptr;
+    uint8_t* fitq2_gu_in_signs_slab_=nullptr;
+    std::vector<const uint32_t*> fitq2_gu_in_signs_dev_;
+    kernels::fitq2::Fitq2ExpertPairDesc* fitq2_descs_dev_=nullptr;
+    void* fitq2_ws_verify_=nullptr;
+    size_t fitq2_ws_verify_bytes_=0;
+    void* fitq2_ws_prefill_=nullptr;
+    size_t fitq2_ws_prefill_bytes_=0;
+    Runtime7* seven_=nullptr;
+    bool open_mih7(const std::string&,uint32_t,int64_t,const ModelGeometry&,std::string&,
+                   const std::vector<std::pair<int32_t,int32_t>>*);
+    Runtime6* partial6_=nullptr;
+    uint64_t due6_=0;
+    bool open_mih6(const std::string&,uint32_t,int64_t,const ModelGeometry&,std::string&,
+                   const std::vector<std::pair<int32_t,int32_t>>*);
+    uint64_t mih5_pool_epoch_ = 0; // survives close and address reuse
+    unsigned mih5_clusters_ = 0;
+    uint64_t mih5_layer_bytes_[40]{};
+    bool open_mih5(const std::string&,uint32_t,int64_t,const ModelGeometry&,std::string&);
     bool active_ = false;
     bool req_5trit_ = false;
     int64_t res_extra_keep_mib_ = 0;
@@ -391,12 +511,30 @@ private:
     std::vector<int32_t> h_heat_ids_;
     std::vector<int32_t> h_heat_cnt_;
 
+    mutable ri550::Fence hotpin_fence_;
     bool hotpin_active_ = false;
+    bool hotpin_global_ = false;
+    mih1_hotpin::Mih1HotpinCache mih1_hotpin_{};
+    mih1_hotpin::Mih1DmaScratchRing mih1_dma_ring_{};
+    uint8_t* mih1_dma_slab_ = nullptr;
+    uint32_t* d_decode_ring_ctr_ = nullptr;
+    bool mih1_decode_stage_on_ = false;
+    void* mih1_dma_stream_ = nullptr;
+    void* mih1_dma_ev_ = nullptr;
+    bool mih1_dma_dirty_ = false;
     uint32_t hotpin_slots_per_layer_ = 0u;
     uint32_t hotpin_total_vram_experts_ = 0u;
     uint64_t hotpin_expert_bytes_ = 0u;
     uint64_t hotpin_vram_bytes_ = 0u;
     uint8_t* hotpin_vram_slab_ = nullptr;
+
+    // RI-586/RI-590 Compute-Near-Data Split-MoE (auto-enabled for partial-VRAM MIH1; bypassed on all-VRAM).
+    cnd::CndConfig cnd_cfg_{};
+    cnd::HaroCndMailbox* cnd_mailbox_host_ = nullptr;
+    kernels::mih::CndMailboxPod* cnd_mailbox_dev_ = nullptr;
+    cnd::CndDeviceScratch cnd_scratch_{};
+    std::vector<cnd::CndLayerMeta> cnd_layers_meta_;
+    cnd::CndCpuPool cnd_pool_{};
 
     // Laptop r98 Sealed Pack (RI-421 L2 Pinning + RI-419 Threshold-Gated Unbound Context; strictly default-OFF)
     l2_pin::L2PinConfig l2_pin_cfg_{};

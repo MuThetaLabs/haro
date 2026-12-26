@@ -530,6 +530,15 @@ inline bool enqueue_h2d_prefetch_async(const VvGeom& vg,
                                        DmaStats& stats,
                                        std::string& err,
                                        void* df2_ptr = nullptr) {
+#if defined(HARO_HAVE_DFLASH2)
+    // Reject a leased destination before the first copy, including target KV.
+    auto* restore_df=vg.df2_layers>0 ? static_cast<haro::core::Dflash2Drafter*>(df2_ptr) : nullptr;
+    haro::v096::SideLease::Guard restore_guard;
+    if (restore_df) {
+        restore_guard=restore_df->lock_for_restore();
+        if (!restore_df->vv_idle(err)) return false;
+    }
+#endif
     stats = {};
     auto cp = [&](void* dst, const void* src, size_t n) -> bool {
         if (!n) return true;
@@ -615,14 +624,18 @@ inline bool enqueue_h2d_prefetch_async(const VvGeom& vg,
         mtp->set_prompt_len(ag.mtp_prompt_len);
     }
 #if defined(HARO_HAVE_DFLASH2)
-    if (df2_ptr != nullptr && vg.df2_layers > 0) {
-        auto* df2 = static_cast<haro::core::Dflash2Drafter*>(df2_ptr);
-        for (int l = 0; l < vg.df2_layers; ++l) {
-            if (!cp(df2->vv_kring(l), ag.df2_k[l], vg.df2_kv_bytes)) return false;
-            if (!cp(df2->vv_vring(l), ag.df2_v[l], vg.df2_kv_bytes)) return false;
+    if (restore_df) {
+        auto restore=[&](void* dst,const void* src,size_t n) {
+            if (cp(dst,src,n)) return true;
+            restore_df->vv_fail_restore();
+            return false;
+        };
+        for (int l=0;l<vg.df2_layers;++l) {
+            if (!restore(restore_df->vv_kring(l),ag.df2_k[l],vg.df2_kv_bytes) ||
+                !restore(restore_df->vv_vring(l),ag.df2_v[l],vg.df2_kv_bytes)) return false;
         }
-        if (!cp(df2->vv_tag(), ag.df2_tag, vg.df2_tag_bytes)) return false;
-        df2->vv_set_epoch(ag.df2_epoch);
+        if (!restore(restore_df->vv_tag(),ag.df2_tag,vg.df2_tag_bytes) ||
+            !restore_df->vv_publish_restore(ag.df2_epoch,cs,err)) return false;
     }
 #else
     (void) df2_ptr;

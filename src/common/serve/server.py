@@ -8092,6 +8092,12 @@ class Service:
                             if segment_done is not None and segment_done is not segment_before:
                                 segments.append(dict(segment_done))
                         if nonfinite and not cancel.is_set():
+                            # No snapshot or exact-session retry here. Discard even
+                            # partial output. Keep the process restart limiter intact.
+                            if os.environ.get("HARO_MIH5_V3_APPROX") == "1":
+                                finish = "error"
+                                print(f"[haro] nonfinite discard emitted={n} retry=none server_pid={os.getpid()}", flush=True)
+                                raise EngineNonFinite("Nonfinite projection or logits. Discard this sample.")
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client
                             if n == 0 and not nf_retried:

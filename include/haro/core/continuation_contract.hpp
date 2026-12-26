@@ -1,4 +1,5 @@
 #pragma once
+#include "haro/core/tree_layout.hpp"
 #include <cstdint>
 #include <limits>
 
@@ -43,12 +44,12 @@ inline bool counters(const int32_t* c, int64_t pages, int64_t cold_end) {
     return pages >= 0 && pages <= INT32_MAX && cold_end >= 0 && cold_end <= INT32_MAX &&
            c[0] == pages && c[1] == 0 && c[2] == cold_end && c[3] == pages;
 }
-inline bool ancestry(int t, int spine, int parent, int depth, uint16_t mask) {
-    if (t < 0 || t >= 16 || spine < 1 || spine > 16 ||
+inline bool ancestry(int t, int spine, int parent, int depth, uint32_t mask) {
+    if (t < 0 || t >= tree::kMaxTreeNodes || spine < 1 || spine > tree::kMaxTreeNodes ||
         (t < spine ? parent != t-1 : (parent < 0 || parent >= spine))) return false;
     return depth == parent+1 && mask == (((1u << (parent+1))-1u) | (1u << t));
 }
 inline bool leaf_commit(int t, int nodes, int spine, int kept, const int32_t* parents) {
-    return kept >= 1 && spine >= kept && t >= spine && t < nodes && nodes <= 16 && parents[t] == kept-1;
+    return kept >= 1 && spine >= kept && t >= spine && t < nodes && nodes <= tree::kMaxTreeNodes && parents && parents[t] == kept-1;
 }
 } // namespace haro::continuation

@@ -1,4 +1,6 @@
 // src/kernels/cuda/qsa_select.cu - see include/haro/kernels/qsa_select.hpp.
+#include <stdexcept>
+#include "haro/core/tree_layout.hpp"
 #include "haro/core/continuation_contract.hpp"
 #include "haro/core/emulate.hpp"
 #include "haro/core/sm75_series.hpp"
@@ -986,7 +988,7 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
                                                         const float* __restrict__ q_idx,
                                                         const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
                                                         float* __restrict__ out, bool early_exit,
-                                                        const QsaScoreRows& srow) {
+                                                        const QsaScoreRows& srow, const QsaAppendPair* overlay=nullptr) {
     __shared__ __align__(16) float qs[MQ * IDX_HEADS * IDX_DIM];
     __shared__ int64_t s_nkv[MQ], s_nbid[MQ];
     if (!early_exit)
@@ -1018,7 +1020,9 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
             if (b > n_bid) continue;
             const float4 k4 = !own ? ((b == n_bid) ? kd : kp)
                             : (b == n_bid) ? *reinterpret_cast<const float4*>(srow.dead[qi] + lane * 4)
-                                           : *reinterpret_cast<const float4*>(srow.pooled[qi] + b * IDX_DIM + lane * 4);
+                            : (overlay && b>=overlay->first[qi] && b-overlay->first[qi]<2)
+                            ? *reinterpret_cast<const float4*>(overlay->pair[qi] + (b-overlay->first[qi])*IDX_DIM + lane*4)
+                            : *reinterpret_cast<const float4*>(srow.pooled[qi] + b * IDX_DIM + lane * 4);
             const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
             float score = 0.0f;
 #pragma unroll
@@ -1044,6 +1048,16 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(co
                                                                               int64_t max_blocks, float* __restrict__ out,
                                                                               bool early_exit, QsaScoreRows srow = {}) {
     block_scores_multi_body(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, srow);
+}
+
+__global__ void __launch_bounds__(SCORE_WARPS * 32,4) ri556_scores_pair(
+        const float* q, const int32_t* steps,int n,int64_t blocks,float* scores,bool early,
+#if defined(__HIPCC__) || !defined(__CUDACC_VER_MAJOR__) || __CUDACC_VER_MAJOR__ < 12
+        QsaScoreRows rows,QsaAppendPair overlay) {
+#else
+        const __grid_constant__ QsaScoreRows rows,const __grid_constant__ QsaAppendPair overlay) {
+#endif
+    block_scores_multi_body(nullptr,nullptr,q,steps,n,blocks,scores,early,rows,&overlay);
 }
 
 // Queries of different slots, each with its own indexer keys: blockIdx.y is the query, and its CTAs run exactly the
@@ -2179,16 +2193,19 @@ bool scores_halve_on() {
     return ok[dev] == 1;
 }
 
-// Recompute only the full block closed by this leaf, before top-k.
+// Correct every completed off-spine block on this path before top-k.
 __global__ void leaf_score(const float* pools, const float* q_idx, const int32_t* steps,
                            const int32_t* meta, int64_t max_blocks, float* scores) {
     const int qi = blockIdx.x;
-    if (qi < meta[16] || qi >= meta[18]) return;
+    if (qi < meta[haro::tree::spine] || qi >= meta[haro::tree::count]) return;
     const auto* st = steps + qi * kStepCount;
-    const int b = st[kStepNBid] - 1;
-    if (st[kStepNKv] % R || b < 0 || b >= max_blocks) return;
+    const int end=blockIdx.y;
+    if (end<meta[haro::tree::spine] || !haro::tree::visible(meta,qi,end)) return;
+    const int nk=meta[haro::tree::position]+meta[haro::tree::depths+end]+1;
+    const int b=nk/R-1;
+    if (nk%R || b<0 || b>=max_blocks || b>=st[kStepNBid]) return;
     const int lane = threadIdx.x;
-    const float* key = pools + qi * IDX_DIM;
+    const float* key = pools + end * IDX_DIM;
     const float4 k4 = *reinterpret_cast<const float4*>(key + lane * 4);
     const float* q = q_idx + qi * IDX_HEADS * IDX_DIM + lane * 4;
     float score = 0.0f;
@@ -2205,7 +2222,7 @@ __global__ void leaf_score(const float* pools, const float* q_idx, const int32_t
 
 void qsa_leaf_scores(const float* pools, const float* query, const int32_t* step, const int32_t* meta,
                      int n, int64_t max_blocks, float* scores, void* stream) {
-    leaf_score<<<n, 32, 0, static_cast<cudaStream_t>(stream)>>>(pools, query, step, meta, max_blocks, scores);
+    leaf_score<<<dim3(n,n), 32, 0, static_cast<cudaStream_t>(stream)>>>(pools, query, step, meta, max_blocks, scores);
 }
 
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
@@ -2307,6 +2324,20 @@ bool qsa_block_scores_rows(const float* pooled, const float* dead, const float* 
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores rows: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
+}
+
+void qsa_block_scores_pair(const QsaScoreRows& rows,const QsaAppendPair& overlay,
+        const float* q,const int32_t* steps,int64_t n,int64_t blocks,
+        const QsaShapes& s,float* scores,void* stream) {
+    if(n<1 || n>MQ || n!=rows.n || s.idx_dim!=IDX_DIM || s.idx_n_head!=IDX_HEADS || s.idx_block!=R)
+        throw std::invalid_argument("RI556 invalid singleton scores");
+    for(int j=0;j<n;++j)
+        if(!overlay.pair[j] || !rows.pooled[j] || !rows.dead[j])
+            throw std::invalid_argument("RI556 incomplete append overlay");
+    static const bool early=[] {const char* v=std::getenv("HARO_QSA_EARLY_EXIT");return !v || *v!='0';}();
+    ri556_scores_pair<<<256,SCORE_WARPS*32,0,(cudaStream_t)stream>>>(q,steps,int(n),blocks,scores,early,rows,overlay);
+    auto error=cudaGetLastError();
+    if(error!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(error));
 }
 
 void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const int32_t* steps, int64_t nq,

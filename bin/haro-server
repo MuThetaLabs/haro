@@ -1,0 +1,56 @@
+#!/bin/sh
+# haro-server: start the Haro HTTP server (OpenAI-compatible API). One command on both backends:
+#
+#   bin/haro-server --port 8080 [server options]
+#
+#   CUDA (Linux):   the Python front end (src/common/serve) drives the haro engine built by scripts/build_cuda_linux.sh.
+#                   Give the engine config with --config FILE (JSON: exe, args, cwd, tokenizer, model_name).
+#   Metal (macOS):  the native server built by scripts/build_metal_macos.sh; give the model with -m MODEL.gguf.
+#   Windows (CUDA): bin\haro-server.cmd takes the same options.
+#
+# Port 8080 is used when no --port is given; the host is 127.0.0.1 unless --host says otherwise.
+# Env: HARO_BACKEND   cuda or metal (default: metal on macOS, cuda elsewhere)
+#      HARO_SERVER_BIN the Metal server (default: build/metal-macos/bin/haro-server)
+#      PYTHON         the Python that runs the CUDA front end (default: python3)
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+root=$(dirname -- "$here")
+backend=${HARO_BACKEND:-}
+if [ -z "$backend" ]; then
+  case "$(uname -s)" in
+    Darwin) backend=metal ;;
+    *) backend=cuda ;;
+  esac
+fi
+port_given=no
+for arg in "$@"; do
+  case "$arg" in
+    --port|--port=*) port_given=yes ;;
+  esac
+done
+case "$backend" in
+  metal)
+    bin=${HARO_SERVER_BIN:-$root/build/metal-macos/bin/haro-server}
+    if [ ! -x "$bin" ]; then
+      echo "haro-server: $bin not found; build it with scripts/build_metal_macos.sh or set HARO_SERVER_BIN" >&2
+      exit 2
+    fi
+    if [ "$port_given" = yes ]; then
+      exec "$bin" "$@"
+    fi
+    exec "$bin" --port 8080 "$@"
+    ;;
+  cuda)
+    py=${PYTHON:-python3}
+    PYTHONPATH="$root/src/common:$root/src/common/tools${PYTHONPATH:+:$PYTHONPATH}"
+    export PYTHONPATH
+    if [ "$port_given" = yes ]; then
+      exec "$py" -m serve.server --engine haro "$@"
+    fi
+    exec "$py" -m serve.server --engine haro --port 8080 "$@"
+    ;;
+  *)
+    echo "haro-server: HARO_BACKEND must be cuda or metal (got '$backend')" >&2
+    exit 2
+    ;;
+esac

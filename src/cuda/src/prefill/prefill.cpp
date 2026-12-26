@@ -1,3 +1,17 @@
+#include "haro/core/v095_policy.hpp"
+#if defined(HARO_MIH5_CALIBRATION)
+#include "haro/artifact/mih5_stats.hpp"
+#include <cstdint>
+#include <cstdlib>
+#include <string>
+namespace haro::mih5 {
+bool capture(const char*,int64_t,int64_t,int64_t,int64_t,int64_t,const float*,const float*,void*,std::string&);
+static const char* capture_dir() {
+    static const char* const dir=std::getenv("HARO_MIH5_CALIB_DUMP");
+    return dir && *dir ? dir : nullptr;
+}
+}
+#endif
 // src/prefill/prefill.cpp - see include/haro/prefill/prefill.hpp.
 #include "haro/kernels/fused_gr.hpp"
 #if defined(HARO_R7F_NATIVE_AUDIO)
@@ -68,6 +82,10 @@
 #include "haro/core/layer.hpp"
 #include "haro/core/native_dense.hpp"
 #include "haro/core/native_head.hpp"
+#if defined(HARO_MIH5_CUDA)
+#include "haro/core/mih7_ordinary.hpp"
+#include "haro/core/fitq2_ordinary.hpp"
+#endif
 #include "haro/kernels/verify_kernels.hpp"
 #include "haro/kernels/qsa_decode_attn.hpp"
 #include "haro/kernels/qsa_pattn.hpp"
@@ -88,6 +106,12 @@
 #include "haro/core/peer_experts.hpp"
 #include "haro/core/expert_nibble.hpp"
 #include "haro/core/mih_runtime.hpp"
+#if defined(HARO_MIH5_CUDA)
+#include "haro/kernels/mih5.hpp"
+#include "haro/kernels/mih6.hpp"
+#include "haro/core/ri554_runtime.hpp"
+#include "haro/kernels/mih5_v3.hpp"
+#endif
 #include "haro/core/lora_router.hpp"
 #include "haro/kernels/mih_tqt_fgemv2.hpp"
 #include "haro/core/sm120_series.hpp"
@@ -1639,6 +1663,7 @@ struct PrefillWarmer {
 };
 
 struct Prefill::Impl {
+    haro::kernels::SplatPrefetch cold_pf{};
     const core::WeightTable* wt = nullptr;
     const core::ModelGeometry* g = nullptr;
     core::SessionState* ss = nullptr;
@@ -1845,6 +1870,11 @@ struct Prefill::Impl {
     // MihMax: lazy exact-FP32 grouped MIH1 scratch for small wide-verify batches (T <= 64)
     uint8_t* mih_grp_scratch = nullptr;
     size_t mih_grp_scratch_bytes = 0;
+    size_t mih5_gu_bytes = 0, mih5_v3_bytes = 0;
+    void* mih6_work = nullptr;
+    void* mih7_work = nullptr;
+    void* mih5_v3_work = nullptr;
+    bool mih5_v3_admitted = false;
     uint8_t* mih_grp_meta_dev = nullptr;
     size_t mih_grp_meta_bytes = 0;
     uint8_t* mih_grp_meta_host = nullptr;
@@ -2344,6 +2374,7 @@ void Prefill::release() {
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
+    if (impl_->cold_pf.storage) haro::kernels::splat_prefetch_destroy(impl_->cold_pf);
     if (impl_->kv_copy) cudaStreamSynchronize(impl_->kv_copy);
     if (impl_->ple_copy) (void) cudaStreamSynchronize(impl_->ple_copy);
     for (int i = 0; i < RING_MAX; ++i) {
@@ -2371,6 +2402,9 @@ void Prefill::release() {
     if (impl_->kv_released) cudaEventDestroy(impl_->kv_released);
     if (impl_->kv_ready) cudaEventDestroy(impl_->kv_ready);
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
+    if (impl_->mih7_work) { (void)cudaFree(impl_->mih7_work); impl_->mih7_work=nullptr; }
+    if (impl_->mih6_work) { (void)cudaFree(impl_->mih6_work); impl_->mih6_work=nullptr; }
+    if (impl_->mih5_v3_work) { (void)cudaFree(impl_->mih5_v3_work); impl_->mih5_v3_work=nullptr; }
     if (impl_->mih_grp_scratch) { (void) cudaFree(impl_->mih_grp_scratch); impl_->mih_grp_scratch = nullptr; impl_->mih_grp_scratch_bytes = 0; }
     if (impl_->mih_grp_meta_dev) { (void) cudaFree(impl_->mih_grp_meta_dev); impl_->mih_grp_meta_dev = nullptr; impl_->mih_grp_meta_bytes = 0; }
     if (impl_->mih_grp_meta_host) { (void) cudaFreeHost(impl_->mih_grp_meta_host); impl_->mih_grp_meta_host = nullptr; }
@@ -3335,6 +3369,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         const size_t Tf = (size_t) haro::prefill::fp16_buf_tokens((int64_t) T, fz, stream_all_min());   // (the tail below the floor in a fused layout: fp16_rows_rule.hpp)
         m.Xs = fp16_bufs(mp) ? c.take<uint16_t>(Tf * K * N, ok) : nullptr;
         m.GU = c.take<float>(mb.gu, ok);
+    m.mih5_gu_bytes=mb.gu*sizeof(float);
         m.Hh = fp16_bufs(mp) ? c.take<uint16_t>(Tf * K * kFF, ok) : nullptr;
         m.Dm = c.take<float>(T * K * N, ok);
         m.sgate = c.take<float>(T * kFF, ok); m.sup = c.take<float>(T * kFF, ok); m.sh_h = c.take<uint16_t>(T * kFF, ok);
@@ -4492,6 +4527,12 @@ struct ColdTrace {
 ColdTrace g_cold;
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy = 0, int64_t ldx = 0) {
+#if defined(HARO_MIH5_CUDA)
+    if (w->fitq2_proj)
+        return w->fitq2_proj->prompt(X, 1, nullptr, ldx, Y, ldy, T, gm.stream(), err);
+    if (w->ordinary7)
+        return w->ordinary7->prompt(X, kernels::mih7::f16, nullptr, ldx, Y, ldy, T, gm.stream(), err);
+#endif
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
     const bool ct = g_cold.begin();
     gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx);
@@ -4501,6 +4542,29 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr, int64_t ldx = 0,
                void* stream = nullptr, bool x_f16 = false) {
+#if defined(HARO_MIH5_CUDA)
+    if (w->fitq2_proj)
+        return w->fitq2_proj->prompt(X, x_f16 ? 1 : 2, X_lo, ldx, Y, ldy, T,
+                                     stream ? stream : gm.stream(), err);
+    if (w->ordinary7)
+        return w->ordinary7->prompt(X, x_f16 ? kernels::mih7::f16 : kernels::mih7::bf16, X_lo, ldx, Y, ldy, T,
+                                    stream ? stream : gm.stream(), err);
+#endif
+    if (w->hc_q8 && haro::v095::q8_requested() && !haro::v095::q8_on())
+        haro::v095::trace("q8_prefill_native_hc", T, w->ne1);
+    if (w->hc_q8 && haro::v095::q8_on()) {
+        if (!X_lo && gm.q8_direct(X,w->hc_q8,Y,T,w->ne1,w->ne0,ldy,ldx,!x_f16)) return true;
+        if (!w->data) {
+            // No retained BF16 copy. Acquire the legacy scratch only when direct dispatch declined.
+            auto ref=*w;
+            ref.data=core::NativeDense::hc_bf16_view(*w,gm.stream(),0,0);
+            if (!ref.data) { err="prefill: missing HC fallback view"; return false; }
+            ref.hc_q8=nullptr;
+            const bool ok=bf16_proj(gm,&ref,X,Y,T,name,err,ldy,X_lo,ldx,stream,x_f16);
+            core::NativeDense::hc_bf16_release(gm.stream(),0,0);
+            return ok;
+        }
+    }
     if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
     const uint16_t* wb = (const uint16_t*) w->data;
     if (w->q8_scale != nullptr) {
@@ -4534,11 +4598,12 @@ namespace {
 enum PfPhase { kPfStart, kPfHc, kPfGdn, kPfQsa, kPfQsaIdx, kPfQsaSel, kPfQsaAttn, kPfRouter, kPfHostGroup, kPfGather,
                kPfWaitCopy, kPfDequant, kPfGemmGU, kPfGemmD, kPfCombine, kPfPle, kPfKvStage, kPfGdnConv, kPfGdnRec, kPfGdnOut, kPfHcWrite,
                kPfHcDown, kPfHcUp, kPfHcInj, kPfHcMix, kPfQsaIdxG, kPfQsaPrep,
-               kPfCount };
+               kPfHotActivation, kPfHotWait, kPfHotCopy, kPfCount };
 const char* const kPfNames[kPfCount] = {"embed+steps", "hc read", "gdn", "qsa proj", "qsa indexer", "qsa select",
                                         "qsa attn", "router+shared", "host grouping", "gather", "wait copy", "dequant",
                                         "gemm gate/up", "gemm down", "combine", "ple", "kv stage", "gdn conv+gates",
-                                        "gdn recurrence", "gdn out proj", "hc write", "hc read: down+silu", "hc read: up", "hc read: inject", "hc read: mix", "qsa: indexer gemms", "qsa: norm/rope/kv append/q prep"};
+                                        "gdn recurrence", "gdn out proj", "hc write", "hc read: down+silu", "hc read: up", "hc read: inject", "hc read: mix", "qsa: indexer gemms", "qsa: norm/rope/kv append/q prep",
+                                        "hotpin swiglu","hotpin wait","hotpin upload"};
 struct PfTimer {
     bool on = std::getenv("HARO_PREFILL_TIMING") != nullptr;
     std::vector<cudaEvent_t> ev;
@@ -4577,6 +4642,145 @@ struct PfTimer {
         for (cudaEvent_t e : ev) cudaEventDestroy(e);
     }
 };
+
+// One owner per prompt. A layer owns the runtime submission lock from
+// lookup until its last read and any prefetch have joined the compute stream.
+class HotpinPrefill {
+    using Map=ri550::Map;
+    static constexpr uint64_t gu_bytes=uint64_t(kFF2)*N*sizeof(uint16_t);
+    static constexpr uint64_t down_bytes=uint64_t(kFF)*N*sizeof(uint16_t);
+    static_assert(DQ>=2 && down_bytes>=2*ri550::bytes);
+    ri550::Submission reader;
+    ri550::Snapshot snap;
+    ri550::Ahead ahead;
+    cudaStream_t cs=nullptr, copy=nullptr;
+    cudaEvent_t reuse=nullptr, ready=nullptr;
+    PfTimer* timer=nullptr;
+    uint64_t hits=0, misses=0, mapped=0, tiles=0, mapped_tiles=0;
+    uint64_t uploads=0, prefetches=0, reused=0, waits=0, layers=0;
+    bool trace=false;
+    static void phase(void* ptr,Map::Phase p) {
+        auto& self=*static_cast<HotpinPrefill*>(ptr);
+        self.timer->mark(p==Map::gu ? kPfGemmGU : p==Map::activation ? kPfHotActivation :
+                         p==Map::down ? kPfGemmD : kPfHostGroup,self.cs);
+    }
+    static bool fail(std::string& err,const char* what) {
+        err=std::string("prefill: RI550 hotpin ")+what;
+        return false;
+    }
+public:
+    ~HotpinPrefill() {
+        // Failure can leave the private stream without a compute-stream join.
+        if (copy && reader.epoch()) (void)cudaStreamSynchronize(copy);
+        if (ready) cudaEventDestroy(ready);
+        if (reuse) cudaEventDestroy(reuse);
+        if (copy) cudaStreamDestroy(copy);
+        if (trace && layers)
+            std::fprintf(stderr,"haro ri550: layers=%llu stage=%d hot=%llu cold=%llu mapped=%llu "
+                         "unique_bytes=%llu mma_tiles=%llu tile_bytes=%llu mapped_tiles=%llu "
+                         "mapped_tile_bytes=%llu staged_bytes=%llu ahead=%llu unused=%llu waits=%llu\n",
+                         (unsigned long long)layers,ri550::staging(),(unsigned long long)hits,
+                         (unsigned long long)misses,(unsigned long long)mapped,
+                         (unsigned long long)((hits+misses)*ri550::bytes),
+                         (unsigned long long)tiles,(unsigned long long)(tiles*ri550::bytes),
+                         (unsigned long long)mapped_tiles,(unsigned long long)(mapped_tiles*ri550::bytes),
+                         (unsigned long long)(uploads*ri550::bytes),(unsigned long long)prefetches,
+                         (unsigned long long)(prefetches-reused),(unsigned long long)waits);
+    }
+    Map* map() { return reader.epoch() ? &snap.map : nullptr; }
+    uint64_t address(int e) { return map() ? snap.map.addr[e] : 0; }
+    bool prepare(const core::MihRuntime* rt,int64_t l,bool single,bool mma,
+                 const std::vector<int32_t>& order,uint16_t* gu0,uint16_t* gu1,uint16_t* down0,
+                 cudaStream_t stream,PfTimer& pt,std::string& err) {
+        if (!single || !rt || !rt->hotpin_fence().enabled) return true;
+        cs=stream;
+        timer=&pt;
+        trace=pt.on || std::getenv("HARO_V095_TRACE")!=nullptr;
+        pt.mark(kPfHotWait,cs);
+        if (l<0 || l>=ri550::layers || !reader.begin(rt->hotpin_fence(),cs,false))
+            return fail(err,"reader fence failed");
+        pt.mark(kPfHostGroup,cs);
+        const auto& d=rt->layer_dispatch(l);
+        const ri550::Layer a{uintptr_t(rt->base_vram_ptr()),uintptr_t(d.base_layer_dev),
+            uintptr_t(rt->hotpin_slot_dev_ptr(0,0)),rt->hotpin_vram_bytes(),d.base_expert_bytes,
+            rt->slot_offsets(),rt->offset_count(),int(l),int(rt->hotpin_slots_per_layer()),reader.epoch()};
+        if (!ri550::supported(true,rt->hotpin_active(),single,d) ||
+            a.hot(0)!=uintptr_t(rt->hotpin_slot_dev_ptr(a.l,0)) ||
+            !ri550::resolve(a,reader.epoch(),[&](int e){return rt->expert_heat().lookup_vram_slot(a.l,e);},
+                            order.data(),order.size(),snap))
+            return fail(err,"invalid owner, extent or offset");
+        // MMA only uses gu0 for its ring upload. For dequant, reserve gu1
+        // exclusively for cold bytes and run both GEMMs on ring index 0.
+        const uint64_t scratch=mma ? uintptr_t(down0) : uintptr_t(gu1);
+        const uint64_t size=mma ? down_bytes : gu_bytes;
+        const int mode=ri550::staging();
+        ri550::Copies ops;
+        if ((mode && !mma && !ri550::apart(scratch,size,uintptr_t(down0),down_bytes)) ||
+            !ri550::plan(a,order.data(),order.size(),mode,scratch,size,uintptr_t(gu0),gu_bytes,
+                         ahead,snap,ops)) return fail(err,"staging extent or ownership failed");
+        if (pt.on) {
+            snap.map.timer=this;
+            snap.map.mark=phase;
+        }
+        ++layers;
+        hits+=snap.hot_count;
+        misses+=snap.miss_count;
+        mapped+=ops.mapped;
+        reused+=ops.reused;
+        for (int j=0;j<ops.n;++j) {
+            const int e=ops.id[j];
+            if (ops.reused && ahead.matches(a,e,snap.map.addr[e])) continue;
+            pt.mark(kPfHotCopy,cs);
+            if (cudaMemcpyAsync(reinterpret_cast<void*>(snap.map.addr[e]),d.base_layer_host+e*ri550::bytes,
+                                ri550::bytes,cudaMemcpyHostToDevice,cs)!=cudaSuccess)
+                return fail(err,"cold upload failed");
+            ++uploads;
+            pt.mark(kPfHostGroup,cs);
+        }
+        ahead={};
+        if (mode!=2 || !mma || a.slots!=255 || l+1>=ri550::layers) return true;
+        // The next immutable host record is known even before that layer routes.
+        // A promotion between layers invalidates the prediction via the epoch.
+        const auto& next=rt->layer_dispatch(l+1);
+        int cold=-1;
+        for (int e=0;e<ri550::experts;++e) {
+            if (rt->expert_heat().lookup_vram_slot(a.l+1,e)!=-1) continue;
+            if (cold>=0 || a.anchor+a.offsets[(a.l+1)*ri550::experts+e]!=
+                uintptr_t(next.base_layer_dev)+e*ri550::bytes) return fail(err,"next layer map mismatch");
+            cold=e;
+        }
+        if (cold<0 || !next.base_layer_host) return fail(err,"missing next layer host record");
+        const uint64_t dst=scratch+((a.l+1)&1)*ri550::bytes;
+        if ((!copy && cudaStreamCreateWithFlags(&copy,cudaStreamNonBlocking)!=cudaSuccess) ||
+            cudaEventCreateWithFlags(&reuse,cudaEventDisableTiming)!=cudaSuccess ||
+            cudaEventCreateWithFlags(&ready,cudaEventDisableTiming)!=cudaSuccess ||
+            cudaEventRecord(reuse,cs)!=cudaSuccess || cudaStreamWaitEvent(copy,reuse,0)!=cudaSuccess ||
+            cudaMemcpyAsync(reinterpret_cast<void*>(dst),next.base_layer_host+cold*ri550::bytes,
+                            ri550::bytes,cudaMemcpyHostToDevice,copy)!=cudaSuccess ||
+            cudaEventRecord(ready,copy)!=cudaSuccess) return fail(err,"prefetch failed");
+        ahead={reader.epoch(),dst,a.l+1,cold};
+        ++prefetches;
+        ++uploads;
+        return true;
+    }
+    bool finish(std::string& err) {
+        if (!map()) return true;
+        tiles+=snap.map.tiles;
+        mapped_tiles+=snap.map.mapped_tiles;
+        if (ready) {
+            ++waits;
+            timer->mark(kPfHotWait,cs);
+            if (cudaStreamWaitEvent(cs,ready,0)!=cudaSuccess || cudaEventDestroy(ready)!=cudaSuccess)
+                return fail(err,"ready wait failed");
+            ready=nullptr;
+            if (cudaEventDestroy(reuse)!=cudaSuccess) return fail(err,"reuse event failed");
+            reuse=nullptr;
+            timer->mark(kPfHostGroup,cs);
+        }
+        return reader.finish() || fail(err,"reader completion failed");
+    }
+};
+
 // multi-GPU: the peer's own timeline (HARO_PREFILL_TIMING): marks on the peer stream, folded with the primary's
 enum PePhase { kPeIdle, kPeMoeIn, kPeMoeGemm, kPeMoeOut, kPeCount };
 const char* const kPeNames[kPeCount] = {"idle", "moe in", "moe gemm", "moe out"};
@@ -4754,6 +4958,350 @@ static float* pf_gdn_surp_scratch(size_t need) {
 }
 }  // namespace
 
+#if defined(HARO_MIH5_CUDA)
+// The caller has finished router readback. Every H2D, projection, combine and
+// scratch reuse is ordered on m.cs. No host pointer survives up_ring.h2d.
+template<class Buffers, class Timer>
+static bool exact_mih5(Buffers& m, haro::kernels::mih5::LayerView layer,
+                           const int32_t* ids, int64_t rows, int64_t hit_cap,
+                           const float* x, const float* weights, const float* shared,
+                           const float* gates, float* layered, Timer& pt, int64_t& stripes,
+                           int64_t& experts, int64_t base,std::string& err) {
+    namespace v2=haro::kernels::mih5::v2;
+    auto opt=v2::options();
+    if (haro::kernels::mih5::v3::options().pf) opt.prefill=true;
+    auto fail=[&](const char* msg) { err=std::string("prefill: MIH5 canonical ")+msg; return false; };
+    if (haro::v095::compact_on()) return fail("requires full top eight routing");
+    constexpr size_t bytes=size_t(kFF2)*kEmbd*sizeof(uint16_t);
+    if (rows<=0 || uint64_t(rows)>SIZE_MAX/8192 || !ids || !layer.base ||
+        m.T<=0 || (!layered && (base<0 || base>m.T || rows>m.T-base)) || !m.dq_gu[0] || (uintptr_t(m.dq_gu[0])&15))
+        return fail("invalid rows or missing aligned workspace");
+    const int limit=v2::stripe_rows(std::min<int64_t>(m.T,rows),hit_cap,bytes);
+    if (!limit) return fail("stripe cannot fit");
+    const size_t live=size_t(rows)*8192, dm=size_t(limit)*8*8192;
+    const size_t bo=layered ? size_t(limit)*8192 : size_t(base+rows)*8192;
+    auto safe=[&](const void* buf,size_t n) {
+        return v2::disjoint(buf,n,m.dq_gu[0],bytes) && v2::disjoint(buf,n,m.Dm,dm) &&
+               v2::disjoint(buf,n,m.bo,bo);
+    };
+    if (!safe(x,live) || !safe(shared,live) || !safe(gates,size_t(rows)*4) ||
+        !safe(weights,size_t(rows)*32) || (layered && shared!=layered) ||
+        !v2::disjoint(m.dq_gu[0],bytes,m.Dm,dm) || !v2::disjoint(m.dq_gu[0],bytes,m.bo,bo) ||
+        !v2::disjoint(m.Dm,dm,m.bo,bo)) return fail("overlapping live scratch");
+    auto plan=std::make_unique<v2::Stripe>();
+    auto* dev=reinterpret_cast<v2::Stripe*>(m.dq_gu[0]);
+    auto* work=reinterpret_cast<float*>(dev+1);
+    bool seen[256]{};
+    for (int64_t off=0;off<rows;) {
+        const int n=int(std::min<int64_t>(limit,rows-off));
+        if (!v2::make_stripe(*plan,ids+8*off,n,opt.prefill && opt.t8))
+            return fail("invalid or duplicate expert ID");
+        if (m.up_ring.h2d(dev,plan.get(),plan->upload_bytes(),m.cs)!=cudaSuccess)
+            return fail("descriptor upload failed");
+        const float* input=x+off*2048;
+        pt.mark(kPfGemmGU,m.cs);
+        if (opt.prefill) {
+            if (v2::prefill_grouped(layer,*plan,dev,input,work,bytes-sizeof(*dev),m.Dm,m.cs))
+                return fail("grouped projection failed");
+        }
+        for (int j=0;j<plan->pairs;) {
+            const auto seg=plan->pair[j++];
+            while (j<plan->pairs && plan->pair[j].group==seg.group) ++j;
+            if (!seen[seg.group]) { seen[seg.group]=true; ++experts; }
+            if (!opt.prefill) {
+                const int end=j<plan->pairs ? plan->pair[j].first : plan->hits;
+                if (haro::kernels::mih5::prefill(layer,seg.group,end-seg.first,dev->src+seg.first,
+                    n,input,work,bytes-sizeof(*dev),m.Dm+size_t(seg.first)*2048,m.cs))
+                    return fail("reference projection failed");
+            }
+        }
+        pt.mark(kPfCombine,m.cs);
+        float* out=layered ? m.bo : m.bo+(base+off)*2048;
+        moe_combine(m.Dm,dev->slot,weights+off*8,shared+off*2048,gates+off,out,n,m.cs,nullptr);
+        // Do not alias the restrict-qualified raw shared input with combine output.
+        if (layered && cudaMemcpyAsync(layered+off*2048,out,size_t(n)*8192,
+            cudaMemcpyDeviceToDevice,m.cs)!=cudaSuccess) return fail("result copy failed");
+        off+=n;
+        ++stripes;
+    }
+    haro::v095::trace(opt.prefill ? "mih5_v2_prefill" : "mih5_canonical",int(rows),int(limit));
+    return true;
+}
+
+// Dm already owns T*8 output rows, including in the layer-major arena.
+// Reuse the dead GU region or an independently admitted stripe. No stripe
+// addresses a v2 table. Never alias the layer-major shared-expert source.
+template<class Buffers,class Timer>
+static bool tensor_mih5(Buffers& m,haro::kernels::mih5::LayerView layer,
+                        const int32_t* ids,int64_t rows,const float* x,const float* weights,
+                        const float* shared,const float* gates,float* layered,Timer& pt,
+                        int64_t& stripes,int64_t& experts,int lid,haro::kernels::mih5::v42::Result& result,std::string& err) {
+    namespace v3=haro::kernels::mih5::v3;
+    using haro::kernels::mih5::v2::disjoint;
+    const auto& opt=v3::options();
+    auto fail=[&](const char* msg){ err=std::string("prefill: MIH5 v3 ")+msg; return false; };
+    if (!ids || !layer.base || rows<=0 || uint64_t(rows)>SIZE_MAX/8192 ||
+        m.T<1 || m.T>INT64_MAX/8 || (!layered && rows>m.T) || (layered && shared!=layered))
+        return fail("invalid projection extent");
+    const size_t dq=size_t(kFF2)*kEmbd*sizeof(uint16_t);
+    const bool use_gu=m.GU && !(uintptr_t(m.GU)&15) && m.mih5_gu_bytes>=dq;
+    void* arena=use_gu ? static_cast<void*>(m.GU) : static_cast<void*>(m.dq_gu[0]);
+    size_t space=use_gu ? m.mih5_gu_bytes : dq;
+    const bool owners=haro::kernels::mih5::v4::options().fast_rank;
+    // Two optional diagnostic words after the last live tensor.
+    constexpr size_t trailer=2*sizeof(uint32_t);
+    const int desired=v3::admit(opt.stripe,m.T,8*m.T,SIZE_MAX,owners,opt.scaled);
+    if (v3::stripe_bytes(desired,owners,opt.scaled)+trailer>space && !m.mih5_v3_work && !m.mih5_v3_admitted) {
+        size_t fb=0,tb=0;
+        if (cudaMemGetInfo(&fb,&tb)!=cudaSuccess) return fail("cannot read device headroom");
+        // This optional allocation cannot consume the last 2 GiB of free VRAM.
+        constexpr size_t reserve=size_t(2048)<<20;
+        int n=v3::admit(desired,m.T,8*m.T,fb>reserve+trailer ? fb-reserve-trailer : 0,owners,opt.scaled);
+        while (n && (v3::stripe_bytes(n,owners,opt.scaled)+trailer)>space) {
+            const auto rc=cudaMalloc(&m.mih5_v3_work,(v3::stripe_bytes(n,owners,opt.scaled)+trailer));
+            if (rc==cudaSuccess) { m.mih5_v3_bytes=(v3::stripe_bytes(n,owners,opt.scaled)+trailer); break; }
+            if (rc!=cudaErrorMemoryAllocation) return fail("workspace allocation failed");
+            (void)cudaGetLastError();
+            n=n>1024 ? 1024 : n>192 ? 192 : 0;
+        }
+        m.mih5_v3_admitted=true;
+    }
+    if (m.mih5_v3_work && m.mih5_v3_bytes>space) {
+        arena=m.mih5_v3_work;
+        space=m.mih5_v3_bytes;
+    }
+    const int limit=v3::admit(desired,m.T,m.T*8,space>=trailer ? space-trailer : 0,owners,opt.scaled);
+    if (!limit || !arena || (uintptr_t(arena)&15)) return fail("no safe stripe capacity");
+    const size_t bytes=v3::stripe_bytes(limit,owners,opt.scaled)+trailer,dm=v3::output_bytes(limit);
+    const size_t live=size_t(rows)*8192,bo=layered ? size_t(limit)*8192 : live;
+    auto safe=[&](const void* ptr,size_t n) {
+        return disjoint(ptr,n,arena,bytes) && disjoint(ptr,n,m.Dm,dm) && disjoint(ptr,n,m.bo,bo);
+    };
+    if (!safe(x,live) || !safe(shared,live) || !safe(weights,size_t(rows)*32) ||
+        !safe(gates,size_t(rows)*4) || !disjoint(arena,bytes,m.Dm,dm) ||
+        !disjoint(arena,bytes,m.bo,bo) || !disjoint(m.Dm,dm,m.bo,bo))
+        return fail("overlapping live workspace");
+    v3::Stripe plan;
+    bool seen[256]{};
+    for (int64_t off=0;off<rows;) {
+        const int n=int(std::min<int64_t>(limit,rows-off));
+        if (!plan.build(ids+off*8,n,opt.tile)) return fail("invalid or duplicate expert ID");
+        if (m.up_ring.h2d(arena,plan.blob.data(),plan.upload_bytes(),m.cs)!=cudaSuccess)
+            return fail("descriptor upload failed");
+        pt.mark(kPfGemmGU,m.cs);
+        if (v3::prefill(layer,plan,arena,bytes,x+off*2048,m.Dm,m.cs,opt.tile))
+            return fail("projection launch failed");
+        v3::Header completed{};
+        namespace fault=haro::kernels::mih5::v42;
+        const auto copied=cudaMemcpyAsync(&completed,arena,sizeof completed,cudaMemcpyDeviceToHost,m.cs);
+        const auto synced=cudaStreamSynchronize(m.cs);
+        const bool valid=completed.capacity==unsigned(plan.hits) && completed.count==unsigned(plan.groups)
+            && (owners ? (completed.generation>=unsigned(n) && completed.generation<=unsigned(plan.hits))
+                       : !completed.generation);
+        result=fault::stripe(completed.status,copied==cudaSuccess && synced==cudaSuccess,valid);
+        if (copied!=cudaSuccess) return fail("header copy failed");
+        if (synced!=cudaSuccess) return fail("projection drain failed");
+        if (result!=fault::Result::ok) {
+            std::fprintf(stderr,"[mih5] prefill layer=%d status=%u stage=%u down=%u row_or_hit=%u\n",
+                lid,completed.status,(completed.status>>4)&31,(completed.status>>9)&1,completed.status>>10);
+            const auto why=(completed.status>>4)&31;
+            if (result==fault::Result::discard && (why==fault::rotation || why==fault::narrow)) {
+                uint32_t detail[2]{};
+                if (cudaMemcpyAsync(detail,static_cast<const char*>(arena)+bytes-trailer,trailer,
+                                   cudaMemcpyDeviceToHost,m.cs)!=cudaSuccess ||
+                    cudaStreamSynchronize(m.cs)!=cudaSuccess) {
+                    result=fault::Result::device;
+                    return fail("fault readback failed");
+                }
+                std::fprintf(stderr,"[mih5] pre=%u post=%u lane=%u original=%08x stripe=%lld\n",
+                    detail[0]>>12,(detail[0]>>5)&127,detail[0]&31,detail[1],(long long)off);
+                // Projection failed before combine. The original input and shared
+                // rows are intact. Only a finite range fault can be retried.
+                if (why==fault::narrow && (detail[1]&0x7fffffffu)<0x7f800000u) {
+                    if (!exact_mih5(m,layer,ids+8*off,n,8*n,x+2048*off,weights+8*off,
+                            shared+2048*off,gates+off,layered ? layered+2048*off : nullptr,
+                            pt,stripes,experts,off,err)) return false;
+                    std::vector<float> retry(size_t(n)*2048);
+                    if (cudaMemcpyAsync(retry.data(),(layered ? layered : m.bo)+2048*off,
+                            retry.size()*sizeof(float),cudaMemcpyDeviceToHost,m.cs)!=cudaSuccess ||
+                        cudaStreamSynchronize(m.cs)!=cudaSuccess) {
+                        result=fault::Result::device;
+                        return fail("FP32 replay drain failed");
+                    }
+                    for (float f:retry) if (!std::isfinite(f)) return fail("nonfinite FP32 replay");
+                    result=fault::Result::ok;
+                    off+=n;
+                    continue;
+                }
+            }
+            return fail(result==fault::Result::discard ? "numerical discard" : "invalid stripe");
+        }
+        if (haro::v095::tracing()) {
+            const auto tag=std::string("mih5_v3_stripe=")+std::to_string(limit);
+            haro::v095::trace(tag.c_str(),n,opt.stripe);
+            if (plan.bins[2]) haro::v095::trace("mih5_v4_pf_tc32",n,plan.bins[2]);
+            if (plan.bins[1]) haro::v095::trace("mih5_v3_pf_tc16",n,plan.bins[1]);
+            if (owners) std::fprintf(stderr,"[haro-v095-trace] path=mih5_v4_pf_rank tokens=%d hits=%d owners=%u padded=%d\n",
+                                    n,plan.hits,completed.generation,plan.padded);
+            if (plan.groups>plan.wide) haro::v095::trace("mih5_v3_pf_tc8",n,plan.groups-plan.wide);
+        }
+        for (int j=0;j<plan.groups;++j) {
+            const int e=plan.segment(j).group;
+            if (!seen[e]) { ++experts; seen[e]=true; }
+        }
+        pt.mark(kPfCombine,m.cs);
+        float* out=layered ? m.bo : m.bo+off*2048;
+        moe_combine(m.Dm,v3::inverse(arena,plan.hits),weights+off*8,shared+off*2048,
+                    gates+off,out,n,m.cs,nullptr);
+        if (layered && cudaMemcpyAsync(layered+off*2048,out,size_t(n)*8192,
+                       cudaMemcpyDeviceToDevice,m.cs)!=cudaSuccess) return fail("result copy failed");
+        off+=n;
+        ++stripes;
+    }
+    return true;
+}
+
+// MIH6 keeps router IDs and weights on device. A single allocation is
+// reused by both prefill schedules and released with this Prefill instance.
+template<class Buffers>
+static bool resident_mih6(Buffers& m,const core::MihRuntime& rt,int layer,int64_t rows,
+                          const float* x,const int32_t* ids,const float* weights,
+                          const float* shared,const float* gates,float* out,
+                          haro::kernels::mih5::v42::Result& result,std::string& err) {
+    namespace m6=haro::kernels::mih6;
+    namespace fence=haro::kernels::mih5::v42;
+    if (rt.is_fitq2()) {
+        if (rows < 1 || !x || !ids || !weights || !shared || !out) {
+            err = "FITQ2 invalid prefill MoE stripe";
+            return false;
+        }
+        if (!rt.run_fitq2_moe(unsigned(layer), unsigned(rows), x, ids, weights, shared, gates, out, /*is_prefill=*/true, m.cs)) {
+            err = "FITQ2 prefill MoE launch failed";
+            return false;
+        }
+        result = fence::Result::ok;
+        return true;
+    }
+    if(rt.is_mih7()){
+        namespace m7=haro::kernels::mih7;
+        if(rows<1 || uint64_t(rows)>UINT64_MAX/8192 || !x || !ids || !weights || !shared || !out ||
+           (!m.mih7_work && cudaMalloc(&m.mih7_work,m7::lease_bytes+256)!=cudaSuccess)){
+            err="MIH7 invalid stripe or no workspace";return false;
+        }
+        auto* latch=reinterpret_cast<unsigned*>(static_cast<uint8_t*>(m.mih7_work)+m7::lease_bytes);
+        fence::Latch host{};
+        bool ok=cudaMemsetAsync(latch,0,sizeof host,m.cs)==cudaSuccess;
+        for(int64_t i=0;ok && i<rows;i+=512){
+            auto job=rt.request7(unsigned(layer),unsigned(std::min<int64_t>(512,rows-i)),
+                x+i*2048,ids+i*8,weights+i*8,latch,m.mih7_work);
+            ok=!m7::project(job,m.cs) && !m7::combine(job,shared+i*2048,gates?gates+i:nullptr,out+i*2048,m.cs);
+        }
+        ok=ok && cudaMemcpyAsync(&host,latch,sizeof host,cudaMemcpyDeviceToHost,m.cs)==cudaSuccess;
+        const auto rc=cudaStreamSynchronize(m.cs);
+        result=fence::classify(host,ok && rc==cudaSuccess,rt.is_mih7());
+        if(result==fence::Result::ok){
+            if(rt.ordinary7() && !rt.ordinary7()->finish(m.cs,err))return false;
+            return true;
+        }
+        err="MIH7 invalid prefill projection or fold";return false;
+    }
+    auto* part=rt.partial6();
+    haro::ri550::Submission lease;
+    m6::Bank banks[2]{};
+    if(part) {
+        if(rows<1 || uint64_t(rows)>UINT64_MAX/8192 || !part->begin(lease,m.cs)) {
+            err="prefill: MIH6 invalid stripe or poisoned reader";return false;
+        }
+        if(part->dma) {
+            static_assert(DQ>=2);
+            if(kFF2*kEmbd*2<4194304 || kEmbd*kFF*2<2097152) {
+                err="prefill: MIH6 DQ banks too small";return false;
+            }
+            for(int j=0;j<4;++j) {
+                const auto cap=haro::ri554::bank_bytes[j&1];
+                auto* dst=reinterpret_cast<uint8_t*>((j&1)?m.dq_d[j/2]:m.dq_gu[j/2]);
+                const auto clean=[&](const void* buf,uint64_t n){
+                    return haro::ri554::apart(uintptr_t(dst),cap,uintptr_t(buf),n);
+                };
+                const auto nr=uint64_t(rows);
+                if((uintptr_t(dst)&255) || !clean(part->stripe,m6::stripe(512)) ||
+                   !clean(x,nr*8192) || !clean(ids,nr*32) || !clean(weights,nr*32) ||
+                   !clean(shared,nr*8192) || (gates && !clean(gates,nr*4)) || !clean(out,nr*8192)) {
+                    err="prefill: MIH6 DQ alignment or live buffer overlap";return false;
+                }
+                for(int z=0;z<j;++z)if(!clean(banks[z/2].ptr[z&1],banks[z/2].capacity[z&1])) {
+                    err="prefill: MIH6 DQ banks overlap";return false;
+                }
+                banks[j/2].ptr[j&1]=dst;banks[j/2].capacity[j&1]=cap;
+            }
+        }
+    }
+    if (!part && !m.mih6_work && cudaMalloc(&m.mih6_work,m6::stripe(512))!=cudaSuccess) {
+        err="prefill: cannot reserve MIH6 stripe";return false;
+    }
+    auto* work=static_cast<uint8_t*>(part?part->stripe:m.mih6_work);
+    auto* parts=reinterpret_cast<float*>(work+m6::scratch(512));
+    auto* latch=reinterpret_cast<uint32_t*>(work+m6::stripe(512)-256);
+    const m6::View view{rt.mih6_file(),rt.mih6_bytes(),rt.mih6_generation(),unsigned(layer)};
+    fence::Latch host{};
+    if (cudaMemsetAsync(latch,0,sizeof host,m.cs)!=cudaSuccess) {
+        err="prefill: MIH6 latch reset failed";return false;
+    }
+    for(int64_t off=0;off<rows;off+=512) {
+        const auto n=unsigned(std::min<int64_t>(512,rows-off));
+        const bool ok=part ? part->project_staged6({part->view6(unsigned(layer)),part->binding,
+            m6::options(),n,x+off*2048,ids+off*8,work,m6::scratch(512),parts,latch,part->counters},
+            banks,m.cs,off+n==rows) :
+            !m6::project(view,m6::options(),n,x+off*2048,ids+off*8,work,m6::scratch(512),parts,latch,m.cs);
+        if (!ok ||
+            m6::combine(unsigned(layer),n,parts,weights+off*8,shared+off*2048,gates+off,out+off*2048,latch,m.cs)) {
+            (void)cudaStreamSynchronize(m.cs);
+            result=fence::Result::device;err="prefill: MIH6 launch failed";return false;
+        }
+    }
+    const auto copied=cudaMemcpyAsync(&host,latch,sizeof host,cudaMemcpyDeviceToHost,m.cs);
+    const auto drained=cudaStreamSynchronize(m.cs);
+    result=fence::classify(host,copied==cudaSuccess && drained==cudaSuccess,
+                          rt.is_mih6() && view.generation==rt.mih6_generation());
+    if(part) {
+        const bool room_ok=(drained==cudaSuccess && copied==cudaSuccess) ? part->room() : false;
+        const bool lease_ok=(drained==cudaSuccess && copied==cudaSuccess && room_ok) ? lease.finish() : false;
+        if(drained!=cudaSuccess || copied!=cudaSuccess || !room_ok || !lease_ok) {
+            size_t free_b=0, total_b=0;
+            (void)cudaMemGetInfo(&free_b,&total_b);
+            const unsigned long long free_mib=(unsigned long long)(free_b>>20);
+            const unsigned long long res_mib=(unsigned long long)(part->reserve>>20);
+            result=fence::Result::device;
+            err="prefill: MIH6 stream fault or reserve exhausted at layer "+std::to_string(layer)+
+                " (drained="+std::string(cudaGetErrorString(drained))+
+                ", copied="+std::string(cudaGetErrorString(copied))+
+                ", room="+(room_ok?"1":(drained==cudaSuccess && copied==cudaSuccess?"0":"skip"))+
+                ", lease="+(lease_ok?"1":(drained==cudaSuccess && copied==cudaSuccess && room_ok?"0":"skip"))+
+                ", free_mib="+std::to_string(free_mib)+
+                ", reserve_mib="+std::to_string(res_mib)+")";
+            return false;
+        }
+    }
+    if (result!=fence::Result::ok) {
+        err="prefill: MIH6 invalid plan or nonfinite output at layer "+std::to_string(layer);
+        return false;
+    }
+    return true;
+}
+
+template<class Buffers, class Timer>
+static bool canonical_mih5(Buffers& m, haro::kernels::mih5::LayerView layer,
+                           const int32_t* ids, int64_t rows, int64_t hit_cap,
+                           const float* x, const float* weights, const float* shared,
+                           const float* gates, float* layered, Timer& pt, int64_t& stripes,
+                           int64_t& experts, int lid,haro::kernels::mih5::v42::Result& result,std::string& err) {
+    if (haro::v095::compact_on()) { err="prefill: MIH5 canonical requires full top eight routing"; return false; }
+    if (haro::kernels::mih5::v3::options().prefill())
+        return tensor_mih5(m,layer,ids,rows,x,weights,shared,gates,layered,pt,stripes,experts,lid,result,err);
+    return exact_mih5(m,layer,ids,rows,hit_cap,x,weights,shared,gates,layered,pt,stripes,experts,0,err);
+}
+#endif
+
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
     // force_chunk is for this run only: taken before any early return can leave it to the next one
@@ -4857,6 +5405,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
     } help_scope{m, helped};
     PfTimer pt;
+    HotpinPrefill hot550;
     PeTimer pe;
     if (m.pp) pe.dev = m.pp->dev; else pe.on = false;
     const cudaStream_t cs = (cudaStream_t) m.cs;
@@ -4871,7 +5420,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // HARO_PLE_BATCH=0 keeps the per-token block (the A/B)
     const bool ple_batch_env = ple_batch_enabled();
     const bool ple_batch = ple_on && ple_batch_env && haro::kernels::ple_native_postops_enabled() &&
-                           (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
+                           (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr ||
+                            (m.wt->find("blk.1.ple_key.weight") != nullptr && (m.wt->find("blk.1.ple_key.weight")->ordinary7 != nullptr || m.wt->find("blk.1.ple_key.weight")->fitq2_proj != nullptr)) ||
+                            (m.wt->find("blk.1.ple_value.weight") != nullptr && (m.wt->find("blk.1.ple_value.weight")->ordinary7 != nullptr || m.wt->find("blk.1.ple_value.weight")->fitq2_proj != nullptr))) &&
                            m.region_bytes / ((uint64_t) (3 * haro::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
     auto ple_gather = [&m, &ss, tokens, n, prev0, C](int64_t c0, int buf, std::string& e) -> bool {
@@ -5593,17 +6144,40 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
                     uint16_t* e16_lo = bf16x2(m.f16_io) ? (uint16_t*) carve_f((size_t) nb * N / 2) : nullptr;
                     const float* emb = m.ple_emb + s0 * N;
-                    if (pw.key_bf16 != nullptr) {
+#if defined(HARO_MIH5_CUDA)
+                    const core::WeightRef* pwk = m.wt->find("blk.1.ple_key.weight");
+                    const core::WeightRef* pwv = m.wt->find("blk.1.ple_value.weight");
+                    const bool pk7 = pwk && (pwk->ordinary7 || pwk->fitq2_proj);
+                    const bool pv7 = pwv && (pwv->ordinary7 || pwv->fitq2_proj);
+#else
+                    const bool pk7 = false, pv7 = false;
+#endif
+                    if (pk7) {
+#if defined(HARO_MIH5_CUDA)
+                        if (pwk->fitq2_proj) {
+                            if (!pwk->fitq2_proj->prompt(emb, 0, nullptr, 0, key, 0, nb, m.cs, err)) return false;
+                        } else if (!pwk->ordinary7->prompt(emb, kernels::mih7::f32, nullptr, 0, key, 0, nb, m.cs, err)) return false;
+#endif
+                    } else if (pw.key_bf16 != nullptr) {
                         to_bf16(emb, e16, nb * N, m.cs, e16_lo);
                         m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
                         if (e16_lo) m.gemm.bf16(e16_lo, pw.key_bf16, key, nb, HD, N, 0, 1.0f);
                     } else {
                         to_f16(emb, e16, nb * N, m.cs);
                         m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
-                        to_bf16(emb, e16, nb * N, m.cs, e16_lo);
+                        if (!pv7) to_bf16(emb, e16, nb * N, m.cs, e16_lo);
                     }
-                    m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
-                    if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
+                    if (pv7) {
+#if defined(HARO_MIH5_CUDA)
+                        if (pwv->fitq2_proj) {
+                            if (!pwv->fitq2_proj->prompt(emb, 0, nullptr, 0, val, 0, nb, m.cs, err)) return false;
+                        } else if (!pwv->ordinary7->prompt(emb, kernels::mih7::f32, nullptr, 0, val, 0, nb, m.cs, err)) return false;
+#endif
+                    } else {
+                        if (pk7) to_bf16(emb, e16, nb * N, m.cs, e16_lo);
+                        m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
+                        if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
+                    }
                     try {
                         haro::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
                                                                   gate, (int) nb, m.cs);
@@ -5651,7 +6225,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (!wn || !wd || !wu || !wi) return false;
                 // HARO_HC_Q8 without a bf16 copy: this path's GEMMs read bf16, so the matrices are dequantized per half
                 core::WeightRef wd_q8, wu_q8;
-                if (!wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
+                if (!haro::v095::q8_on() && !wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
                     wd_q8 = *wd; wu_q8 = *wu;
                     wd_q8.data = core::NativeDense::hc_bf16_view(*wd, m.cs, 0, 0);
                     wu_q8.data = core::NativeDense::hc_bf16_view(*wu, m.cs, 1, 0);
@@ -5669,10 +6243,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 pt.mark(kPfHcDown, cs);   // HARO_PREFILL_TIMING: the hyper-connection read's parts on their own lines (norm stays on "hc read")
                 bool hcd = false;
                 bool hdown = false;
-                if (wd->q8_scale == nullptr && ldx != D && !pf_hcdown()) {   // not with HARO_HC_REQ8's int8 rows   // HARO_HCD_EXACT: the exact-order down kernel when hipBLASLt would take 1176 / 1177
+                if (!(wd->hc_q8 && haro::v095::q8_on()) && wd->q8_scale == nullptr && ldx != D && !pf_hcdown()) {   // not with HARO_HC_REQ8's int8 rows   // HARO_HCD_EXACT: the exact-order down kernel when hipBLASLt would take 1176 / 1177
                     hdown = wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR &&
                             m.gemm.bf16_hcd_exact(m.xn16, ldx, (const uint16_t*) wd->data, m.lo, T, LR, D);
-                } else if (wd->q8_scale == nullptr && ldx != D) {
+                } else if (!(wd->hc_q8 && haro::v095::q8_on()) && wd->q8_scale == nullptr && ldx != D) {
                     if (wd->kind != core::WeightKind::Bf16InF32 || !wd->data || wd->ne0 != D || wd->ne1 != LR ||
                         wi->kind != core::WeightKind::Bf16InF32 || !wi->data || wi->ne0 != D || wi->ne1 != HC ||
                         !haro_pf_hcdown_bf16(m.xn16, ldx, (const uint16_t*) wd->data, (const uint16_t*) wi->data, LR,
@@ -5687,7 +6261,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 pt.mark(kPfHcUp, cs);
                 bool upmixed = false;
                 // on the FP16 prompt path (m.f16_io) lo16 holds FP16 bits (act16) and gr_upmix reads it on the FP16 matrix-core builtin (g_act_f16)
-                if (wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
+                if (!(wu->hc_q8 && haro::v095::q8_on()) && wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
                     wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
                     static int checks = [] { const char* e = std::getenv("HARO_HC_UPMIX_CHECK"); return e ? std::atoi(e) : 0; }();
                     if (checks > 0) {   // the default pair first, kept for the comparison
@@ -5805,6 +6379,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           *wikn = need(v, "indexer.k_norm.weight", err);
                     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                     pt.mark(kPfQsa, cs);
+                    if (st.splat.enabled && !kva_state_only)
+                        haro::kernels::splat_prefetch_begin(m.cold_pf, st.splat, p0, T, m.cs, m.copy);
                     if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
                     if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
                     // KVA: the query projections have no consumer when only the KV/indexer state advances
@@ -5987,7 +6563,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool splat_tail = st.splat.cfg.pr_fair_head ? (p0 + T + 1024 >= splat_end) : (p0 + T >= splat_end);
                         haro::kernels::haro_splat_kv_prefill_attn_cuda(
                             st.splat, m.q, p0, T, splat_tail, s, m.attn, m.cs,
-                            m.attn_scratch, m.steps_dev, (int) haro::kernels::kStepCount, 8);
+                            m.attn_scratch, m.steps_dev, (int) haro::kernels::kStepCount, 8, &m.cold_pf);
                         haro::kernels::haro_splat_kv_compress_ready_cuda(st.splat, p0 + T, m.cs);
                         pt.mark(kPfQsa, cs);
                         gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
@@ -6254,7 +6830,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
                     if (lora_rt_ != nullptr)
                         lora_rt_->apply_router_bias((int) l, m.logits, (int) T, (int) m.g->n_expert, m.cs);
+#if defined(HARO_MIH5_CALIBRATION)
+                    if (const char* dir = haro::mih5::capture_dir()) {
+                        if (!haro::mih5::capture(dir, l, T, N, m.g->n_expert, m.g->n_layers,
+                                                 m.mixed, m.logits, m.cs, err)) return false;
+                    }
+#endif
                     route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
+#if defined(HARO_MIH5_CALIBRATION)
+                    if (haro::mih5::fit::enabled()) {
+                        if (N!=2048 || K!=8 || m.g->n_expert!=256 || m.g->n_layers!=40 ||
+                            lora_rt_!=nullptr || cpu_share_on()) {
+                            err="MIH5 calibration requires 40x256 top-8 without adapters or CPU share";
+                            return false;
+                        }
+                        if (!haro::mih5::fit::observe(l,p0,T,m.mixed,m.logits,m.ids,m.w,m.cs,err)) return false;
+                    }
+#endif
                     // RESEARCH HOOK (141-research, opt-in, never on by default): HARO_DBG_FEAT=<file> dumps, per MoE layer and chunk,
                     // the routed ids + weights (and for the layers in HARO_DBG_FEAT_LAYERS the router-input hidden state, bf16);
                     // HARO_DBG_ROUTE_OVERRIDE=<file> replaces the routing of the layers listed in that file with the file's ids + weights.
@@ -6333,6 +6925,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         return true;
                     };
                     // QQ-03: MIH1 overlay prefill path: 100% routed MoE experts from MihRuntime (TQT-c2 + optional Lloyd-Max residual)
+#if defined(HARO_MIH5_CUDA)
+                    if (mih_ && (mih_->indexed() || mih_->is_fitq2())) {
+                        if (K!=8 || N!=2048) {err="prefill: MIH6/FITQ2 geometry";return false;}
+                        pt.mark(kPfRouter,cs);
+                        if (!shared_expert()) return false;
+                        if (!resident_mih6(m,*mih_,int(l),T,m.mixed,m.ids,m.w,m.shared,m.sg,
+                                           m.bo,projection_,err)) return false;
+                        if(!mih_->partial6())stats_.experts_resident+=T*K;
+                    } else
+#endif
                     if (mih_ != nullptr && mih_->active()) {
                         pt.mark(kPfHostGroup, cs);
                         const bool grp_mapped = m.grp_host != nullptr;
@@ -6352,8 +6954,35 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         pt.mark(kPfRouter, cs);
                         if (!shared_expert()) return false;
                         pt.mark(kPfHostGroup, cs);
+                        if (haro::v095::mih_requested() && !haro::v095::mih_on())
+                            haro::v095::trace("mih_prefill_native", T, K);
+#if defined(HARO_MIH5_CUDA)
+                        if (mih_->is_mih5() && haro::kernels::mih5::v3::canonical()) {
+                            if (K!=8 || N!=2048) { err="MIH5 canonical shape mismatch"; return false; }
+                            int64_t stripes=0, experts=0;
+                            if (!canonical_mih5(m,{mih_->layer_dispatch(l).base_layer_dev,mih_->mih5_clusters()},
+                                ids_h,T,m.T*K,m.mixed,m.w,m.shared,m.sg,nullptr,pt,stripes,experts,l,projection_,err)) return false;
+                            stats_.experts_resident+=experts;
+                        } else
+#endif
+                        {
+                        const bool compact = haro::v095::compact_on() && K == 8;
+                        std::vector<float> cw;
+                        std::vector<uint8_t> widths;
+                        if (compact) {
+                            cw.resize(size_t(T*K));
+                            if (m.up_ring.d2h_sync(cw.data(),m.w,cw.size()*sizeof(float),m.cs)!=cudaSuccess) {
+                                err="prefill: compact route weight read failed"; return false;
+                            }
+                            widths.resize(size_t(T));
+                            haro::v095::compact(cw.data(),int(T),widths.data());
+                            if (m.up_ring.h2d(m.w,cw.data(),cw.size()*sizeof(float),m.cs)!=cudaSuccess) {
+                                err="prefill: compact route upload failed"; return false;
+                            }
+                        }
                         std::fill(m.cnt.begin(), m.cnt.end(), 0);
                         for (int64_t i = 0; i < T * K; ++i) {
+                            if (compact && i%K>=widths[i/K]) continue;
                             const int32_t e = ids_h[(size_t) i];
                             if (e < 0 || e >= m.g->n_expert) { err = "prefill: MIH1 routed id out of range"; return false; }
                             ++m.cnt[(size_t) e];
@@ -6371,6 +7000,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         m.off[(size_t) m.g->n_expert] = r_off;
                         std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
                         for (int64_t i = 0; i < T * K; ++i) {
+                            // A skipped entry contributes zero and reads a valid computed row.
+                            if (compact && i%K>=widths[i/K]) { slot_h[i]=0; continue; }
                             const int32_t e = ids_h[(size_t) i];
                             const int32_t p = fill[(size_t) e]++;
                             slot_h[(size_t) i] = p;
@@ -6378,15 +7009,50 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         if (grp_mapped) {
                             copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);
-                            copy_i32(m.src_dev, m.grp_dev + 2 * m.grp_tk, T * K, m.cs);
+                            copy_i32(m.src_dev, m.grp_dev + 2 * m.grp_tk, r_off, m.cs);
                         } else {
                             if (m.up_ring.h2d(m.slot_dev, m.slot_host.data(), (size_t) T * K * 4, m.cs) != cudaSuccess ||
-                                m.up_ring.h2d(m.src_dev, m.src_host.data(), (size_t) T * K * 4, m.cs) != cudaSuccess) {
+                                m.up_ring.h2d(m.src_dev, m.src_host.data(), (size_t) r_off * 4, m.cs) != cudaSuccess) {
                                 err = "prefill: MIH1 routing table upload failed";
                                 return false;
                             }
                         }
                         const auto& disp = mih_->layer_dispatch(l);
+                        haro::kernels::mih::MihPrefillMap mih1_hp_map_buf{};
+                        haro::kernels::mih::MihPrefillMap* mih1_hp_map = nullptr;
+                        if (mih_->mih1_hotpin_global() && (disp.kv == 5 || disp.kv == 6) && disp.n_experts == 256 &&
+                            disp.res_tier == 0 && !disp.is_5trit && mih_->base_vram_ptr() && mih_->slot_offsets()) {
+                            const uint64_t baddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mih_->base_vram_ptr()));
+                            const uint64_t* so = mih_->slot_offsets() + static_cast<size_t>(l) * 256u;
+                            mih1_hp_map_buf.mapped_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(disp.base_layer_dev));
+                            for (int ei = 0; ei < 256; ++ei) mih1_hp_map_buf.addr[ei] = baddr + so[ei];
+                            if (mih_->mih1_dma_stage_active() && disp.base_layer_host != nullptr) {
+                                // Only bulk-prestage for a single batched launch when ALL cold misses fit without ring wrap!
+                                uint32_t n_cold_ord = 0u;
+                                for (int32_t ei : order) {
+                                    if (ei >= 0 && ei < 256 && mih_->mih1_hotpin().slot_of(static_cast<uint32_t>(l), static_cast<uint32_t>(ei)) < 0) {
+                                        ++n_cold_ord;
+                                    }
+                                }
+                                if (n_cold_ord > 0u && n_cold_ord <= mih_->mih1_dma_ring().n_slots()) {
+                                    bool any_staged = false;
+                                    for (int32_t ei : order) {
+                                        if (ei >= 0 && ei < 256 && mih_->mih1_hotpin().slot_of(static_cast<uint32_t>(l), static_cast<uint32_t>(ei)) < 0) {
+                                            const uint64_t saddr = const_cast<haro::core::MihRuntime*>(mih_)->mih1_dma_stage_expert(
+                                                static_cast<uint32_t>(l), static_cast<uint32_t>(ei),
+                                                disp.base_layer_host + static_cast<uint64_t>(ei) * disp.base_expert_bytes,
+                                                disp.base_expert_bytes, m.cs);
+                                            if (saddr != 0ull) {
+                                                mih1_hp_map_buf.addr[ei] = saddr;
+                                                any_staged = true;
+                                            }
+                                        }
+                                    }
+                                    if (any_staged) const_cast<haro::core::MihRuntime*>(mih_)->mih1_dma_stage_wait(m.cs);
+                                }
+                            }
+                            mih1_hp_map = &mih1_hp_map_buf;
+                        }
                         static const int64_t mih_pf_grp_max_t_env = []() -> int64_t {
                             const char* v = std::getenv("HARO_MIH_PF_GROUPED_MAX_T");
                             if (v == nullptr || v[0] == '\0') return 128;   // short prompts: the grouped pass, not the expert GEMMs
@@ -6394,13 +7060,36 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }();
                         const int64_t mih_pf_grp_max_t = (mih_grouped_max_t_ >= 0) ? mih_grouped_max_t_ : mih_pf_grp_max_t_env;
                         bool ran_exact_grouped = false;
-                        if (T <= mih_pf_grp_max_t && !order.empty()) {
+                        if (mih_->hotpin_fence().enabled &&
+                            !hot550.prepare(mih_,l,LB==0 && LE==ri550::layers && !next_ && !hand_in_ && !m.pp && !helper_,
+                                 haro::kernels::mih::haro_mih_mma_on() && (T>mih_pf_grp_max_t || haro::v095::mih_on()),
+                                 order,m.dq_gu[0],m.dq_gu[1],m.dq_d[0],cs,pt,err)) return false;
+#if defined(HARO_MIH5_CUDA)
+                        if (mih_->is_mih5()) {
+                            pt.mark(kPfGemmGU, cs);
+                            for (int32_t e : order) {
+                                const int32_t off = m.off[size_t(e)];
+                                const int rc = haro::kernels::mih5::prefill(
+                                    {disp.base_layer_dev, mih_->mih5_clusters()}, e, m.cnt[size_t(e)],
+                                    m.src_dev + off, T, m.mixed, m.dq_gu[0],
+                                    size_t(kFF2)*kEmbd*sizeof(uint16_t), m.Dm + size_t(off)*N, m.cs);
+                                if (rc) {
+                                    err = "prefill: MIH5 launch failed at layer " + std::to_string(l)
+                                        + " rc=" + std::to_string(rc);
+                                    return false;
+                                }
+                                ++stats_.experts_resident;
+                            }
+                            ran_exact_grouped = true;
+                        } else
+#endif
+                        if (!haro::v095::mih_on() && T <= mih_pf_grp_max_t && !order.empty()) {
                             int64_t max_cnt = 1;
                             for (int32_t e : order) {
                                 if (m.cnt[(size_t) e] > max_cnt) max_cnt = m.cnt[(size_t) e];
                             }
                             const int64_t n_grp = (int64_t) order.size();
-                            const int64_t n_ent = T * K;
+                            const int64_t n_ent = r_off;
                             const size_t need_scr = haro::kernels::mih::mih_expert_grouped_exact_scratch_bytes(
                                 T, n_grp, max_cnt, n_ent, N, kFF);
                             const size_t off_ptr = 0;
@@ -6447,7 +7136,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const uintptr_t base_addr = reinterpret_cast<uintptr_t>(disp.base_layer_dev);
                                 for (int64_t gi = 0; gi < n_grp; ++gi) {
                                     const int32_t e = order[(size_t) gi];
-                                    h_ptr[gi] = static_cast<unsigned long long>(base_addr + static_cast<uint64_t>(e) * disp.base_expert_bytes);
+                                    h_ptr[gi] = mih1_hp_map ? static_cast<unsigned long long>(mih1_hp_map->addr[e])
+                                              : (hot550.map() ? hot550.address(e) : static_cast<unsigned long long>(base_addr + static_cast<uint64_t>(e) * disp.base_expert_bytes));
                                     h_start[gi] = m.off[(size_t) e];
                                 }
                                 h_start[n_grp] = (int32_t) n_ent;
@@ -6470,39 +7160,56 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     }
                                     stats_.experts_resident += n_grp;
                                     ran_exact_grouped = true;
+                                } else if (hot550.map()) {
+                                    err="prefill: hotpin group address upload failed";
+                                    return false;
                                 }
                             }
                         }
                         if (!ran_exact_grouped) {
-                            if (haro::kernels::mih::haro_mih_mma_on() && disp.res_tier == 0 && !disp.is_5trit &&
+                            if ((haro::kernels::mih::haro_mih_mma_on() || (haro::v095::mih_on() && disp.kv==6)) && disp.res_tier == 0 && !disp.is_5trit &&
                                 (disp.kv == 4 || disp.kv == 5 || disp.kv == 6) && !order.empty()) {
                                 pt.mark(kPfGemmGU, cs);
                                 if (haro::kernels::mih::mih_mma_v2_prefill_layer_cuda(
                                         disp, order.data(), static_cast<int64_t>(order.size()),
                                         m.off.data(), m.cnt.data(),
-                                        m.mixed_h, m.src_dev, T * K,
+                                        m.mixed_h, m.src_dev, r_off,
                                         m.Xs, m.GU, m.Hh, m.Dm,
                                         m.dq_gu[0], static_cast<size_t>(kFF2) * static_cast<size_t>(N) * sizeof(uint16_t),
-                                        m.cs, T) != 0) {
+                                        m.cs, T, mih1_hp_map ? mih1_hp_map : hot550.map()) != 0) {
                                     err = "prefill: MIH1 Mih-MMA v2 layer MoE failed";
                                     return false;
                                 }
                                 stats_.experts_resident += (int64_t) order.size();
                             } else {
                                 pt.mark(kPfGather, cs);
-                                gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
+                                gather_rows16(m.mixed_h, m.src_dev, m.Xs, r_off, N, m.cs);
                                 for (size_t j = 0; j < order.size(); ++j) {
                                     const int32_t e = order[j];
-                                    const int q = (int) (j % DQ);
+                                    const int q = hot550.map() ? 0 : (int) (j % DQ);
                                     const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
-                                    if (haro::kernels::mih::mih_decode_gu_interleaved_f16_cuda(disp, e, m.dq_gu[q], m.cs) != 0) {
+                                    uint64_t fb_addr = mih1_hp_map ? mih1_hp_map->addr[e] : hot550.address(e);
+                                    if (mih_->mih1_hotpin_global() && mih_->mih1_dma_stage_active() &&
+                                        disp.base_layer_host != nullptr &&
+                                        mih_->mih1_hotpin().slot_of(static_cast<uint32_t>(l), static_cast<uint32_t>(e)) < 0) {
+                                        const uint64_t saddr = const_cast<haro::core::MihRuntime*>(mih_)->mih1_dma_stage_expert(
+                                            static_cast<uint32_t>(l), static_cast<uint32_t>(e),
+                                            disp.base_layer_host + static_cast<uint64_t>(e) * disp.base_expert_bytes,
+                                            disp.base_expert_bytes, m.cs);
+                                        if (saddr != 0ull) {
+                                            const_cast<haro::core::MihRuntime*>(mih_)->mih1_dma_stage_wait(m.cs);
+                                            fb_addr = saddr;
+                                        }
+                                    }
+                                    if (haro::kernels::mih::mih_decode_gu_interleaved_f16_cuda(disp, e, m.dq_gu[q], m.cs, fb_addr) != 0) {
                                         err = "prefill: MIH1 gate/up decode failed";
                                         return false;
                                     }
                                     pt.mark(kPfGemmGU, cs);
                                     m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * kFF2, ne, kFF2, N);
+                                    if (hot550.map()) pt.mark(kPfHotActivation,cs);
                                     swiglu_interleaved(m.GU + o0 * kFF2, m.Hh + o0 * kFF, ne, m.cs);
-                                    if (haro::kernels::mih::mih_decode_down_f16_cuda(disp, e, m.dq_d[q], m.cs) != 0) {
+                                    if (haro::kernels::mih::mih_decode_down_f16_cuda(disp, e, m.dq_d[q], m.cs, fb_addr) != 0) {
                                         err = "prefill: MIH1 down decode failed";
                                         return false;
                                     }
@@ -6512,8 +7219,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
                             }
                         }
+                        if (!hot550.finish(err)) return false;
                         pt.mark(kPfCombine, cs);
                         moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs, nullptr);
+                        }
                     } else {
                     // Only the router needs to finish before readback. Queue the shared expert afterwards
                     // so it can overlap CPU grouping and the routed-only path's initial expert uploads.
@@ -9303,7 +10012,8 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     if (lm_prepare_chain(total, why) <= 0) { err = "prefill: multi-prompt read declined: " + why; return false; }
     bool ok = lm_run(segs, 0, nullptr, err);
     std::string drain_err;
-    if (!drain_pipeline(drain_err) && ok) {
+    if (!drain_pipeline(drain_err)) {
+                projection_=haro::kernels::mih5::v42::Result::device;
         ok = false;
         err = drain_err;
     }
@@ -9342,6 +10052,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     std::vector<std::array<int32_t, 2>> prevs(segs.size());
     for (size_t i = 0; i < segs.size(); ++i) prevs[i] = {ss_of(i)->ple_prev[0], ss_of(i)->ple_prev[1]};
     PfTimer pt;
+    HotpinPrefill hot550;
     // the MMQ row table lives in the borrowed cache slots when the prompt path borrows: written for every prompt
     // (none without an MMQ layer: the FP16 path has no such table)
     if (m.ids_identity) mmq::iota(m.ids_identity, (int64_t) mmq_ids_rows((size_t) m.T), m.cs);
@@ -9349,7 +10060,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const bool ple_on = m.ss->ple.ready();
     const bool ple_batch_env = ple_batch_enabled();
     const bool ple_batch = ple_on && ple_batch_env && haro::kernels::ple_native_postops_enabled() &&
-                           (m.ss->ple.w.key_bf16 != nullptr || m.ss->ple.w.key_native_data != nullptr) &&
+                           (m.ss->ple.w.key_bf16 != nullptr || m.ss->ple.w.key_native_data != nullptr ||
+                            (m.wt->find("blk.1.ple_key.weight") != nullptr && (m.wt->find("blk.1.ple_key.weight")->ordinary7 != nullptr || m.wt->find("blk.1.ple_key.weight")->fitq2_proj != nullptr)) ||
+                            (m.wt->find("blk.1.ple_value.weight") != nullptr && (m.wt->find("blk.1.ple_value.weight")->ordinary7 != nullptr || m.wt->find("blk.1.ple_value.weight")->fitq2_proj != nullptr))) &&
                            m.region_bytes / ((uint64_t) (3 * haro::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     // ---- the plan.  A segment is cut into pieces of at most S tokens (the usual super-chunks), each piece into
     // sub-chunks of m.T tokens from the piece's start; pieces of several segments are packed into one super-chunk while
@@ -9493,6 +10206,17 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     auto lm_experts = [&](int64_t l, int64_t Sn) -> bool {
         const auto th0 = Clock::now();
         const int64_t rows = Sn * K;
+#if defined(HARO_MIH5_CUDA)
+        if (mih_ && (mih_->indexed() || mih_->is_fitq2())) {
+            if (K!=8 || N!=2048) {err="prefill: MIH6/FITQ2 layered geometry";return false;}
+            if (!resident_mih6(m,*mih_,int(l),Sn,lb.mixed,lb.ids,lb.w,lb.acc,
+                    reinterpret_cast<const float*>(lb.tab),lb.acc,projection_,err)) return false;
+            lm_groups+=(Sn+511)/512;
+            if(!mih_->partial6()){lm_resident+=rows;stats_.experts_resident+=rows;}
+            ms_experts+=ms_since(th0);
+            return true;
+        }
+#endif
         int32_t* idsw = lb.idsw_host;
         cudaMemcpyAsync(idsw, lb.ids, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
         cudaMemcpyAsync(idsw + rows, lb.w, (size_t) rows * 4, cudaMemcpyDeviceToHost, cs);
@@ -9506,9 +10230,30 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         ms_wait_a += ms_since(th0);
         const auto th1 = Clock::now();
         const int32_t* ids_h = idsw;
-        const float* w_h = (const float*) (idsw + rows);
+#if defined(HARO_MIH5_CUDA)
+        if (mih_ && mih_->is_mih5() && haro::kernels::mih5::v3::canonical()) {
+            int64_t stripes=0, experts=0;
+            if (!canonical_mih5(m,{mih_->layer_dispatch(l).base_layer_dev,mih_->mih5_clusters()},
+                ids_h,Sn,G,lb.mixed,lb.w,lb.acc,reinterpret_cast<const float*>(lb.tab),
+                lb.acc,pt,stripes,experts,l,projection_,err)) return false;
+            lm_groups+=stripes;
+            lm_groups_f16+=stripes;
+            lm_resident+=experts;
+            stats_.experts_resident+=experts;
+            ms_experts+=ms_since(th1);
+            return true;
+        }
+#endif
+        float* w_h = reinterpret_cast<float*>(idsw + rows);
+        const bool compact = haro::v095::compact_on() && K == 8 && mih_ && mih_->active();
+        std::vector<uint8_t> widths;
+        if (compact) {
+            widths.resize(size_t(Sn));
+            haro::v095::compact(w_h,int(Sn),widths.data());
+        }
         std::vector<int32_t> cnt((size_t) NEr, 0), off((size_t) NEr + 1, 0);
         for (int64_t i = 0; i < rows; ++i) {
+            if (compact && i%K>=widths[i/K]) continue;
             const int32_t e = ids_h[(size_t) i];
             if (e < 0 || e >= NEr) { err = "prefill (layer-major): routed id out of range"; return false; }
             ++cnt[(size_t) e];
@@ -9528,6 +10273,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         std::vector<int32_t> uniq;
         for (int32_t e = 0; e < NEr; ++e)
             if (cnt[(size_t) e] > 0) uniq.push_back(e);
+        if (mih_on && mih_->hotpin_fence().enabled &&
+            !hot550.prepare(mih_,l,LB==0 && LE==ri550::layers && !next_ && !hand_in_ && !m.pp && !helper_,
+                           haro::kernels::mih::haro_mih_mma_on(),uniq,m.dq_gu[0],m.dq_gu[1],m.dq_d[0],
+                           cs,pt,err)) return false;
         auto resident = [&](int32_t e) { return mih_on || (m.host_res && m.cache && m.host_res[(size_t) l * NEr + e] >= 0); };
         if (!fp16_l && !fz_l && detail::mmq_tier_sort_requested()) {
             const int32_t* layer_res = m.host_res && m.cache ? m.host_res + (size_t) l * NEr : nullptr;
@@ -9577,6 +10326,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         {
             std::vector<int32_t> fill(off.begin(), off.end() - 1);
             for (int64_t i = 0; i < rows; ++i) {
+                if (compact && i%K>=widths[i/K]) continue;
                 const int32_t e = ids_h[(size_t) i];
                 const int32_t p = fill[(size_t) e]++;
                 row_tok[p] = (int32_t) (i / K);
@@ -9764,29 +10514,72 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             const size_t q = j - gp.j0;
             if (fp16_l) {
                 const int64_t o = ents[j].r0 - gp.r0, nr = ents[j].nr;
-                const bool lm_mih_mma = mih_on && haro::kernels::mih::haro_mih_mma_on() &&
+                const bool lm_mih_mma = mih_on && (haro::kernels::mih::haro_mih_mma_on() ||
+                                (haro::v095::mih_on() && mih_->layer_dispatch(l).kv == 6)) &&
                                         mih_->layer_dispatch(l).res_tier == 0 && !mih_->layer_dispatch(l).is_5trit &&
                                         (mih_->layer_dispatch(l).kv == 4 || mih_->layer_dispatch(l).kv == 5 || mih_->layer_dispatch(l).kv == 6);
+#if defined(HARO_MIH5_CUDA)
+                if (mih_on && mih_->is_mih5()) {
+                    pt.mark(kPfGemmGU, cs);
+                    const int rc = haro::kernels::mih5::prefill(
+                        {mih_->layer_dispatch(l).base_layer_dev, mih_->mih5_clusters()}, e, nr,
+                        d_row_tok + ents[j].r0, Sn, lb.mixed, m.dq_gu[0],
+                        size_t(kFF2)*kEmbd*sizeof(uint16_t), m.Dm + o*N, cs);
+                    if (rc) {
+                        err = "prefill (layer-major): MIH5 launch failed at layer " + std::to_string(l)
+                            + " rc=" + std::to_string(rc);
+                        return false;
+                    }
+                } else
+#endif
                 if (lm_mih_mma) {
                     const auto& disp = mih_->layer_dispatch(l);
+                    haro::kernels::mih::MihPrefillMap lm_hp_buf{};
+                    haro::kernels::mih::MihPrefillMap* lm_hp_map = nullptr;
+                    if (mih_->mih1_hotpin_global() && (disp.kv == 5 || disp.kv == 6) && disp.n_experts == 256 &&
+                        disp.res_tier == 0 && !disp.is_5trit && mih_->base_vram_ptr() && mih_->slot_offsets()) {
+                        const uint64_t baddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mih_->base_vram_ptr()));
+                        const uint64_t* so = mih_->slot_offsets() + static_cast<size_t>(l) * 256u;
+                        lm_hp_buf.mapped_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(disp.base_layer_dev));
+                        for (int ei = 0; ei < 256; ++ei) lm_hp_buf.addr[ei] = baddr + so[ei];
+                        lm_hp_map = &lm_hp_buf;
+                    }
                     gather_rows16(lb.mixed_h, d_row_tok + ents[j].r0, m.Xs + o * N, nr, N, cs);
                     pt.mark(kPfGemmGU, cs);
                     if (haro::kernels::mih::mih_mma_v2_prefill_single_cuda(
                             disp, e, static_cast<int>(nr),
                             m.Xs + o * N, m.GU + o * kFF2, m.Hh + o * kFF, m.Dm + o * N,
                             m.dq_gu[0], static_cast<size_t>(kFF2) * static_cast<size_t>(N) * sizeof(uint16_t),
-                            cs) != 0) {
+                            cs, lm_hp_map ? lm_hp_map : hot550.map()) != 0) {
                         err = "prefill (layer-major): MIH1 Mih-MMA v2 expert MoE failed";
                         return false;
                     }
                 } else {
                     pt.mark(kPfDequant, cs);
                     if (j == 0 || ents[j - 1].e != e) {   // the expert's FP16 matrices, once (run_impl's dequant)
-                        dq = (dq + 1) % DQ;
+                        dq = hot550.map() ? 0 : (dq + 1) % DQ;
                         if (mih_on) {
                             const auto& disp = mih_->layer_dispatch(l);
-                            if (haro::kernels::mih::mih_decode_gu_interleaved_f16_cuda(disp, e, m.dq_gu[dq], cs) != 0 ||
-                                haro::kernels::mih::mih_decode_down_f16_cuda(disp, e, m.dq_d[dq], cs) != 0) {
+                            uint64_t hp_addr = hot550.address(e);
+                            if (mih_->mih1_hotpin_global() && (disp.kv == 5 || disp.kv == 6) &&
+                                mih_->base_vram_ptr() && mih_->slot_offsets() && e >= 0 && e < disp.n_experts) {
+                                if (mih_->mih1_dma_stage_active() && disp.base_layer_host != nullptr &&
+                                    mih_->mih1_hotpin().slot_of(static_cast<uint32_t>(l), static_cast<uint32_t>(e)) < 0) {
+                                    const uint64_t saddr = const_cast<haro::core::MihRuntime*>(mih_)->mih1_dma_stage_expert(
+                                        static_cast<uint32_t>(l), static_cast<uint32_t>(e),
+                                        disp.base_layer_host + static_cast<uint64_t>(e) * disp.base_expert_bytes,
+                                        disp.base_expert_bytes, cs);
+                                    if (saddr != 0ull) {
+                                        const_cast<haro::core::MihRuntime*>(mih_)->mih1_dma_stage_wait(cs);
+                                        hp_addr = saddr;
+                                    }
+                                } else {
+                                    hp_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mih_->base_vram_ptr())) +
+                                              mih_->slot_offsets()[static_cast<size_t>(l) * static_cast<size_t>(disp.n_experts) + static_cast<size_t>(e)];
+                                }
+                            }
+                            if (haro::kernels::mih::mih_decode_gu_interleaved_f16_cuda(disp, e, m.dq_gu[dq], cs, hp_addr) != 0 ||
+                                haro::kernels::mih::mih_decode_down_f16_cuda(disp, e, m.dq_d[dq], cs, hp_addr) != 0) {
                                 err = "prefill (layer-major): MIH1 expert FP16 decode failed";
                                 return false;
                             }
@@ -9811,7 +10604,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     gather_rows16(lb.mixed_h, d_row_tok + ents[j].r0, m.Xs + o * N, nr, N, cs);
                     pt.mark(kPfGemmGU, cs);
                     m.gemm.f16(m.Xs + o * N, m.dq_gu[dq], m.GU + o * kFF2, nr, kFF2, N);
-                    swiglu_interleaved(m.GU + o * kFF2, m.Hh + o * kFF, nr, cs);
+                    if (hot550.map()) pt.mark(kPfHotActivation,cs);
+                swiglu_interleaved(m.GU + o * kFF2, m.Hh + o * kFF, nr, cs);
                     pt.mark(kPfGemmD, cs);
                     m.gemm.f16(m.Hh + o * kFF, m.dq_d[dq], m.Dm + o * N, nr, N, kFF);
                 }
@@ -9930,6 +10724,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             ++gi;
             core::progress_beat();
         }
+        if (!hot550.finish(err)) return false;
         ms_experts += ms_since(th0);
         return true;
     };
@@ -10142,17 +10937,40 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
                         uint16_t* e16_lo = bf16x2(m.f16_io) ? (uint16_t*) carve_f((size_t) nb * N / 2) : nullptr;
                         const float* emb = m.ple_emb + s0 * N;
-                        if (pw.key_bf16 != nullptr) {
+#if defined(HARO_MIH5_CUDA)
+                        const core::WeightRef* pwk = m.wt->find("blk.1.ple_key.weight");
+                        const core::WeightRef* pwv = m.wt->find("blk.1.ple_value.weight");
+                        const bool pk7 = pwk && (pwk->ordinary7 || pwk->fitq2_proj);
+                        const bool pv7 = pwv && (pwv->ordinary7 || pwv->fitq2_proj);
+#else
+                        const bool pk7 = false, pv7 = false;
+#endif
+                        if (pk7) {
+#if defined(HARO_MIH5_CUDA)
+                            if (pwk->fitq2_proj) {
+                                if (!pwk->fitq2_proj->prompt(emb, 0, nullptr, 0, key, 0, nb, cs, err)) return false;
+                            } else if (!pwk->ordinary7->prompt(emb, kernels::mih7::f32, nullptr, 0, key, 0, nb, cs, err)) return false;
+#endif
+                        } else if (pw.key_bf16 != nullptr) {
                             to_bf16(emb, e16, nb * N, cs, e16_lo);
                             m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
                             if (e16_lo) m.gemm.bf16(e16_lo, pw.key_bf16, key, nb, HD, N, 0, 1.0f);
                         } else {
                             to_f16(emb, e16, nb * N, cs);
                             m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
-                            to_bf16(emb, e16, nb * N, cs, e16_lo);
+                            if (!pv7) to_bf16(emb, e16, nb * N, cs, e16_lo);
                         }
-                        m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
-                        if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
+                        if (pv7) {
+#if defined(HARO_MIH5_CUDA)
+                            if (pwv->fitq2_proj) {
+                                if (!pwv->fitq2_proj->prompt(emb, 0, nullptr, 0, val, 0, nb, cs, err)) return false;
+                            } else if (!pwv->ordinary7->prompt(emb, kernels::mih7::f32, nullptr, 0, val, 0, nb, cs, err)) return false;
+#endif
+                        } else {
+                            if (pk7) to_bf16(emb, e16, nb * N, cs, e16_lo);
+                            m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
+                            if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
+                        }
                         try {
                             haro::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ssp->ple_hist, pw, qn, gated,
                                                                       gate, (int) nb, cs);
@@ -10197,7 +11015,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     // HARO_HC_Q8 without a bf16 copy (0.2.2's run_impl): this path's GEMMs read bf16, so the matrices
                     // are dequantized per half
                     core::WeightRef wd_q8, wu_q8;
-                    if (!wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
+                    if (!haro::v095::q8_on() && !wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
                         wd_q8 = *wd; wu_q8 = *wu;
                         wd_q8.data = core::NativeDense::hc_bf16_view(*wd, cs, 0, 0);
                         wu_q8.data = core::NativeDense::hc_bf16_view(*wu, cs, 1, 0);
@@ -10282,6 +11100,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                               *wikn = need(v, "indexer.k_norm.weight", err);
                         if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                         pt.mark(kPfQsa, cs);
+                        if (st.splat.enabled)
+                            haro::kernels::splat_prefetch_begin(m.cold_pf, st.splat, p0, T, cs, m.copy);
                         if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
                         if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
                         if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
@@ -10320,7 +11140,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         const bool host_by_dma = core::kv_host_dma_use(kv_host_dma, staged, m.stage.present());
                         const haro::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
                         if (st.splat.enabled) {
-                            const float* gdn_surp_lm = st.splat.cfg.gdn_spillover ? (pf_gdn_surp_scratch((size_t) S) + t0) : nullptr;
+                            const float* gdn_surp_lm = st.splat.cfg.gdn_spillover ? pf_gdn_surp_scratch((size_t) S) : nullptr;
+                            if (gdn_surp_lm) gdn_surp_lm += t0;
                             haro::kernels::haro_splat_kv_append_batch_cuda(st.splat, m.Kc, m.Vc, p0, T, cs, gdn_surp_lm);
                         } else if (st.kv_hybrid) {
                             // streamed: each half writes its part of the host copy and of the staging pool
@@ -10398,7 +11219,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             const bool splat_tail = st.splat.cfg.pr_fair_head ? (p0 + T + 1024 >= splat_end) : (p0 + T >= splat_end);
                             haro::kernels::haro_splat_kv_prefill_attn_cuda(
                                 st.splat, m.q, p0, T, splat_tail, s, m.attn, cs,
-                                m.attn_scratch, m.steps_dev, (int) haro::kernels::kStepCount, 8);
+                                m.attn_scratch, m.steps_dev, (int) haro::kernels::kStepCount, 8, &m.cold_pf);
                             haro::kernels::haro_splat_kv_compress_ready_cuda(st.splat, p0 + T, cs);
                             pt.mark(kPfQsa, cs);
                             gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
@@ -10498,7 +11319,23 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
                         if (lora_rt_ != nullptr)
                             lora_rt_->apply_router_bias((int) l, m.logits, (int) T, (int) m.g->n_expert, cs);
+#if defined(HARO_MIH5_CALIBRATION)
+                        if (const char* dir = haro::mih5::capture_dir()) {
+                            if (!haro::mih5::capture(dir, l, T, N, m.g->n_expert, m.g->n_layers,
+                                                     m.mixed, m.logits, cs, err)) return false;
+                        }
+#endif
                         route(m.logits, lb.ids + t0 * K, lb.w + t0 * K, T, m.g->n_expert, cs);
+#if defined(HARO_MIH5_CALIBRATION)
+                        if (haro::mih5::fit::enabled()) {
+                            if (N!=2048 || K!=8 || m.g->n_expert!=256 || m.g->n_layers!=40 ||
+                                lora_rt_!=nullptr || cpu_share_on()) {
+                                err="MIH5 calibration requires 40x256 top-8 without adapters or CPU share";
+                                return false;
+                            }
+                            if (!haro::mih5::fit::observe(l,p0,T,m.mixed,m.logits,lb.ids + t0*K,lb.w + t0*K,cs,err)) return false;
+                        }
+#endif
                         if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
                         if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
                         if (lora_rt_ != nullptr) {
@@ -10512,7 +11349,19 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
                         m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
                         if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, 1.0f);
-                        moe_shared_init(m.shared, m.sg, acc, T, cs);
+#if defined(HARO_MIH5_CUDA)
+                        if (mih_ && (mih_->indexed() || mih_->is_fitq2() || (mih_->is_mih5() && haro::kernels::mih5::v3::canonical()))) {
+                            // The canonical path bypasses the group table. Park raw gate logits
+                            // there until the last stripe has consumed them on this same stream.
+                            if (K!=8 || N!=2048 || t0<0 || T<1 || uint64_t(t0)>lb.tab_n ||
+                                uint64_t(T)>lb.tab_n-size_t(t0) ||
+                                cudaMemcpyAsync(acc,m.shared,size_t(T)*8192,cudaMemcpyDeviceToDevice,cs)!=cudaSuccess ||
+                                cudaMemcpyAsync(lb.tab+t0,m.sg,size_t(T)*4,cudaMemcpyDeviceToDevice,cs)!=cudaSuccess) {
+                                err="prefill: MIH5 raw shared staging failed"; return false;
+                            }
+                        } else
+#endif
+                            moe_shared_init(m.shared, m.sg, acc, T, cs);
                         break;   // the FFN half's write waits for the experts (the next layer, or the final pass)
                     }
                     // ---- the attention half's write, fused with the FFN half's norm (run_impl's F-2)
@@ -10701,7 +11550,8 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 #endif
             bool ok = run_layer_major(tokens, n, pos0, err);
             std::string drain_err;   // a layer split: the later stages' last super-chunk
-            if (!drain_pipeline(drain_err) && ok) {
+            if (!drain_pipeline(drain_err)) {
+                projection_=haro::kernels::mih5::v42::Result::device;
                 ok = false;
                 err = drain_err;
             }
@@ -10724,6 +11574,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 
     std::string drain_err;
     const bool drain_ok = drain_pipeline(drain_err);
+    if (!drain_ok) projection_=haro::kernels::mih5::v42::Result::device;
 
     if (!body_ok) return false;
     if (!drain_ok) {

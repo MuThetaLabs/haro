@@ -18,6 +18,7 @@
 // The legacy canonical projections use their explicit Q8_0/Q8_K activation images. The optional native
 // BF16 path affects only the scalar gate: it reads the original F32 input and uses pinned CUDA MMVF plus
 // an FP32 sigmoid. Native projection overrides independently select CUDA Q8_1 MMVQ and FP32 SwiGLU.
+#include "haro/core/v095_policy.hpp"
 #include "haro/kernels/shared_expert.hpp"
 #include "haro/kernels/fuse_decode.hpp"
 #include "haro/kernels/bf16_gemv.hpp"
@@ -239,7 +240,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         const char* f = std::getenv("HARO_FUSED_N16");
         return f == nullptr || f[0] == '\0' || f[0] != '0';
     }();
-    if (dense_stack && n_tok >= 9 && n_tok <= 32 && n_embd <= INT_MAX && n_ff <= INT_MAX &&
+    if (!(nw.gate_type==8 && haro::v095::q8_on()) && dense_stack && n_tok >= 9 && n_tok <= 32 && n_embd <= INT_MAX && n_ff <= INT_MAX &&
         nw.gate_type == nw.up_type && dense_i8_tc_type_ok(nw.gate_type) && dense_i8_tc_decode_enabled() &&
         !(nw.gate_type == 8 && (native_q8_is_packed(nw.gate_data) || native_q8_is_packed(nw.up_data)))) {
         const DenseI8TcStackTarget targets[] = {

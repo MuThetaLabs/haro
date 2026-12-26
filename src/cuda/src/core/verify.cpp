@@ -17,6 +17,14 @@
 #include "../kv/haro_cow_shared_attn.hpp"
 #endif
 #include "haro/core/verify.hpp"
+#include "haro/core/ri554.hpp"
+#if defined(HARO_MIH5_CUDA)
+#include "haro/kernels/wave2.hpp"
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <type_traits>
+#endif
 #include "haro/core/peer_experts.hpp"
 #include "haro/core/pending_cuda_error.hpp"
 #include "haro/core/window_evict.hpp"
@@ -45,6 +53,16 @@
 #include "haro/kernels/haro_r106_fp8_24_qmmasp.hpp"
 #include "haro/core/peer_experts.hpp"
 #include "haro/core/mih_runtime.hpp"
+#if defined(HARO_MIH5_CUDA)
+#include "haro/kernels/mih5.hpp"
+#include "haro/kernels/mih6.hpp"
+#include "haro/kernels/mih7.hpp"
+#include "haro/core/mih7_ordinary.hpp"
+#include "haro/core/fitq2_ordinary.hpp"
+#include "haro/core/ri556_decode.hpp"
+#include "haro/core/ri554_runtime.hpp"
+#include "haro/kernels/mih5_v3.hpp"
+#endif
 #include "haro/core/lora_router.hpp"
 #include "haro/kernels/iq_kernels.hpp"
 #include "haro/kernels/mih_tqt_fgemv2.hpp"
@@ -132,6 +150,18 @@ bool window_taps(void* w, const std::vector<int>& layers, const float** tap_dev,
 }  // namespace haro::metal_engine
 #endif
 
+#include "haro/core/v095_policy.hpp"
+#if !defined(HARO_USE_HIP) && !defined(HARO_GPU_METAL)
+namespace haro::kernels {
+void wave_mix(const float*,const float*,float*,int,int,int,int32_t*,cudaStream_t);
+void wave_relax(const float*,const float*,float*,float*,int,int,float,int,bool,int32_t*,cudaStream_t);
+void self_input(float*,const float*,float*,int,int32_t*,cudaStream_t);
+void self_top1_plan(const float*,const uint8_t*,uint64_t,unsigned,uint64_t,int32_t*,haro::tree::SelfPlanLayout,cudaStream_t);
+void self_group(const int32_t*,const uint8_t*,uint64_t,int32_t*,cudaStream_t);
+void self_cache(haro::tree::DraftCache,float*,const int32_t*,int,bool,cudaStream_t);
+void self_combine(const float*,const float*,float*,const int32_t*,int,cudaStream_t);
+}
+#endif
 namespace haro::core {
 namespace {
 
@@ -585,6 +615,8 @@ bool fuse_hits_on() {
 #endif
 }
 
+extern "C" void haro96_tree_stage(const int32_t*,int32_t*,int32_t*,const int32_t*,int32_t*,int,
+                                  const int32_t*,int32_t*,int32_t*,int,int,int,int,cudaStream_t);
 extern "C" void haro71_steps(const int32_t*, int32_t*, const int32_t*, int, cudaStream_t);
 extern "C" void haro71_remap(int32_t*, const int32_t*, const int32_t*, int, int, int, int, cudaStream_t);
 
@@ -645,6 +677,9 @@ const WeightRef* need(const LayerView& v, const char* suffix, std::string& err) 
 
 bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
     if (w == nullptr) return false;
+#if defined(HARO_MIH5_CUDA)
+    if (w->ordinary7 != nullptr || w->fitq2_proj != nullptr) return true;
+#endif
     if (w->native_data == nullptr) {
         err = "verify: " + name + " is not served natively (run with --native)";
         return false;
@@ -846,13 +881,20 @@ static void haro_partb_exec_cold_moe(void* partb_ptr, haro::core::MihRuntime* mi
                                      const unsigned long long* gp, const int32_t* gs, const int32_t* gn,
                                      const int32_t* p_dst, const int32_t* p_tok, const float* d_x_f32,
                                      void* hit_scratch, float* dst_buf, bool grouped_v2, cudaStream_t cs);
-static void haro_partb_on_commit_linear(void* partb_ptr, haro::core::MihRuntime* mih, int n_keep,
+static bool haro_partb_on_commit_linear(void* partb_ptr, haro::core::MihRuntime* mih, int n_keep,
                                         unsigned long long* slot_off_d, cudaStream_t cs);
-static void haro_partb_on_commit_batch(void* partb_ptr, haro::core::MihRuntime* mih, const int* last_rows,
+static bool haro_partb_on_commit_batch(void* partb_ptr, haro::core::MihRuntime* mih, const int* last_rows,
                                        int S, const int* keep, unsigned long long* slot_off_d, cudaStream_t cs);
 
 
 Verifier::~Verifier() {
+#if defined(HARO_MIH5_CUDA)
+    if(wave2_) release_forest();
+#endif
+    if (mih5_pending()) {
+        std::string ignored;
+        (void)wait_commit(ignored); // Stream drain below still runs on failure.
+    }
 #if defined(HARO_GPU_METAL)
     haro::metal_engine::window_destroy(metal_);
     metal_ = nullptr;
@@ -865,6 +907,18 @@ Verifier::~Verifier() {
     }
     if (cs_) cudaStreamSynchronize(cs_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
+    if(ticket6_) {
+        if(copy_)cudaStreamSynchronize(copy_);
+        for(auto& bank:banks6_)if(bank.data && (!roots6_ || bank.root==ss_))cudaFree(bank.data);
+        if(roots6_)cudaFree(roots6_);
+        if(compute6_)cudaEventDestroy(compute6_);
+        if(copy6_)cudaEventDestroy(copy6_);
+        Verifier* mine=this;coda_owner6_.compare_exchange_strong(mine,nullptr);
+    }
+#if defined(HARO_MIH5_CUDA)
+    if(journal6_)cudaFree(journal6_);
+    if(snapshot6_)cudaFreeHost(snapshot6_);
+#endif
     for (auto& row : exec_)
         for (auto& e : row)
             if (e) cudaGraphExecDestroy(e);
@@ -874,10 +928,7 @@ Verifier::~Verifier() {
     for (auto& row : exec_mih_base_)
         for (auto& e : row)
             if (e) cudaGraphExecDestroy(e);
-    for (auto& a : exec_tree_)
-        for (auto& b : a)
-            for (auto& e : b)
-                if (e) cudaGraphExecDestroy(e);
+    drop_proposals(true);
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
@@ -942,7 +993,7 @@ Verifier::~Verifier() {
     if (mk_counters_) cudaFree(mk_counters_);
     if (hcount_d_) cudaFree(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_tree_meta_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_trace6_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -1149,6 +1200,10 @@ bool Verifier::set_logit_bias_sparse(const int32_t* ids, const float* vals, int 
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
                     const NativeHead* head, int max_t, std::string& err) {
+#if defined(HARO_MIH5_CUDA)
+    if(wave2_) release_forest();
+#endif
+    if (mih5_pending() && !wait_commit(err)) return false;
     g_diag_verifier.store(this);
     diag_verify_fn().store(&diag_active_verifier);
     for (auto& slot : g_live) {
@@ -1158,6 +1213,82 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     release_gpu_fn().store(&release_live_verifiers);
     release_gpu_within_fn().store(&release_live_verifiers_within);
     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
+    mih5_captures_.clear();
+    mih5_workers_=mih5_gu_workers_=0;
+    mih5_trace_.clear();
+#if defined(HARO_MIH5_CUDA)
+    solo_tile_=0;
+    mih5_batch_tile_=mih5_batch_request_=0;
+    mih5_flight_state_.store(0);
+    mih5_nonce_=0;
+    ++mih5_scratch_gen_;
+    mih6_generation_=mih_ && mih_->indexed() ? mih_->mih6_generation() : 0;
+    if (mih6_generation_) {
+        cudaDeviceProp gpu{};
+        if (cudaGetDeviceProperties(&gpu,device_)!=cudaSuccess || gpu.major<8 ||
+            (haro_moe_topp_is_enabled() && haro_moe_topp_get_thresh()<1.f)) {
+            err="verify: MIH6 requires SM80+ and full top-eight routing";return false;
+        }
+        if(mih_->is_mih7() && (max_t>48 || ri556::async_commit() || w3::batch() || w3::splat() ||
+           w3::df2() || ri556::fusion()!=ri556::Mode::baseline)){
+            err="MIH7 uses synchronous 1..48 row windows without RI556 flags";return false;
+        }
+        ticket6_=ri556::async_commit();
+        ri549_6_=w3::df2();
+        splat6_=w3::splat() && ss.qsa_states && ss.qsa_states[0].splat.enabled;
+        codec6_=ri549_6_?w3::Codec::df2:w3::batch()?w3::Codec::forest:w3::Codec::resident6;
+        if(ri549_6_)ri549_group_=true;
+        if((ri549_6_ || splat6_) && (!ticket6_ || mih_->partial6() || (ri549_6_ && max_t!=48))) {
+            err="RI556 W3 requires resident private Flight6 and DF2 pitch 48";return false;
+        }
+        const auto decode=ri556::decode_policy(mih_->is_mih6(),
+            mih_->partial6()!=nullptr || haro::core::umf_v2::env_flag_on("HARO_RI554"),
+            codec6_==w3::Codec::forest);
+        fusion6_=unsigned(decode.mode);
+        const bool tile=decode.mode==ri556::Mode::tile;
+        sm_count6_=unsigned(gpu.multiProcessorCount);
+        if(tile && !ri556::grid(sm_count6_)){err="RI556 invalid device grid";return false;}
+        mih6_schedule_=ri556::schedule(decode.mode,ticket6_,unsigned(10*gpu.major+gpu.minor),
+            decode.options.key(),decode.pair,tile && ticket6_ && ri556::tile_tree());
+        if(mih_->is_mih7())mih6_schedule_|=0x80000000u;
+        partial6_=mih_->partial6();
+        if(partial6_) {
+            if(max_t<1 || max_t>48 || partial6_->fence.device!=device_ || journal6_ || snapshot6_) {
+                err="verify: MIH6 partial graph requires 1..48 rows and stable device";return false;
+            }
+            mih6_schedule_|=partial6_->policy();
+            map6_=partial6_->binding.map;slab6_=partial6_->binding.slab;alias6_=partial6_->binding.alias;gather6_=partial6_->gather;
+            const size_t bytes=size_t(max_t)*40*8*sizeof(int32_t);
+            if(partial6_->journal() && (cudaMalloc(&journal6_,bytes)!=cudaSuccess ||
+               cudaHostAlloc(&snapshot6_,bytes,cudaHostAllocDefault)!=cudaSuccess)) {
+                err="verify: cannot allocate MIH6 committed-ID journal";return false;
+            }
+        }
+    }
+    if (ri549_tile_ && (!mih_ || !mih_->is_mih5() ||
+        !haro::kernels::mih5::v3::options().approx || !haro::kernels::mih5::v4::options().scale ||
+        !haro::kernels::mih5::v4::options().project() || (ri549_tile_!=8 && ri549_tile_!=16))) {
+        err="verify: RI549 requires a scaled MIH5 v4 tensor-core schedule"; return false;
+    }
+    if (mih_ && mih_->is_mih5()) {
+        mih5_batch_request_=ri549_tile_ ? ri549_tile_ : haro::kernels::mih5::v4::options().batch;
+        mih5_pool_epoch_=mih_->mih5_pool_epoch();
+        mih5_sched_=haro::kernels::mih5::v4::options().key();
+    }
+    if (mih_ && mih_->is_mih5() && (mih5_batch_request_ || haro::kernels::mih5::v3::plan_decode() ||
+        (ri510::policy().solo && haro::kernels::mih5::v3::options().approx))) {
+        cudaDeviceProp info{};
+        if (cudaGetDeviceProperties(&info,device_)!=cudaSuccess || info.multiProcessorCount<1) {
+            err="verify: MIH5 v2 cannot size worker grid"; return false;
+        }
+        mih5_workers_=info.multiProcessorCount*(info.major>=12 ? 3 : 6);
+        namespace m5=haro::kernels::mih5;
+        mih5_gu_workers_=m5::v4::gu_cap(info.multiProcessorCount,mih5_workers_,
+                                         m5::v4::options().workers_per_sm);
+        if (mih5_batch_request_ && haro::v095::tracing())
+            mih5_trace_.resize(m5::v2::batch_rows+1);
+    }
+#endif
     rr_stats_ = route_resident_cfg().stats_on(device_);   // HARO_ROUTE_RESIDENT: this GPU's counters, outside graph capture
     haro::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
     haro::kernels::fused_gr_persist_init();   // opt-in HARO_HC_PERSIST=1 (HIP)
@@ -1253,7 +1384,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(64, (void**) &h_mk_stall_, (void**) &m_mk_stall_) &&
-              mapped(128, (void**) &h_tree_meta_, (void**) &m_tree_meta_) &&
+              mapped(sizeof(int32_t)*(haro::tree::words+(ri510::policy().w11 ? tree::table_words : 0)), (void**) &h_tree_meta_, (void**) &m_tree_meta_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
     if (!ok) { err = "verify: mapped staging allocation failed " + haro::core::pin_exhausted_hint(); return false; }
     if (h_mk_stall_ != nullptr) *h_mk_stall_ = 0u;
@@ -1385,9 +1516,22 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     auto carve = [&](Bump& b) {
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * haro::kernels::kStepCount);
         pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T);
-        d_tree_meta_ = b.take<int32_t>(32);
-        tree_step_ = b.take<int32_t>(16 * haro::kernels::kStepCount);
-    tree_leaf_pool_ = b.take<float>(16 * ID);
+        d_tree_meta_ = b.take<int32_t>(tree::words+(ri510::policy().w11 ? tree::table_words : 0));
+        fork_snapshot_=ri510::policy().snapshot && g.ssm_v_heads==32 ?
+            b.take<float>(32*128*128) : nullptr;
+        if (ri510::policy().refine()) {
+            wave_anchor_=b.take<float>(T*HC*N);
+            wave_previous_=b.take<float>(T*HC*N);
+            wave_residual_=b.take<float>(T);
+            wave_bad_=b.take<int32_t>(1);
+            if (int m=ri510::policy().mix) {
+                wave_ids_=b.take<int32_t>(T*m);
+                wave_prob_=b.take<float>(T*m);
+                wave_embeddings_=b.take<float>(T*m*N);
+            }
+        }
+        tree_step_ = b.take<int32_t>(haro::tree::wave * haro::kernels::kStepCount);
+    tree_leaf_pool_ = b.take<float>(haro::tree::wave * ID);
         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
         inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
@@ -1420,6 +1564,18 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         uint64_t hit_scr_b = std::max<uint64_t>(
             haro::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff),
             haro::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff));
+#if defined(HARO_MIH5_CUDA)
+        if (mih_ && mih_->is_fitq2()) {
+            // FITQ2 owns its pre-allocated MoE workspaces inside MihRuntime.
+        } else if (mih6_generation_) {
+            hit_scr_b=std::max<uint64_t>(hit_scr_b,haro::kernels::mih6::scratch(unsigned(T)));
+        } else if (mih_ && mih_->is_mih5()) {
+            const auto bytes = haro::v095::wide_mih5() && haro::v095::wide_mih5_owner()==1
+                ? haro::kernels::mih5::wide_scratch_bytes(T*K)
+                : haro::kernels::mih5::scratch_bytes(T*K);
+            hit_scr_b = std::max<uint64_t>(hit_scr_b, bytes);
+        } else
+#endif
         if (mih_ != nullptr && mih_->active()) {
             // v2: the v2 path needs its partial buffers too; sized only when v2 is selected (: the default;
             // HARO_MIH_GROUPED_V2=0 selects the reference kernels)
@@ -1430,7 +1586,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                       : haro::kernels::mih::mih_expert_grouped_scratch_bytes((int64_t) T, K, g.n_embd, g.n_ff));
         }
         hit_scratch_ = b.take<uint8_t>(hit_scr_b);
-        if (mih_ != nullptr && mih_->active()) {   // v2b: the overlap stream must exist before any graph capture
+        solo_capacity_=hit_scr_b;
+        if (mih_ != nullptr && mih_->active() && !mih_->is_mih5() && !mih_->is_fitq2() && !mih6_generation_) {   // v2b: the overlap stream must exist before any graph capture
             if (haro::kernels::mih::haro_mih_grouped_v2_on()) (void) haro::kernels::mih::mih_expert_grouped_v2_prepare();
             if (haro::kernels::mih::haro_basis_persist_on()) {
                 static bool bp_tested = false;
@@ -1451,6 +1608,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         arg_scratch_ = b.take<uint8_t>(haro::kernels::argmax_rows_scratch_bytes((int) T));
         one_ = b.take<int32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
+        oracle_hist_=ri510::policy().oracle ? b.take<float>(HS) : nullptr;
         ple_key_ = b.take<float>(T * (uint64_t) haro::kernels::NG_HC_DIM); ple_val_ = b.take<float>(T * N);
     };
     Bump count;
@@ -1618,7 +1776,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     h_res_ = hits.h_res;
     if (hits.h_res == nullptr || hits.d_res == nullptr || hits.cache_base == nullptr)
         haro::dispatch::note("init: all-resident graph declined: no expert table on this device (no cache, or no residency map)");
-    if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    if (h_plan_err_ != nullptr) {
+        std::memset(h_plan_err_,0,sizeof(haro::kernels::mih5::v42::Latch));
+        *(volatile uint32_t*) h_plan_err_ = 0;
+    }
     if (hits.h_res != nullptr && hits.d_res != nullptr && hits.cache_base != nullptr) {
         const char* v_ar = std::getenv("HARO_VERIFY_ALL_RESIDENT");
         if (v_ar == nullptr || std::atoi(v_ar) != 0) {
@@ -1632,7 +1793,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 }
             }
             all_resident_ = all_ok;
-            if (all_ok) haro::dispatch::note("init: all-resident graph selected (every expert of this stage is in VRAM)");
+            descriptors6_=all_ok && mih6_generation_;
+            if(partial6_ && all_ok)haro::dispatch::note("init: MIH6 complete directory with partial residency");
+            else if (all_ok) haro::dispatch::note("init: all-resident graph selected (every expert of this stage is in VRAM)");
             else haro::dispatch::note("init: all-resident graph declined: some expert is not resident (doorbell graph with CPU / PCIe experts)");
         } else
             haro::dispatch::note("init: all-resident graph declined: HARO_VERIFY_ALL_RESIDENT=0");
@@ -1682,6 +1845,19 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                              cudaMemcpyHostToDevice) == cudaSuccess;
         }
         if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; device_hits_ = false; }
+    }
+    if (mih6_generation_ && (!descriptors6_ || !all_resident_ || !h_plan_err_ || !m_plan_err_ ||
+        !haro::kernels::mih7::valid_pitch(hits.blob,mih_->is_mih7()) ||
+        hits.cache_base!=mih_->base_vram_ptr() || !hit_scratch_ || !parts_ || !ids_)) {
+        err="verify: MIH6 needs resident descriptor graphs and a completion latch"; return false;
+    }
+    if(mih6_generation_) {
+        scratch6_=uintptr_t(hit_scratch_);
+        if(fusion6_ && (ri549_6_ || haro::v095::tracing()) &&
+           !mapped(40ull*max_t_*256*sizeof(uint32_t),(void**)&h_trace6_,(void**)&m_trace6_)) {
+            err="RI556 trace allocation failed";return false;
+        }
+        if(!init6(&ss,err))return false;
     }
     if (mih_ != nullptr) mih_->configure_l2_stream(cs_);
     if (haro::kernels::r106::dense_fp8_24_enabled()) {
@@ -1820,6 +1996,33 @@ int Verifier::splat_cow_limit(const int* rows, int count) const {
 #endif
 }
 
+#if !defined(HARO_GPU_METAL) && !defined(HARO_USE_HIP)
+static bool draft_cache_view(const QsaState& st,const haro::kernels::QsaShapes& s,
+                             haro::tree::DraftCache& a) {
+    if (s.n_head_kv!=2 || s.head_dim!=256 || st.lsa_rank>0) return false;
+    auto words=[](void* p){return static_cast<uint32_t*>(p);};
+    const auto& b=st.splat;
+    if (b.enabled) {
+        a.ring=b.cfg.hot_cap; a.sink=b.cfg.sink_len;
+        a.k=words(b.hot_ring_k); a.v=words(b.hot_ring_v);
+        a.sink_k=words(b.hot_sink_k); a.sink_v=words(b.hot_sink_v);
+        a.surprise=words(b.hot_ring_surp);
+        return b.n_head_kv==2 && b.head_dim==256 && a.ring>=8 && a.sink>=0 &&
+               a.k && a.v && (!a.sink || (a.sink_k && a.sink_v));
+    }
+    // A streamed pool could remap or mirror a page during attention. Never
+    // take a journal of a moving mapping or write to a host mirror.
+    if (!st.kv_q4 || st.kv_hybrid || st.kv_sealkv_q3 || st.kv_tqt || st.kv_mode ||
+        st.host.present() || st.idx_pooled_f16 || s.idx_block!=4 || s.idx_dim!=128 ||
+        s.page_size<1 || s.page_size>INT32_MAX) return false;
+    a.pages=st.page_table; a.page_size=int(s.page_size); a.dim=int(s.idx_dim);
+    a.k=words(st.k_q4); a.v=words(st.v_q4);
+    a.tail=words(st.idx_tail); a.dead=words(st.idx_dead);
+    a.pool=words(st.idx_pooled); a.cursor=words(st.idx_block_pos);
+    return a.k && a.v && a.pages && a.tail && a.dead && a.pool && a.cursor;
+}
+#endif
+
 bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     using namespace haro::kernels;
     const ModelGeometry& g = *g_;
@@ -1834,12 +2037,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && ple_stage();
+#if defined(HARO_MIH5_CUDA)
+    const Ordinary7* o7 = (mih_ != nullptr && mih_->is_mih7()) ? mih_->ordinary7() : nullptr;
+    const OrdinaryFitq2* ofq2 = (mih_ != nullptr && mih_->is_fitq2()) ? mih_->ordinary_fitq2() : nullptr;
+#else
+    const void* o7 = nullptr;
+    const void* ofq2 = nullptr;
+#endif
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
     // a batch window is one group; a window past kVerifyMaxT tokens is always two (--lookup-max-t: each group holds
     // at most kVerifyMaxT, what the per-group kernels and the CPU experts take)
-    const int G = ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ && !tree_rec_ ? 2 : 1;
+    const bool proposal=retain_rec_;
+    // A disjoint retained graph with no skipped layers and no routed FFN.
+    const bool coarse=proposal && retain_first_==40 && retain_last_==39;
+    const int G = !proposal && ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ && !tree_rec_ ? 2 : 1;
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
-    const bool self_commit = T == 1 && !always_publish_ && !batch_rec_ && !tree_rec_ && one_token_self_commit();   // see Verifier::commit
+    const bool self_commit = (!proposal && self6(T)) || (!proposal && T == 1 && !always_publish_ && !batch_rec_ && !tree_rec_ && !mih6_generation_ && one_token_self_commit());   // see Verifier::commit
     static const bool dec_batch = [] { const char* v = std::getenv("HARO_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     // A batch window's rows that belong to one slot (its token, then its proposals: --batch-mtp, the pipelined groups'
     // drafts) take the solo window's launches over that run: the K/V and indexer appends, the block scores, the top-k,
@@ -1855,7 +2068,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         return t;
     };
     // fork 34a35db: the GDN gates and the QSA indexer beside the projections (HARO_SIDE_MIXER=1; 0 / unset = in line)
-    const int side_mixer_mode = g_side_mixer();
+    const int side_mixer_mode = (proposal || o7 != nullptr || ofq2 != nullptr) ? 0 : g_side_mixer();
     const bool side_mixer = side_mixer_mode >= 1;
     const bool batch_side = batch_rec_ && batch_side_mixer_on();
     const bool side_proj = side_mixer_mode >= 2 && (!batch_rec_ || batch_side);   // fork b063c13: the GDN gate projection, the QSA queries
@@ -1868,6 +2081,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // a batch window's rows each read their own slot's indexer: in line unless HARO_BATCH_SIDE_MIXER=1
     const bool sidem = side_mixer && (!batch_rec_ || batch_side);
     auto stamp = [&](int64_t l, int i, int grp) {
+        if (proposal) return;
         if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs);
         if (trace_m_ != nullptr) gpu_stamp(trace_m_, (int) ((l * kProfPer + i) * 2 + grp), cs);   // #649
     };
@@ -1875,11 +2089,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // S26/ HARO_LFUSE=1 + HARO_FUSED_N16=1: widen fused single-stream paths from n <= 8 to n <= 16 (0 change for n <= 8!)
     const int fused_max_n = haro_fused_n16_on() ? 16 : 8;
     auto lfuse_on = [&](int n) {
-        return g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch && n >= 1 && n <= fused_max_n &&
+        return !proposal && g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch && n >= 1 && n <= fused_max_n &&
                shared_expert_native_bf16_enabled();
     };
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
-    if (!batch_rec_) groups_[T] = G;
+    if (!proposal && !batch_rec_ && !tree_rec_) groups_[T] = G;
     // Programmatic dependent launch (pdl.hpp; sm_90+, opt-in: HARO_DF_PDL=1): the window's quantizations and dense
     // projections may start while the kernel before them finishes, loading their weights before they wait for its
     // output.  Only a launch whose predecessors in the graph are all kernels gets programmatic edges; every value is
@@ -1962,7 +2176,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                          l2pf_env, (double) max_layer / 1048576.0, l2pf_mib > 0 ? ", capped" : "");
         }
     }
-    const bool br = df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer;   // HARO_SIDE_MIXER wins
+    const bool br = !proposal && o7 == nullptr && ofq2 == nullptr && df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer;   // HARO_SIDE_MIXER wins
     auto fork = [&](int i) {
         cudaEventRecord(df_fork_, cs);
         cudaStreamWaitEvent(df_side_[i], df_fork_, 0);
@@ -1972,26 +2186,39 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         cudaStreamWaitEvent(cs, df_join_[i], 0);
     };
     const int64_t nQall = g.n_qsa_layers();
-    // a batch window: row t is slot t, whose state lives in its own session
+    // A slot can own multiple consecutive rows. All of them use the same session.
     auto slot_ss = [&](int t) -> SessionState& { return batch_rec_ ? *slots_[(size_t) brow_[t]] : ss; };
     const int hrow0 = batch_rec_ ? row_base_ : 0;   // a slot group's own hand-off rows
     // HARO_BATCH_SELF_COMMIT: the window keeps its rows (no commit graph, nothing to snapshot for one)
-    const bool keep_rows = batch_rec_ && batch_self_commits(brow_, T);
+    const bool keep_rows = batch_rec_ && (batch_self6_ || (!mih6_generation_ && !mih5_batch_tile_ && batch_self_commits(brow_, T)));
 
     // ---- the window's inputs, from mapped staging.  With branches the steps and positions (first read by the first
     // layer's mixer) cross PCIe on side 1 beside the embedding and the first hyper-connection read.
-    copy_i32_from_mapped(tok_, m_tok_, T, cs);
+    static const bool fuse_tree = haro::v095::enabled("HARO_V096_FUSED_TREE_MK");
+    const bool tree_mk = tree_rec_ && fuse_tree;
+    if (!proposal && !batch_rec_) config_work(T)={T,tree_mk,ar_on()};
+    haro::tree::WorkScope count_dispatch(!proposal && !batch_rec_ && haro::v095::tracing()
+        ? &config_work(T) : nullptr);
+    if (!tree_mk) copy_i32_from_mapped(tok_, m_tok_, T, cs);
     bool inputs_pending = false;
     cudaStream_t in_s = cs;
-    if (br) {
+    if (br && !tree_mk) {
         fork(1);
         in_s = df_side_[1];
         inputs_pending = true;
     }
-    copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, in_s);
-    copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), in_s);
-    if (tree_rec_) copy_i32_from_mapped(d_tree_meta_, m_tree_meta_, 32, in_s);
-    // per-ROW positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
+    if (tree_mk) {
+        static_assert(kStepCount == 4);
+        haro96_tree_stage(m_step_,step_,tree_step_,m_tree_meta_,d_tree_meta_,T,m_tok_,tok_,
+                          pos_,int(MT),int(NH),int(NKV),int(IQ),in_s);
+    } else {
+        copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, in_s);
+        copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), in_s);
+        if (tree_rec_) copy_i32_from_mapped(d_tree_meta_, m_tree_meta_, haro::tree::words, in_s);
+    }
+    if (tree_rec_ && ri510::policy().w11)
+            copy_i32_from_mapped(d_tree_meta_+tree::words,m_tree_meta_+tree::words,tree::table_words,in_s);
+        // per-ROW positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
     const int32_t* pos_k = pos_ + MT * NH;
     const int32_t* pos_i = pos_ + MT * (NH + NKV);
 
@@ -2006,6 +2233,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
         copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
     } else if (const NativeEmbed* ne = native_embed()) {       // plan v0.3 P6: the GGUF-form table
+#if !defined(HARO_GPU_METAL) && !defined(HARO_USE_HIP)
+        if (coarse && wave_embeddings_) {
+            const int m=ri510::policy().mix;
+            ne->gather_dev(wave_ids_,T*m,wave_embeddings_,cs);
+            wave_mix(wave_embeddings_,wave_prob_,emb_,T,m,int(N),wave_bad_,cs);
+        } else
+#endif
         ne->gather_dev(tok_, T, emb_, cs);
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
     } else {
@@ -2050,10 +2284,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
         // already applied it)
-        bool pending = l > 0 && !cvec().covers(l - 1);
+        bool pending = !coarse && l > 0 && !cvec().covers(l - 1);
         if (l == 1 && ple_on) {
             if (grp == 0) {
-                if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
+                if(tree_rec_ && oracle_hist_) copy_from_mapped(oracle_hist_,private6(ss.ple.hist),HS,cs);
+                if (proposal) copy_from_mapped(hist_snap_, private6(ss.ple.hist), HS, cs);
+                else if (ar_on()) wait_flag_ge(m_flag_, 1, cs);
                 copy_from_mapped(ple_, m_ple_, (int64_t) T * N, cs);
             }
             float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
@@ -2069,9 +2305,49 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             // row's arithmetic is the single-row call's. The history-dependent rest stays row by row.
             static const bool ple_batch = [] { const char* e = std::getenv("HARO_PLE_BATCH"); return e && e[0] == '1'; }();
             PleWeights pw = ss.ple.w;
+#if defined(HARO_MIH5_CUDA)
+            const Projection7* pk7 = o7 ? o7->find("blk.1.ple_key.weight") : nullptr;
+            const Projection7* pv7 = o7 ? o7->find("blk.1.ple_value.weight") : nullptr;
+            const ProjectionFitq2* pkf = ofq2 ? ofq2->find("blk.1.ple_key.weight") : nullptr;
+            const ProjectionFitq2* pvf = ofq2 ? ofq2->find("blk.1.ple_value.weight") : nullptr;
+            const bool ple_o7 = (pk7 != nullptr || pv7 != nullptr || pkf != nullptr || pvf != nullptr);
+#else
+            const bool ple_o7 = false;
+#endif
             const bool nkey = pw.key_native_data != nullptr && pw.key_bf16 == nullptr;
-            const bool batched = !ple_batch_kv && ple_batch && n > 1 && (pw.key_bf16 != nullptr || nkey) && ple_native_bf16_enabled();
-            if (ple_batch_kv) {
+            const bool batched = !ple_o7 && !ple_batch_kv && ple_batch && n > 1 && (pw.key_bf16 != nullptr || nkey) && ple_native_bf16_enabled();
+            if (ple_o7) {
+#if defined(HARO_MIH5_CUDA)
+                try {
+                    if (pkf) {
+                        if (!pkf->run(ple_ + (size_t) tb * N, ple_key_ + (size_t) tb * NG_HC_DIM, (unsigned) n, cs))
+                            throw std::runtime_error("FITQ2 ple_key projection failed");
+                    } else if (pk7) {
+                        if (!pk7->run(ple_ + (size_t) tb * N, ple_key_ + (size_t) tb * NG_HC_DIM, (unsigned) n, m_plan_err_, cs))
+                            throw std::runtime_error("ple_key projection failed");
+                    } else if (pw.key_bf16 != nullptr) {
+                        bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, pw.key_bf16, ple_key_ + (size_t) tb * NG_HC_DIM,
+                                                  NG_HC_DIM, N, NG_HC_DIM, n, cs);
+                    } else {
+                        native_quantize_q8_1(ple_ + (size_t) tb * N, xq_, (int) N, n, cs);
+                        native_mmvq(pw.key_native_type, pw.key_native_data, xq_, ple_key_ + (size_t) tb * NG_HC_DIM,
+                                    (int) N, NG_HC_DIM, n, cs);
+                    }
+                    if (pvf) {
+                        if (!pvf->run(ple_ + (size_t) tb * N, ple_val_ + (size_t) tb * N, (unsigned) n, cs))
+                            throw std::runtime_error("FITQ2 ple_value projection failed");
+                    } else if (pv7) {
+                        if (!pv7->run(ple_ + (size_t) tb * N, ple_val_ + (size_t) tb * N, (unsigned) n, m_plan_err_, cs))
+                            throw std::runtime_error("ple_value projection failed");
+                    } else {
+                        bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, pw.value_bf16, ple_val_ + (size_t) tb * N, N, N, N, n, cs);
+                    }
+                } catch (const std::exception& e) {
+                    err = std::string("verify PLE ordinary: ") + e.what();
+                    return false;
+                }
+#endif
+            } else if (ple_batch_kv && !ple_o7) {
                 try {
                     bf16_gemv_fp32_mmvf_multi(ple_ + (size_t) tb * N, N, ss.ple.w.key_bf16,
                                               xn_ + (size_t) tb * HC * N, HC * N, N, HC * N, n, cs);
@@ -2106,13 +2382,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 return e != nullptr && std::atoi(e) != 0;
             }();
 #if !defined(HARO_USE_HIP) && !defined(HARO_HIP_GFX906) && !defined(HARO_GPU_METAL)
-            const bool ple_post = ple_batch_kv && ple_post_env && !tree_rec_;
+            const bool ple_post = !ple_o7 && !proposal && ple_batch_kv && ple_post_env && !tree_rec_;
 #else
-            const bool ple_post = ple_batch_kv && ple_post_env && !batch_rec_;
+            const bool ple_post = !ple_o7 && ple_batch_kv && ple_post_env && !batch_rec_;
 #endif
             // #783 PR-g (stuchapin909): the window's residual writes in one launch (HARO_NO_MULTI_GR=1: per token)
             const bool multi_write = !ple_post && dec_batch && !g_no_multi_gr && n > 1;
-            if (multi_write) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
+            if (!coarse && multi_write) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
             if (ple_post) {
                 float* qn = parts_ + (size_t) tb * K * N;           // n x 10240 (K * N = 25600 per row)
                 float* gated = hit_out_ + (size_t) tb * K * N;      // n x 10240
@@ -2126,13 +2402,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if !defined(HARO_USE_HIP) && !defined(HARO_HIP_GFX906) && !defined(HARO_GPU_METAL)
                     if (batch_rec_) {
                         float* histories[kVerifyMaxT];
-                        for (int t = tb; t < te; ++t) histories[t - tb] = slot_ss(t).ple_hist;
+                        for (int t = tb; t < te; ++t) histories[t - tb] = private6(slot_ss(t).ple_hist);
                         native_ple_postops_slot_batch(xn_ + (size_t) tb * HC * N, Rt(tb), z_ + (size_t) tb * N,
                                                       histories, ss.ple.w, qn, gated, pgate, n,
                                                       keep_rows ? nullptr : hist_snap_ + (size_t) tb * HS, cs);
                     } else
 #endif
-                        native_ple_postops_batch_snap(xn_ + (size_t) tb * HC * N, Rt(tb), z_ + (size_t) tb * N, ss.ple.hist,
+                        native_ple_postops_batch_snap(xn_ + (size_t) tb * HC * N, Rt(tb), z_ + (size_t) tb * N, private6(ss.ple.hist),
                                                       ss.ple.w, qn, gated, pgate, n, hist_snap_ + (size_t) tb * HS, cs);
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE (window): ") + e.what();
@@ -2140,17 +2416,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
             } else
             for (int t = tb; t < te; ++t) {
-                if (batched) { pw.pre_key = ple_key_ + (size_t) t * NG_HC_DIM; pw.pre_value = ple_val_ + t * N; }
-                if (!multi_write) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
+                if (batched || ple_o7) { pw.pre_key = ple_key_ + (size_t) t * NG_HC_DIM; pw.pre_value = ple_val_ + t * N; }
+                if (!coarse && !multi_write) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
                 PleOut po;
                 po.normalized = normalized;
                 po.result = Rt(t);
-                float* hist = batch_rec_ ? slot_ss(t).ple_hist : ss.ple.hist;   // the row's own history
+                float* hist = proposal ? hist_snap_ : batch_rec_ ? private6(slot_ss(t).ple_hist) : private6(ss.ple.hist);   // the row's own history
                 if (tree_rec_ && t > 0) {
                     copy_indexed(hist, hist_snap_, HS, d_tree_meta_ + t, HS, cs);
                 }
                 try {
-                    if (ple_batch_kv) {
+                    if (ple_batch_kv && !ple_o7) {
                         ple_block_projected(xn_ + (size_t) t * HC * N, z_ + (size_t) t * N, Rt(t), hist,
                                             ss.ple.w, po, ss.ple.scratch, cs);
                     } else {
@@ -2161,11 +2437,37 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = std::string("verify PLE: ") + e.what();
                     return false;
                 }
-                if (!keep_rows) copy_from_mapped(hist_snap_ + (size_t) t * HS, hist, HS, cs);
+                if (!proposal && !keep_rows) copy_from_mapped(hist_snap_ + (size_t) t * HS, hist, HS, cs);
             }
             pending = false;
         }
         auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
+#if defined(HARO_MIH5_CUDA)
+            if (ofq2 && (wd[half]->fitq2_proj || wu[half]->fitq2_proj || wi[half]->fitq2_proj)) {
+                if (apply) {
+                    if (dec_batch && n > 1) gr_write_multi(Rt(tb), bo_ + tb * N, inj_prev + tb * HC, gs, Rt(tb), n, cs);
+                    else for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj_prev + t * HC, gs, Rt(t), cs);
+                }
+                if (!ofq2->hc(wn[half], wd[half], wu[half], wi[half], Rt(tb), EPS, xn_ + (size_t) tb * HC * N,
+                              lo_ + (size_t) tb * g.hc_lr, inj_out + (size_t) tb * HC, mixed_ + (size_t) tb * N,
+                              (unsigned) n, m_plan_err_, cs)) {
+                    throw std::runtime_error("FITQ2 ordinary HC mixer failed");
+                }
+                return false;
+            }
+            if (o7 && (wd[half]->ordinary7 || wu[half]->ordinary7 || wi[half]->ordinary7)) {
+                if (apply) {
+                    if (dec_batch && n > 1) gr_write_multi(Rt(tb), bo_ + tb * N, inj_prev + tb * HC, gs, Rt(tb), n, cs);
+                    else for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj_prev + t * HC, gs, Rt(t), cs);
+                }
+                if (!o7->hc(wn[half], wd[half], wu[half], wi[half], Rt(tb), EPS, xn_ + (size_t) tb * HC * N,
+                            lo_ + (size_t) tb * g.hc_lr, inj_out + (size_t) tb * HC, mixed_ + (size_t) tb * N,
+                            (unsigned) n, m_plan_err_, cs)) {
+                    throw std::runtime_error("MIH7 ordinary HC mixer failed");
+                }
+                return false;
+            }
+#endif
             haro::dispatch::notef("hc read: weights Q8_0 copies=%ld (0 = bf16 rows), half=%ld, qfuse=%ld", (long) (wd[half]->hc_q8 != nullptr), (long) half, (long) (qcnt_ != nullptr));
             FusedGrArgs fa[kFusedGrWideT];
             for (int t = tb; t < te; ++t) {
@@ -2201,7 +2503,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         stamp(l, 1, grp);
         float* xm = mixed_ + tb * N;
 #if defined(HARO_HAVE_DFLASH2)
-        if (tap_on_ && tap_block_input_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
+        if (!proposal && tap_on_ && tap_block_input_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
             const int64_t nt = (int64_t) tap_layers_.size();
             haro::kernels::df2_tap_rows(xm, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
                                           nt * N, N, 1, n, cs);
@@ -2229,6 +2531,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             il_ready = false;
         };
         auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out) {
+#if defined(HARO_MIH5_CUDA)
+            if (w->fitq2_proj) {
+                if (!last_xm || last_xm_in != n_in || !w->fitq2_proj->run(last_xm, out, (unsigned) n, cs))
+                    throw std::runtime_error("FITQ2 ordinary projection failed");
+                return;
+            }
+            if (w->ordinary7) {
+                if (!last_xm || last_xm_in != n_in || !w->ordinary7->run(last_xm, out, (unsigned) n, m_plan_err_, cs))
+                    throw std::runtime_error("MIH7 ordinary projection failed");
+                return;
+            }
+#endif
             if (haro::kernels::r106::dense_fp8_24_active() && last_xm != nullptr && last_xm_in == n_in &&
                 haro::kernels::r106::dense_fp8_24_try_launch(w->native_data, last_xm, out, n, n_out, n_in, cs)) {
                 return;
@@ -2256,14 +2570,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     !native_of(wout, v.name("ssm_out.weight"), err))
                     return false;
                 const int64_t gi = gdn_idx[(size_t) l];
-                float* state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
+                float* state = private6(ss.gdn_state) + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
                 float* conv = state + gdn_state_s_u32(g);
                 float* qkv = qkv_L_ + (size_t) gi * MT * C;
                 float* hb = h_L_ + (size_t) gi * MT * C;
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
                 float* beta = beta_L_ + (size_t) gi * MT * HV;
-                const bool use_mk = (haro_gdn_state_fmt() == 0) && g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
-                                    next_ == nullptr && !br && !sidem && !side_proj && !batch_rec_ && !self_commit &&
+                const bool use_mk = !o7 && !ofq2 && !proposal && (haro_gdn_state_fmt() == 0) && g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
+                                    next_ == nullptr && !br && !sidem && !side_proj && !batch_rec_ && !tree_rec_ && !self_commit &&
                                     tb == 0 && n >= 1 && n <= fused_max_n && wqkv->native_type == 8 && wg->native_type == 8 &&
                                     wout->native_type == 8;
                 if (use_mk) {
@@ -2292,7 +2606,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!q8_attn) quant_in(xm, (int) N);
                 bool gdn_stacked = false;
 #if !defined(HARO_GPU_METAL) && !defined(HARO_USE_HIP)
-                if (dense_stack_on() && n >= 9 && n <= 48 && wqkv->native_type == wg->native_type &&
+                if (!o7 && !ofq2 && !(wqkv->native_type==8 && haro::v095::q8_on()) && dense_stack_on() && n >= 9 && n <= 48 && wqkv->native_type == wg->native_type &&
                     dense_i8_tc_type_ok(wqkv->native_type) && dense_i8_tc_decode_enabled() &&
                     !(wqkv->native_type == 8 && (native_q8_is_packed(wqkv->native_data) || native_q8_is_packed(wg->native_data)))) {
                     const DenseI8TcStackTarget targets[] = {
@@ -2335,18 +2649,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!side_proj && !gdn_stacked) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
                 stamp(l, 2, grp);
 #if !defined(HARO_GPU_METAL) && !defined(HARO_USE_HIP)
-                if (batch_rec_ && g_batch_gdn_groups && te - tb <= haro::kernels::kVerifyMaxT) {
-                    haro::kernels::GdnConvGroups cg;
-                    for (int t = tb; t < te;) {
-                        const int first = t;
-                        while (t < te && brow_[t] == brow_[first]) ++t;
-                        SessionState& sx = slot_ss(first);
-                        cg.conv[cg.n] = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats +
-                                        gdn_state_s_u32(g);
-                        cg.first[cg.n] = first;
-                        cg.ntok[cg.n++] = t - first;
+                if (batch_rec_ && (g_batch_gdn_groups || ri549_tile_ || ri549_6_) && te - tb <= haro::kernels::kVerifyMaxT) {
+                    for (int t=tb;t<te;) {
+                        haro::kernels::GdnConvGroups cg;
+                        while (t < te && cg.n < haro::kernels::kGdnStrip) {
+                            const int first = t;
+                            while (t < te && brow_[t] == brow_[first]) ++t;
+                            SessionState& sx = slot_ss(first);
+                            cg.conv[cg.n] = private6(sx.gdn_state) + (size_t) (gi - sx.gdn_ord0) * gdn_floats +
+                                            gdn_state_s_u32(g);
+                            cg.first[cg.n] = first;
+                            cg.ntok[cg.n++] = t - first;
+                        }
+                        gdn_conv_l2_groups(cg, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, keep_rows, cs);
                     }
-                    gdn_conv_l2_groups(cg, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, keep_rows, cs);
                 } else
 #endif
                 if (batch_rec_) {   // contiguous rows may be proposals for the same slot
@@ -2354,7 +2670,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
-                        const float* cx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats +
+                        const float* cx = private6(sx.gdn_state) + (size_t) (gi - sx.gdn_ord0) * gdn_floats +
                                           gdn_state_s_u32(g);
                         gdn_conv_l2_multi(cx, qkv + (size_t) first * C, (const float*) wc->data,
                                           hb + (size_t) first * C, (int) C, (int) (2 * HK), EPS, t - first, cs, 0,
@@ -2377,10 +2693,44 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     join(0);
                     if (!gdn_stacked) join(1);
                 } else {
-                if ((!fuse_ab || tree_rec_) && !sidem)   // the gates: the HIP fused conv kernel (143-amdk) or the side mixer's branch, else here
-                gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
-                             (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
-                             n, cs);
+                if ((!fuse_ab || tree_rec_) && !sidem) {   // the gates: the HIP fused conv kernel (143-amdk) or the side mixer's branch, else here
+#if defined(HARO_MIH5_CUDA)
+                    if (wa->fitq2_proj || wb->fitq2_proj) {
+                        auto run_ab = [&](const WeightRef* w, float* y) {
+                            if (w->fitq2_proj) {
+                                if (!w->fitq2_proj->run(xm, y, (unsigned) n, cs))
+                                    throw std::runtime_error("FITQ2 ordinary GDN gate projection failed");
+                                return;
+                            }
+                            bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) w->data, y, HV, N, HV, n, cs);
+                        };
+                        run_ab(wa, gate + (size_t) tb * HV);
+                        run_ab(wb, beta + (size_t) tb * HV);
+                        if (haro::kernels::mih7::gates(gate + (size_t) tb * HV, beta + (size_t) tb * HV,
+                                                       (const float*) wdt->data, (const float*) wsa->data,
+                                                       (unsigned) n, m_plan_err_, cs))
+                            throw std::runtime_error("FITQ2 ordinary GDN gate activation failed");
+                    } else if (wa->ordinary7 || wb->ordinary7) {
+                        auto run_ab = [&](const WeightRef* w, float* y) {
+                            if (w->ordinary7) {
+                                if (!w->ordinary7->run(xm, y, (unsigned) n, m_plan_err_, cs))
+                                    throw std::runtime_error("MIH7 ordinary GDN gate projection failed");
+                                return;
+                            }
+                            bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) w->data, y, HV, N, HV, n, cs);
+                        };
+                        run_ab(wa, gate + (size_t) tb * HV);
+                        run_ab(wb, beta + (size_t) tb * HV);
+                        if (haro::kernels::mih7::gates(gate + (size_t) tb * HV, beta + (size_t) tb * HV,
+                                                       (const float*) wdt->data, (const float*) wsa->data,
+                                                       (unsigned) n, m_plan_err_, cs))
+                            throw std::runtime_error("MIH7 ordinary GDN gate activation failed");
+                    } else
+#endif
+                    gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                                 (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
+                                 n, cs);
+                }
                 stamp(l, 4, grp);
                 if (!side_proj && !gdn_stacked) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                 stamp(l, 5, grp);
@@ -2394,36 +2744,30 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 }
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
-                // GdnGroups holds up to 8 independent slot groups (e.g. B=4 at S=16 only has 4 groups!).
-                int gdn_ng_cnt = 0;
-                if (batch_rec_ && g_batch_gdn_groups) {
-                    for (int t = tb; t < te;) {
-                        const int first = t;
-                        while (t < te && brow_[t] == brow_[first]) ++t;
-                        ++gdn_ng_cnt;
+                // Independent groups may span more than one by-value strip.
+                if (batch_rec_ && (g_batch_gdn_groups || ri549_tile_ || ri549_6_) && tb<te && te<=haro::kernels::kVerifyMaxT) {
+                    for (int t=tb;t<te;) {
+                        haro::kernels::GdnGroups gg;
+                        while (t < te && gg.n < haro::kernels::kGdnStrip) {
+                            const int first = t;
+                            while (t < te && brow_[t] == brow_[first]) ++t;
+                            SessionState& sx = slot_ss(first);
+                            gg.state[gg.n] = private6(sx.gdn_state) + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
+                            gg.first[gg.n] = first;
+                            gg.ntok[gg.n] = t - first;
+                            gg.keep[gg.n] = keep_rows ? one_ : nullptr;   // HARO_BATCH_SELF_COMMIT: the window keeps its one-row groups itself
+                            ++gg.n;
+                        }
+                        haro::kernels::gdn_step_norm_groups(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
+                                                              y_, (int) HK, (int) HV, keep_rows, cs);
                     }
-                }
-                if (batch_rec_ && g_batch_gdn_groups && gdn_ng_cnt > 0 && gdn_ng_cnt <= 48) {
-                    haro::kernels::GdnGroups gg;
-                    for (int t = tb; t < te;) {
-                        const int first = t;
-                        while (t < te && brow_[t] == brow_[first]) ++t;
-                        SessionState& sx = slot_ss(first);
-                        gg.state[gg.n] = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
-                        gg.first[gg.n] = first;
-                        gg.ntok[gg.n] = t - first;
-                        gg.keep[gg.n] = keep_rows ? one_ : nullptr;   // HARO_BATCH_SELF_COMMIT: the window keeps its one-row groups itself
-                        ++gg.n;
-                    }
-                    haro::kernels::gdn_step_norm_groups(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
-                                                          y_, (int) HK, (int) HV, keep_rows, cs);
                 } else
                 if (batch_rec_) {   // each slot's recurrence over its own proposed-token group
                     for (int t = tb; t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
-                        float* stx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
+                        float* stx = private6(sx.gdn_state) + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
                         gdn_step_norm_multi(stx, hb + (size_t) first * C, (int) C, gate + (size_t) first * HV,
                                             beta + (size_t) first * HV, z_ + (size_t) first * ZV,
                                             (const float*) wnm->data, EPS, y_ + (size_t) first * ZV,
@@ -2431,14 +2775,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 } else if (tree_rec_) {
                     gdn_step_norm_tree(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                       (int) HV, te, d_tree_meta_, cs, g_qfuse() ? (void*) xq_ : nullptr);
+                                       (int) HV, te, d_tree_meta_, cs, g_qfuse() ? (void*) xq_ : nullptr,fork_snapshot_);
                 } else
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                     (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
                 stamp(l, 6, grp);
                 // HARO_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
                 // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
-                if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                if (!g_qfuse() || batch_rec_ || o7) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
                 }
@@ -2501,7 +2845,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool qbr = br && qb && !lsa_any;
                 bool qsa_stacked = false;
 #if !defined(HARO_GPU_METAL) && !defined(HARO_USE_HIP)
-                if (dense_stack_on() && !qbr && n >= 9 && n <= 48 && wq->native_type == wk->native_type &&
+                if (!o7 && !ofq2 && !(wq->native_type==8 && haro::v095::q8_on()) && dense_stack_on() && !qbr && n >= 9 && n <= 48 && wq->native_type == wk->native_type &&
                     wq->native_type == wv->native_type && dense_i8_tc_type_ok(wq->native_type) && dense_i8_tc_decode_enabled() &&
                     !(wq->native_type == 8 && (native_q8_is_packed(wq->native_data) || native_q8_is_packed(wk->native_data) || native_q8_is_packed(wv->native_data)))) {
                     const DenseI8TcStackTarget targets[] = {
@@ -2546,6 +2890,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 };
                 auto idx_key = [&](cudaStream_t ns) {
                     if (lsa_any) return;
+#if defined(HARO_MIH5_CUDA)
+                    if (wik->fitq2_proj) {
+                        if (!wik->fitq2_proj->run(mixed_ + tb * N, idx_raw + tb * ID, (unsigned) n, ns))
+                            throw std::runtime_error("FITQ2 ordinary indexer.k_proj failed");
+                        return;
+                    }
+                    if (wik->ordinary7) {
+                        if (!wik->ordinary7->run(mixed_ + tb * N, idx_raw + tb * ID, (unsigned) n, m_plan_err_, ns))
+                            throw std::runtime_error("MIH7 ordinary indexer.k_proj failed");
+                        return;
+                    }
+#endif
                     if (qb) bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID, ID, N, ID, n, ns);
                     else for (int t = tb; t < te; ++t)
                         bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, ns);
@@ -2556,9 +2912,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         for (int t = tb; t < te && !keep_rows; ++t)
                             if (t == tb || brow_[t] != brow_[t - 1])
                                 copy_from_mapped(tail_snap_b_ + ((size_t) brow_[t] * nQall + qi) * TS,
-                                                 slot_ss(t).qsa_states[qi].idx_tail, TS, ns);
+                                                 private6(slot_ss(t).qsa_states[qi].idx_tail), TS, ns);
                     } else
-                    if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, ns);
+                    if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, private6(st.idx_tail), TS, ns);
                 };
                 auto idx_append = [&](cudaStream_t ns) {
                     if (lsa_any) return;
@@ -2575,12 +2931,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             const auto& sx = slot_ss(first).qsa_states[qi];
                             for (int j = 0; j < groups.ng; ++j) {
                                 const auto& prev = groups.group[j].buffers;
-                                if (prev.tail == sx.idx_tail || prev.dead == sx.idx_dead || prev.pooled == sx.idx_pooled ||
-                                    prev.block_pos == sx.idx_block_pos) ok = false;
+                                if (prev.tail == private6(sx.idx_tail) || prev.dead == private6(sx.idx_dead) || prev.pooled == private6(sx.idx_pooled) ||
+                                    prev.block_pos == private6(sx.idx_block_pos)) ok = false;
                             }
                             if (!ok) break;
                             auto& g = groups.group[groups.ng++];
-                            g.buffers = {sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+                            g.buffers = {private6(sx.idx_tail), private6(sx.idx_dead), private6(sx.idx_pooled), private6(sx.idx_block_pos)};
                             g.max_cells = (sx.idx_pooled_rows >= 2 && s.idx_block > 0)
                                 ? std::min<int64_t>(sx.max_cells, (sx.idx_pooled_rows - 1) * s.idx_block)
                                 : sx.max_cells;
@@ -2596,7 +2952,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 
 #endif
                     if (dec_batch && !g_no_batch_kv && !batch_rec_) {
-                        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                        const QsaIndexerBuffers ib{private6(st.idx_tail), private6(st.idx_dead), private6(st.idx_pooled), private6(st.idx_block_pos)};
                         const int64_t idx_mc = (st.idx_pooled_rows >= 2 && s.idx_block > 0)
                             ? std::min<int64_t>(st.max_cells, (st.idx_pooled_rows - 1) * s.idx_block)
                             : st.max_cells;
@@ -2608,7 +2964,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             const int first = t;
                             t = run_end(first, te, slot_runs && !g_no_batch_kv);
                             const QsaState& sx = slot_ss(first).qsa_states[qi];
-                            const QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+                            const QsaIndexerBuffers ib{private6(sx.idx_tail), private6(sx.idx_dead), private6(sx.idx_pooled), private6(sx.idx_block_pos)};
                             const int64_t idx_mc = (sx.idx_pooled_rows >= 2 && s.idx_block > 0)
                                 ? std::min<int64_t>(sx.max_cells, (sx.idx_pooled_rows - 1) * s.idx_block)
                                 : sx.max_cells;
@@ -2624,6 +2980,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                 };
                 auto idx_query = [&](cudaStream_t ns) {
+#if defined(HARO_MIH5_CUDA)
+                    if (wiq->fitq2_proj) {
+                        if (!wiq->fitq2_proj->run(mixed_ + tb * N, qidx_ + tb * IQ * ID, (unsigned) n, ns))
+                            throw std::runtime_error("FITQ2 ordinary indexer.q_proj failed");
+                        if (qb) norm_rope_s(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, ns);
+                        else for (int t = tb; t < te; ++t) norm_rope_s(qidx_ + t * IQ * ID, wiqn, (int) IQ, (int) ID, pos_ + t * NH, ns);
+                        return;
+                    }
+                    if (wiq->ordinary7) {
+                        if (!wiq->ordinary7->run(mixed_ + tb * N, qidx_ + tb * IQ * ID, (unsigned) n, m_plan_err_, ns))
+                            throw std::runtime_error("MIH7 ordinary indexer.q_proj failed");
+                        if (qb) norm_rope_s(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, ns);
+                        else for (int t = tb; t < te; ++t) norm_rope_s(qidx_ + t * IQ * ID, wiqn, (int) IQ, (int) ID, pos_ + t * NH, ns);
+                        return;
+                    }
+#endif
                     if (qb) {
                         bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID,
                                                   N, IQ * ID, n, ns);
@@ -2647,16 +3019,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         const int ntok = t - first;
                         const QsaState& sx = slot_ss(first).qsa_states[qi];
-                        if (sg.ng >= haro::kernels::kScoreMaxGroups || ntok > 8 || !sx.idx_pooled || !sx.idx_dead) {
+                        if (sg.ng >= haro::kernels::kScoreMaxGroups || ntok > 8 || !private6(sx.idx_pooled) || !private6(sx.idx_dead)) {
                             stream_opt_ok = false;
                             break;
                         }
                         for (int prev = 0; prev < sg.ng; ++prev) {
-                            if (sg.pooled[prev] == sx.idx_pooled) { stream_opt_ok = false; break; }
+                            if (sg.pooled[prev] == private6(sx.idx_pooled)) { stream_opt_ok = false; break; }
                         }
                         if (!stream_opt_ok) break;
-                        sg.pooled[sg.ng] = sx.idx_pooled;
-                        sg.dead[sg.ng] = sx.idx_dead;
+                        sg.pooled[sg.ng] = private6(sx.idx_pooled);
+                        sg.dead[sg.ng] = private6(sx.idx_dead);
                         sg.first[sg.ng] = first - tb;
                         sg.ntok[sg.ng] = ntok;
                         ++sg.ng;
@@ -2711,7 +3083,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             }
                         } else {
                             static_assert(kStepCount == 4 && kStepWidth == 3, "unexpected branch step ABI");
-                            if (tree_rec_) haro71_steps(step_, tree_step_, d_tree_meta_, kStepCount, ns);
+                            if (tree_rec_ && !tree_mk) haro71_steps(step_, tree_step_, d_tree_meta_, kStepCount, ns);
                             const int32_t* ls_step = tree_rec_ ? tree_step_ : step_;
                             lsa_select_cells_cuda(qcur_ + tb * NH * HD, st.lsa_P, st.lsa_z_mu,
                                                   ls_step + tb * kStepCount, n, st.lsa_n_pages, cap_, s,
@@ -2743,8 +3115,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             sr.n = n_rows;
                             for (int t = tb; t < te; ++t) {
                                 const QsaState& sx = slot_ss(t).qsa_states[qi];
-                                sr.pooled[t - tb] = sx.idx_pooled;
-                                sr.dead[t - tb] = sx.idx_dead;
+                                sr.pooled[t - tb] = private6(sx.idx_pooled);
+                                sr.dead[t - tb] = private6(sx.idx_dead);
                             }
                             qsa_block_scores_rows(sr, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n_rows,
                                                   max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns);
@@ -2759,8 +3131,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 const float* dead[kQsaAttnMaxSlots];
                                 for (int i = 0; i < m; ++i) {
                                     const QsaState& sx = slot_ss(t0 + i).qsa_states[qi];
-                                    pooled[i] = sx.idx_pooled;
-                                    dead[i] = sx.idx_dead;
+                                    pooled[i] = private6(sx.idx_pooled);
+                                    dead[i] = private6(sx.idx_dead);
                                 }
                                 if (!qsa_block_scores_slots(pooled, dead, qidx_ + t0 * IQ * ID, step_ + t0 * kStepCount,
                                                             m, max_blocks_, s, scores_ + (size_t) t0 * max_blocks_, ns))
@@ -2778,7 +3150,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             t = run_end(first, te, slot_runs);
                             const int m = t - first;
                             const QsaState& sx = slot_ss(first).qsa_states[qi];
-                            qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + first * IQ * ID,
+                            qsa_block_scores(private6(sx.idx_pooled), private6(sx.idx_dead), qidx_ + first * IQ * ID,
                                              step_ + first * kStepCount, m, max_blocks_, s,
                                              scores_ + (size_t) first * max_blocks_, ns);
                             qsa_block_topk(scores_ + (size_t) first * max_blocks_, step_ + first * kStepCount, m,
@@ -2786,7 +3158,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
                         return;
                     }
-                    if (tree_rec_) haro71_steps(step_, tree_step_, d_tree_meta_, kStepCount, ns);
+                    if (tree_rec_ && !tree_mk) haro71_steps(step_, tree_step_, d_tree_meta_, kStepCount, ns);
                     const int32_t* qsa_sel_step = tree_rec_ ? tree_step_ : step_;
                     auto finish_leaf_scores = [&]() {
                         if (!tree_rec_) return;
@@ -2796,14 +3168,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         qsa_leaf_scores(tree_leaf_pool_, qidx_, qsa_sel_step, d_tree_meta_, n, max_blocks_, scores_, ns);
                     };
                     if (sel_long_) {   // HARO_SELECT_LONG: the long-context window graphs (the same ids)
-                        qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, qsa_sel_step + tb * kStepCount, n,
+                        qsa_block_scores_long(private6(st.idx_pooled), private6(st.idx_dead), qidx_ + tb * IQ * ID, qsa_sel_step + tb * kStepCount, n,
                                               max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1);
                         finish_leaf_scores();
                         qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, qsa_sel_step + tb * kStepCount, n, max_blocks_,
                                             cap_, s, sel_ + (size_t) tb * cap_, ns, -1, topk_scratch_);
                         return;
                     }
-                    qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, qsa_sel_step + tb * kStepCount, n, max_blocks_,
+                    qsa_block_scores(private6(st.idx_pooled), private6(st.idx_dead), qidx_ + tb * IQ * ID, qsa_sel_step + tb * kStepCount, n, max_blocks_,
                                      s, scores_ + (size_t) tb * max_blocks_, ns);
                     finish_leaf_scores();
                     qsa_block_topk(scores_ + (size_t) tb * max_blocks_, qsa_sel_step + tb * kStepCount, n, max_blocks_, cap_, s,
@@ -2897,6 +3269,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                 }
                 stamp(l, 8, grp);
+#if !defined(HARO_GPU_METAL) && !defined(HARO_USE_HIP)
+                haro::tree::DraftCache cache{};
+                if (proposal) {
+                    // No concurrent slot, side mixer, gather or commit. parts_ is dead
+                    // between the previous FFN combine and this layer's router.
+                    if (!draft_cache_view(st,s,cache) || cache.words(n)>MT*K*N) {
+                        err="retained draft: unsupported KV view or insufficient scratch";
+                        return false;
+                    }
+                    self_cache(cache,parts_,step_+kStepPos,n,false,cs);
+                }
+#endif
                 if (!qsa_sidem) idx_snap(cs);
                 // Batch slot runs with distinct Q8 pools share one append launch; unsupported layouts keep the old path.
                 bool appended_q8_groups = false;
@@ -2939,7 +3323,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const float* kc_b = kcur_ + tb * NKV * HD;
                     const float* vc_b = vcur_ + tb * NKV * HD;
                     if (st.splat.enabled) {
-                        haro_splat_kv_append_steps_cuda(st.splat, kc_b, vc_b, step_b, kStepCount, n, cs);
+                        haro_splat_kv_append_steps_cuda(overlay6(st.splat), kc_b, vc_b, step_b, kStepCount, n, cs);
                     } else if (st.kv_tqt > 0) {
                         if (defer_seal && st.seal_stage_k && st.seal_stage_v && st.tqt_sealed_end) {
                             kv_stage_tqt_steps(st.seal_stage_k, st.seal_stage_v, step_b, kStepCount, n, kc_b, vc_b, s, cs);
@@ -3083,7 +3467,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const float* kc = kcur_ + first * NKV * HD;
                     const float* vc = vcur_ + first * NKV * HD;
                     if (st.splat.enabled) {
-                        haro_splat_kv_append_steps_cuda(st.splat, kc, vc, step_t, kStepCount, m, cs);
+                        haro_splat_kv_append_steps_cuda(overlay6(st.splat), kc, vc, step_t, kStepCount, m, cs);
                     } else if (st.kv_tqt > 0) {
                         if (defer_seal && st.seal_stage_k && st.seal_stage_v && st.tqt_sealed_end) {
                             kv_stage_tqt_steps(st.seal_stage_k, st.seal_stage_v, step_t, kStepCount, m, kc, vc, s, cs);
@@ -3237,8 +3621,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             QsaAttnSlotPools px;
                             for (int i = 0; i < m; ++i) {
                                 const QsaState& sx = slot_ss(t0 + i).qsa_states[qi];
-                                pooled[i] = sx.idx_pooled;
-                                dead[i] = sx.idx_dead;
+                                pooled[i] = private6(sx.idx_pooled);
+                                dead[i] = private6(sx.idx_dead);
                                 px.p[i] = qsa_attn_pools(sx);
                             }
                             // a launcher that would not run the per-row call's kernel launches nothing: per-row calls
@@ -3320,7 +3704,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                           scores_ + (size_t) first * max_blocks_, max_blocks_,
                                                           sx.lsa_b1_codes, sx.lsa_b1_norms);
                                 } else {
-                                    qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + first * IQ * ID, step_ + first * kStepCount, m,
+                                    qsa_block_scores(private6(sx.idx_pooled), private6(sx.idx_dead), qidx_ + first * IQ * ID, step_ + first * kStepCount, m,
                                                      max_blocks_, s, scores_ + (size_t) first * max_blocks_, cs);
                                     qsa_block_topk(scores_ + (size_t) first * max_blocks_, step_ + first * kStepCount, m, max_blocks_,
                                                    cap_, s, sel_ + (size_t) first * cap_, cs);
@@ -3456,7 +3840,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         // CoW windows; HARO_CROSS_STREAM_COALESCE runs ONLY as fallback when casc == 0.
                         int casc = 0;
 #ifdef HARO_R7F_CUDA
-                        if (splat_any && tc_cow_ && batch_rec_ && !tree_rec_ && m_cow_shared_end_ &&
+                        if (!splat6_ && splat_any && tc_cow_ && batch_rec_ && !tree_rec_ && m_cow_shared_end_ &&
                             batch_cow_shared_end_ >= 256 && te - tb >= 2) {
                             const int end = splat_cow_limit(brow_, T);
                             decision.certified=end;
@@ -3487,7 +3871,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         }
 #endif
                         bool cascade_uncertified = false;
-                        if (casc == 0 && haro::kernels::haro_splat_kv_cow_on() && batch_cow_shared_end_ >= 4096 &&
+                        if (casc == 0 && haro::kernels::haro_splat_kv_cow_on() && !splat6_ && batch_cow_shared_end_ >= 4096 &&
                             slot_runs && !tree_rec_ && haro::kernels::haro_splat_kv_cascade_window_on()) {
                             haro::kernels::HaroSplatKvCascRun cr[48];
                             int ncr = 0;
@@ -3522,7 +3906,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             }
                         }
                         bool did_coalesce = false;
-                        if (casc == 0 && !cascade_uncertified && haro::kernels::haro_cross_stream_coalesce_on()) {
+                        if (!splat6_ && casc == 0 && !cascade_uncertified && haro::kernels::haro_cross_stream_coalesce_on()) {
                             haro::kernels::HaroSplatCoalesceRun cruns[haro::kernels::kSplatCoalesceMaxStreams];
                             int n_cruns = 0;
                             int tot_crows = 0;
@@ -3569,7 +3953,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         // v13-r7e fix: haro_coda uses one process-global singleton; never fork concurrent
                         // splat_lane_s_ streams while Coda cache is active (avoids cross-slot KV race).
                         const bool coda_active = haro::kernels::haro_splat_kv_coda_cache_active();
-                        const bool lanes = (n_splat_runs >= 2) && (splat_lane_n_ >= 2) && !coda_active;
+                        const bool lanes = !splat6_ && (n_splat_runs >= 2) && (splat_lane_n_ >= 2) && !coda_active;
                         const bool p97_ready = lanes && (slots_.size() == 2) && (qi < 10) &&
                                                haro::kernels::haro_p97_start((int) qi, slots_[0]->qsa_states[slots_[0]->qsa_ord0 + qi].splat,
                                                                              slots_[1]->qsa_states[slots_[1]->qsa_ord0 + qi].splat, cs);
@@ -3606,7 +3990,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 }
                                 lane = (lane + 1) % std::max(1, splat_lane_n_);   // (F6): the allocated lanes
                             } else if (sx.splat.enabled) {
-                                haro_splat_kv_attn_decode_cuda(sx.splat, qcur_ + first * NH * HD,
+                                haro_splat_kv_attn_decode_cuda(overlay6(sx.splat), qcur_ + first * NH * HD,
                                                                step_ + first * kStepCount, kStepCount, m,
                                                                tree_rec_ ? d_tree_meta_ : nullptr, s,
                                                                attn_scratch_ + (size_t) first * attn_scratch_floats_,
@@ -3636,7 +4020,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     if (qbr) join(0);
                     stamp(l, 12, grp);
-                    haro_splat_kv_attn_decode_cuda(st.splat, qcur_ + tb * NH * HD,
+                    haro_splat_kv_attn_decode_cuda(overlay6(st.splat), qcur_ + tb * NH * HD,
                                                    step_ + tb * kStepCount, kStepCount, n,
                                                    tree_rec_ ? d_tree_meta_ : nullptr, s,
                                                    attn_scratch_ + (size_t) tb * attn_scratch_floats_,
@@ -3674,6 +4058,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 }
                 stamp(l, 13, grp);
+#if !defined(HARO_GPU_METAL) && !defined(HARO_USE_HIP)
+                if (proposal) self_cache(cache,parts_,step_+kStepPos,n,true,cs);
+#endif
                 if (st.kv_tqt > 0) tqt_rot128_inv_cuda(attn_ + tb * NH * HD, attn_ + tb * NH * HD, (int64_t) n * NH, cs);
                 else if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
                 if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
@@ -3706,24 +4093,44 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const char* e = std::getenv("HARO_SH_FORK_LATE");
             return !e || e[0] != '0';
         }();
-        const bool sh_fork = sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
+        const bool sh_fork = !o7 && !ofq2 && !proposal && sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
         const bool sh_fork_late = sh_fork && sh_fork_late_env && !ar_on();
         cudaStream_t sh_stream = sh_fork ? sh_cs_ : cs;
         if (sh_fork && !sh_fork_late) {
             note_prio_fork(cs);
-            cudaEventRecord(ev_fork_, cs);
-            cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
+            const auto recorded=cudaEventRecord(ev_fork_,cs);
+            const auto waited=cudaStreamWaitEvent(sh_cs_,ev_fork_,0);
+            if(mih6_generation_ && (recorded!=cudaSuccess || waited!=cudaSuccess)) {
+                err="MIH6 shared input fence";return false;
+            }
         }
         // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
         // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (HARO_DEC_BATCH=0: old)
         const WeightRef* w_router = v.get("ffn_gate_inp.weight");
         // S26 HARO_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
-        const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+        const WeightRef* w_sgi = (o7 == nullptr && ofq2 == nullptr && lfuse_on(n) && g_lfuse_gate()) ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
         bool sg_ready = false;
         bool plan_fused = false;
-        if (dec_batch && n >= 1 && w_router != nullptr && native_router_enabled() && native_router_topk_supported((int) NE, (int) K)) {
+        if (coarse) {
+            // The shared branch below runs with its own sigmoid gate.
+        } else if (proposal) {
+            // No target hit counters, publication or top-eight plan for a draft.
+            // The logits remain live until the single-expert selection in post.
+            if (!w_router || !w_router->data) { err="retained draft: missing router"; return false; }
+            bf16_gemv_fp32_mmvf_multi(xm,N,(const uint16_t*)w_router->data,logits_,NE,N,NE,n,cs);
+        } else if (dec_batch && n >= 1 && w_router != nullptr && native_router_enabled() && native_router_topk_supported((int) NE, (int) K)) {
             try {
+#if defined(HARO_MIH5_CUDA)
+                if (w_router->fitq2_proj) {
+                    if (!w_router->fitq2_proj->run(mixed_ + tb * N, logits_ + tb * NE, (unsigned) n, cs))
+                        throw std::runtime_error("FITQ2 ordinary router projection failed");
+                } else if (w_router->ordinary7) {
+                    if (!w_router->ordinary7->run(mixed_ + tb * N, logits_ + tb * NE, (unsigned) n, m_plan_err_, cs))
+                        throw std::runtime_error("MIH7 ordinary router projection failed");
+                } else
+#endif
+                {
                 if (w_sgi != nullptr)
                     sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
                                                              logits_ + tb * NE, NE, N, NE, n,
@@ -3731,9 +4138,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
+                }
                 if (lora_rt_ != nullptr)
                     lora_rt_->apply_router_bias((int) l, logits_ + tb * NE, n, (int) NE, cs);
-                if (ar_on() && NE == 256 && K == 8 && n <= fused_max_n && !rs_on_ && hits_.d_res != nullptr) {
+                if (ar_on() && NE == 256 && K == 8 && n <= fused_max_n && !rs_on_ && hits_.d_res != nullptr &&
+                    !(mih_ && mih_->is_fitq2())) {
                     if (haro_moe_topp_is_enabled() != 0 && haro_moe_topp_get_thresh() < 1.0f) {
                         route_and_plan_256x8_topp(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
                                                   hits_.d_res + l * g.n_expert, hits_.cache_base, slot_off_d_,
@@ -3766,98 +4175,100 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
         }
-        stamp(l, 33, grp);   // the routing (projection + top-k) done; what follows in 17 is the plan / doorbell
-        haro::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10), (long) sg_ready, (long) (g_route_prior() > 0.0f));
-        // HARO_ROUTE_PRIOR=lambda (changes the output): the top-10 picked again with a logit bonus for the resident
-        // experts; the weights stay the router's (route_prior.cu).  g_route_prior() above: off unless HARO_ROUTE_PRIOR is set
-        // (measured on an RTX 3060 12 GB at 2.0: story +37.6%, code +35.2%; on an RTX PRO 5000 72 GB -1.9% / -0.5%, on 2x RTX A4000
-        // -4.2% / +11.0%, so it only helps a card that streams most experts).
-        const float route_prior = g_route_prior();
-        if (route_prior > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr)
-            route_prior_top10(logits_ + tb * NE, hits_.d_res + l * g.n_expert, route_prior, ids_ + tb * K, w_ + tb * K, n, cs);
-        if (route_resident_cfg().margin > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr) {
-            // HARO_ROUTE_RESIDENT: after the router, before the plan/doorbell read ids_/w_ (opt-in, changes the output)
-            try {
-                native_route_resident(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n,
-                                      route_resident_cfg().margin, route_resident_cfg().lo, route_resident_cfg().hi,
-                                      rr_stats_ != nullptr ? rr_stats_ + (n <= 8 ? 4 : 0) : nullptr, cs);
-            } catch (const std::exception& e) { err = "verify route-resident: " + std::string(e.what()); return false; }
-        }
-        if (rs_on_ && G == 1 && n <= 16 && T <= 16)
-            haro::kernels::route_marginal_stats(ids_ + tb * K, n, (int) K, rs_dev_ + ((size_t) T * (size_t) g.n_layers + (size_t) l) * 16, cs);
-        if (ehits_dev_ != nullptr && !mih_base_only_) {
-            (void) haro::kernels::mih::mih_accumulate_expert_hits_cuda(
-                ids_ + tb * K, n * (int) K, (int) g.n_expert,
-                ehits_dev_ + (size_t) l * (size_t) g.n_expert, cs);
-        }
-        if (partb_state_ != nullptr && mih_ != nullptr && mih_->active() && !mih_base_only_) {
-            const int32_t cidx = mih_->cold_layer_index(static_cast<uint32_t>(l));
-            if (cidx >= 0) {
-                haro_partb_record_cold_ids(partb_state_, cidx, tb, n, static_cast<int>(K), ids_ + tb * K, cs);
+        if (!proposal) {
+            stamp(l, 33, grp);   // the routing (projection + top-k) done; what follows in 17 is the plan / doorbell
+            haro::dispatch::notef("router layer: batched native router=%ld, shared-expert gate in the router launch=%ld, route_prior=%ld", (long) (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10), (long) sg_ready, (long) (g_route_prior() > 0.0f));
+            // HARO_ROUTE_PRIOR=lambda (changes the output): the top-10 picked again with a logit bonus for the resident
+            // experts; the weights stay the router's (route_prior.cu).  g_route_prior() above: off unless HARO_ROUTE_PRIOR is set
+            // (measured on an RTX 3060 12 GB at 2.0: story +37.6%, code +35.2%; on an RTX PRO 5000 72 GB -1.9% / -0.5%, on 2x RTX A4000
+            // -4.2% / +11.0%, so it only helps a card that streams most experts).
+            const float route_prior = g_route_prior();
+            if (route_prior > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr)
+                route_prior_top10(logits_ + tb * NE, hits_.d_res + l * g.n_expert, route_prior, ids_ + tb * K, w_ + tb * K, n, cs);
+            if (route_resident_cfg().margin > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr) {
+                // HARO_ROUTE_RESIDENT: after the router, before the plan/doorbell read ids_/w_ (opt-in, changes the output)
+                try {
+                    native_route_resident(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n,
+                                          route_resident_cfg().margin, route_resident_cfg().lo, route_resident_cfg().hi,
+                                          rr_stats_ != nullptr ? rr_stats_ + (n <= 8 ? 4 : 0) : nullptr, cs);
+                } catch (const std::exception& e) { err = "verify route-resident: " + std::string(e.what()); return false; }
             }
-        }
-        if (tail_renorm_env && !ar_on() && !batch_rec_ && remote_opt_ == nullptr && hits_.d_res != nullptr &&
-            haro::core::tail_skip_rank() > 0) {
-            route_tail_renorm(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,
-                              haro::core::tail_skip_rank(), cs);
-        }
-        const bool topp_prune_active = (haro_moe_topp_is_enabled() != 0 && haro_moe_topp_get_thresh() < 1.0f && K == 8);
-        if (ar_on()) {
-            if (!plan_fused) {
-                if (topp_prune_active)
-                    resident_plan_topp(ids_ + tb * K, w_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert,
-                                       (int) g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                                       plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
-                                       nullptr, 0, cs, m_plan_err_, false, haro_moe_topp_plan_stats_dev_ptr());
-                else
-                    resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
-                                  hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                                  plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
+            if (rs_on_ && G == 1 && n <= 16 && T <= 16)
+                haro::kernels::route_marginal_stats(ids_ + tb * K, n, (int) K, rs_dev_ + ((size_t) T * (size_t) g.n_layers + (size_t) l) * 16, cs);
+            if (ehits_dev_ != nullptr && !mih_base_only_) {
+                (void) haro::kernels::mih::mih_accumulate_expert_hits_cuda(
+                    ids_ + tb * K, n * (int) K, (int) g.n_expert,
+                    ehits_dev_ + (size_t) l * (size_t) g.n_expert, cs);
             }
-        } else {
-            if (dev_hits) {
-                if (topp_prune_active)
-                    resident_plan_topp(ids_ + tb * K, w_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert,
-                                       (int) g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                                       plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
-                                       nullptr, 0, cs, nullptr, true, haro_moe_topp_plan_stats_dev_ptr());
-                else
-                    resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
-                                       hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                                       plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
-            } else if (device_plan_) {   // E-6: every routed expert resident: this group's plan without the host
-                if (topp_prune_active)
-                    resident_plan_topp(ids_ + tb * K, w_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert,
-                                       (int) g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                                       plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
-                                       skip_ + grp, (uint32_t) ((l - lb_) * G + grp + 1), cs, nullptr,
-                                       peer_autonomous_, haro_moe_topp_plan_stats_dev_ptr());
-                else
-                    resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
-                                  hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                                  plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
-                                  (uint32_t) ((l - lb_) * G + grp + 1), cs, nullptr, peer_autonomous_);
+            if (partb_state_ != nullptr && mih_ != nullptr && mih_->active() && !mih_base_only_) {
+                const int32_t cidx = mih_->cold_layer_index(static_cast<uint32_t>(l));
+                if (cidx >= 0) {
+                    haro_partb_record_cold_ids(partb_state_, cidx, tb, n, static_cast<int>(K), ids_ + tb * K, cs);
+                }
             }
+            if (tail_renorm_env && !ar_on() && !batch_rec_ && remote_opt_ == nullptr && hits_.d_res != nullptr &&
+                haro::core::tail_skip_rank() > 0) {
+                route_tail_renorm(ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n, (int) K, (int) g.n_expert,
+                                  haro::core::tail_skip_rank(), cs);
+            }
+            const bool topp_prune_active = (haro_moe_topp_is_enabled() != 0 && haro_moe_topp_get_thresh() < 1.0f && K == 8);
+            if (ar_on()) {
+                if (!plan_fused && !mih6_generation_) {
+                    if (topp_prune_active)
+                        resident_plan_topp(ids_ + tb * K, w_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert,
+                                           (int) g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
+                                           nullptr, 0, cs, m_plan_err_, false, haro_moe_topp_plan_stats_dev_ptr());
+                    else
+                        resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                                      hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                      plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, nullptr, 0, cs, m_plan_err_);
+                }
+            } else {
+                if (dev_hits) {
+                    if (topp_prune_active)
+                        resident_plan_topp(ids_ + tb * K, w_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert,
+                                           (int) g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
+                                           nullptr, 0, cs, nullptr, true, haro_moe_topp_plan_stats_dev_ptr());
+                    else
+                        resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
+                } else if (device_plan_) {   // E-6: every routed expert resident: this group's plan without the host
+                    if (topp_prune_active)
+                        resident_plan_topp(ids_ + tb * K, w_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert,
+                                           (int) g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K,
+                                           skip_ + grp, (uint32_t) ((l - lb_) * G + grp + 1), cs, nullptr,
+                                           peer_autonomous_, haro_moe_topp_plan_stats_dev_ptr());
+                    else
+                        resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
+                                      hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                      plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
+                                      (uint32_t) ((l - lb_) * G + grp + 1), cs, nullptr, peer_autonomous_);
+                }
 #if defined(HARO_USE_HIP)
-            if (g_doorbell_store)   // #649 A/B: the step's ring stored, not incremented over PCIe
-                doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
-                                       m_ids_ + tb * K, m_w_ + tb * K, m_seq_, (uint32_t) ((l - lb_) * G + grp + 1), cs);
-            else
+                if (g_doorbell_store)   // #649 A/B: the step's ring stored, not incremented over PCIe
+                    doorbell_publish_value(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
+                                           m_ids_ + tb * K, m_w_ + tb * K, m_seq_, (uint32_t) ((l - lb_) * G + grp + 1), cs);
+                else
 #endif
-            // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
-            // whatever the device's residency table says (pipelined windows)
-            if (remote_opt_ || always_publish_)
-                doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
-                                 m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
-            else {
-                const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
-                doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
-                                     m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
-            }
-            if (sh_fork_late) {
-                note_prio_fork(cs);
-                cudaEventRecord(ev_fork_, cs);
-                cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
+                // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
+                // whatever the device's residency table says (pipelined windows)
+                if (remote_opt_ || always_publish_)
+                    doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
+                                     m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
+                else {
+                    const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
+                    doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
+                                         m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
+                }
+                if (sh_fork_late) {
+                    note_prio_fork(cs);
+                    cudaEventRecord(ev_fork_, cs);
+                    cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
+                }
             }
         }
         stamp(l, 17, grp);
@@ -3886,27 +4297,74 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
             }
             try {
+#if defined(HARO_MIH5_CUDA)
+                if (wsg->fitq2_proj || wsu->fitq2_proj || wsd->fitq2_proj) {
+                    auto run_sh = [&](const WeightRef* w, const float* x, float* y, int n_in, int n_out) {
+                        if (w->fitq2_proj) {
+                            if (!w->fitq2_proj->run(x, y, (unsigned) n, cs))
+                                throw std::runtime_error("FITQ2 ordinary shared expert projection failed");
+                            return;
+                        }
+                        native_quantize_q8_1(x, xq_, n_in, n, cs);
+                        native_mmvq(w->native_type, w->native_data, xq_, y, n_in, n_out, n, cs);
+                    };
+                    run_sh(wsg, xm, sh_gate_ + (size_t) tb * g.n_ff, (int) N, (int) g.n_ff);
+                    run_sh(wsu, xm, sh_up_ + (size_t) tb * g.n_ff, (int) N, (int) g.n_ff);
+                    if (haro::kernels::mih7::activate(sh_gate_ + (size_t) tb * g.n_ff, sh_up_ + (size_t) tb * g.n_ff,
+                                                      (unsigned) n, m_plan_err_, cs))
+                        throw std::runtime_error("FITQ2 ordinary shared expert SwiGLU failed");
+                    run_sh(wsd, sh_gate_ + (size_t) tb * g.n_ff, shared_ + tb * N, (int) g.n_ff, (int) N);
+                    if (!sg_ready)
+                        bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wgi->data, sh_g_ + tb, 1, N, 1, n, cs);
+                    sg_gated_[grp] = true;
+                } else if (wsg->ordinary7 || wsu->ordinary7 || wsd->ordinary7) {
+                    auto run_sh = [&](const WeightRef* w, const float* x, float* y, int n_in, int n_out) {
+                        if (w->ordinary7) {
+                            if (!w->ordinary7->run(x, y, (unsigned) n, m_plan_err_, cs))
+                                throw std::runtime_error("MIH7 ordinary shared expert projection failed");
+                            return;
+                        }
+                        native_quantize_q8_1(x, xq_, n_in, n, cs);
+                        native_mmvq(w->native_type, w->native_data, xq_, y, n_in, n_out, n, cs);
+                    };
+                    run_sh(wsg, xm, sh_gate_ + (size_t) tb * g.n_ff, (int) N, (int) g.n_ff);
+                    run_sh(wsu, xm, sh_up_ + (size_t) tb * g.n_ff, (int) N, (int) g.n_ff);
+                    if (haro::kernels::mih7::activate(sh_gate_ + (size_t) tb * g.n_ff, sh_up_ + (size_t) tb * g.n_ff,
+                                                      (unsigned) n, m_plan_err_, cs))
+                        throw std::runtime_error("MIH7 ordinary shared expert SwiGLU failed");
+                    run_sh(wsd, sh_gate_ + (size_t) tb * g.n_ff, shared_ + tb * N, (int) g.n_ff, (int) N);
+                    if (!sg_ready)
+                        bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wgi->data, sh_g_ + tb, 1, N, 1, n, cs);
+                    // mih7_fold applies sigmoid(sh_g_[t]) * shared_[t] when gate != nullptr
+                    sg_gated_[grp] = true;
+                } else
+#endif
+                {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
                                     qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
                                     (sg_ready ? 1 : 0) | (lfuse_on(n) && n > 1 && g_lfuse_pair() ? 2 : 0));
                 sg_gated_[grp] = sg_ready;
+                }
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
                 return false;
             }
             if (sh_fork) {
                 note_prio_tail(sh_cs_, -1);
-                cudaEventRecord(ev_join_, sh_cs_);
+                if(cudaEventRecord(ev_join_,sh_cs_)!=cudaSuccess && mih6_generation_) {
+                    err="MIH6 shared output fence";return false;
+                }
             }
         }
+        if (proposal) return true; // no target requantization or next-layer prefetch
         if (haro::kernels::cpu::expert_layout().native) {
             // APR: Hadamard-folded gate/up take H (s * x); xm itself stays as it is (the shared expert above and the
             // doorbell copy for the CPU pool, which rotates its own in native_quant_act). The q8_1 image of xm that
             // HARO_QFUSE / HARO_VERIFY_QDEDUP may already have written is of the unrotated input, so a folded layer
             // always rewrites it from the rotated rows (same stream, after the shared expert has read it).
             // Leap #3 (HARO_BASIS_PERSIST=1): when MIH1 is active and qdedup is off, nat_xq_ is unused by MIH1 experts.
-            const bool skip_dead_nat_q8 = haro::kernels::mih::haro_basis_persist_on() &&
+            const bool skip_dead_nat_q8 = (mih6_generation_ || (mih_ && mih_->is_mih5()) || haro::kernels::mih::haro_basis_persist_on()) &&
                                           mih_ != nullptr && mih_->active() && !qdedup;
             if (!skip_dead_nat_q8) {
                 const auto& f = haro::kernels::cpu::expert_layout().fmt[(size_t) l];
@@ -3947,9 +4405,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const char* e = std::getenv("HARO_FUSE_HEAD_GR");
         return e && e[0] == '1';
     }();
-    const bool fuse_head_gr = fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
+    const bool fuse_head_gr = !proposal && fuse_head_gr_env && (le_ == g.n_layers) && (head_ != nullptr && head_->loaded()) &&
                               !cvec().covers(g.n_layers - 1);
-    auto post = [&](int64_t l, int grp) -> bool {
+    auto target_post = [&](int64_t l, int grp) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         const uint32_t ring = (uint32_t) ((l - lb_) * G + grp + 1);
         const int64_t cap = (int64_t) n * K, capx = (int64_t) max_t_ * K;
@@ -3969,12 +4427,135 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
         // `vram`: the groups point into this GPU's expert slots - a layer HARO_EXPERT_NIBBLE converted holds its
         // gate/up there as 4-bit codes (expert_nibble.hpp); the PCIe share's blobs (host memory, staging) never do.
+        // Only the row-local projection is tree eligible. All ancestry and
+        // accepted-path publication stay under the original Flight6 owner.
+        const bool tile6=fusion6_==unsigned(ri556::Mode::tile);
+        const bool legacy6=!tree_rec_ && !proposal && (batch_rec_ ? T<=48 : T<=16);
+        const bool fuse6=mih6_generation_ && fusion6_ && (tile6 ?
+            (!proposal && ri556::tile_admit(T,tree_rec_,ticket6_,(mih6_schedule_&(1u<<22))!=0)) : legacy6);
+        const bool last6=fuse6 && fusion6_==unsigned(ri556::Mode::last);
         auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf,
-                           bool vram) {
+                           bool vram) -> bool {
             if (mih_ != nullptr && mih_->active()) {
                 (void) gy;
                 (void) vram;
                 const auto& disp = mih_base_only_ ? mih_->layer_dispatch_base(l) : mih_->layer_dispatch(l);
+#if defined(HARO_MIH5_CUDA)
+                if (mih_->is_fitq2()) {
+                    // FITQ2 MoE runs fused (gate_up + swiglu + down + unrot + shared combine) at the combine site.
+                    return true;
+                }
+                if (mih6_generation_) {
+                    namespace m6=haro::kernels::mih6;
+                    if (!ar_on() || !vram || proposal || K!=8 || N!=2048 || n<1 || n>512 ||
+                        l<0 || l>=40 || (!disp.base_resident && !partial6_) || !mih6_bound(err)) {
+                        err="verify: incompatible MIH6 projection";return false;
+                    }
+                    if(mih_->is_mih7()){
+                        if(tb<0 || tb+n>max_t_ || haro::kernels::mih7::project(
+                           mih_->request7(unsigned(l),unsigned(n),mixed_+size_t(tb)*N,ids_+tb*K,
+                                          w_+tb*K,m_plan_err_),cs)){
+                            err="MIH7 projection launch";return false;
+                        }
+                        return true;
+                    }
+                    if(fuse6) {
+                        if(tb<0 || tb+n>max_t_ || parts_out!=dst_buf ||
+                           (journal6_ && cudaMemcpyAsync(journal6_+8*(l*max_t_+tb),ids_+tb*K,n*8*sizeof(int32_t),
+                                                    cudaMemcpyDeviceToDevice,cs)!=cudaSuccess)) {
+                            err="RI556 journal or output binding";return false;
+                        }
+                        const m6::View view=partial6_?partial6_->view6(unsigned(l)):
+                            m6::View{mih_->mih6_file(),mih_->mih6_bytes(),mih6_generation_,unsigned(l)};
+                        const m6::Partial job{view,partial6_?partial6_->binding:ri554::Binding{},ri556::decode_options(mih6_schedule_),
+                            unsigned(n),mixed_+size_t(tb)*N,ids_+tb*K,hit_scratch_,solo_capacity_,dst_buf,m_plan_err_,
+                            partial6_?partial6_->counters:nullptr,(partial6_ && n==1)?partial6_->gather:nullptr};
+                        void* join=sh_stream_on() && !prof_on_ && sh_cs_ && ev_fork_ ? ev_join_ : nullptr;
+                        if(m6::project556(job,ri556::Mode(fusion6_),w_+tb*K,shared_+tb*N,sg_gated_[grp]?sh_g_+tb:nullptr,
+                                          bo_+tb*N,join,cs,m_trace6_?m_trace6_+256*(l*max_t_+tb):nullptr,
+                                          sm_count6_,(mih6_schedule_&(1u<<21))!=0)) {
+                            err="RI556 projection launch or alias";return false;
+                        }
+                        return true;
+                    }
+                    if(partial6_) {
+                        if(tb<0 || tb+n>max_t_ || (journal6_ && cudaMemcpyAsync(
+                           journal6_+8*(l*max_t_+tb),ids_+tb*K,n*8*sizeof(int32_t),
+                           cudaMemcpyDeviceToDevice,cs)!=cudaSuccess) ||
+                           m6::project_partial({partial6_->view6(unsigned(l)),partial6_->binding,
+                             ri556::decode_options(mih6_schedule_),unsigned(n),mixed_+size_t(tb)*N,ids_+tb*K,
+                             hit_scratch_,solo_capacity_,dst_buf,m_plan_err_,partial6_->counters,n==1?partial6_->gather:nullptr},cs)) {
+                            err="verify: MIH6 partial projection or journaling failed";return false;
+                        }
+                        return true;
+                    }
+                    const m6::View view{mih_->mih6_file(),mih_->mih6_bytes(),mih6_generation_,unsigned(l)};
+                    if (m6::project(view,ri556::decode_options(mih6_schedule_),unsigned(n),mixed_+size_t(tb)*N,ids_+tb*K,
+                                    hit_scratch_,solo_capacity_,dst_buf,m_plan_err_,cs)) {
+                        err="verify: MIH6 projection launch failed";return false;
+                    }
+                    return true;
+                }
+                if (mih_->is_mih5()) {
+                    // No PCIe groups exist in the all-resident plan. The second
+                    // launch site supplies the empty staging list, never a record.
+                    if (!vram) return true;
+                    // Solo and batch plans share descriptor checks, never slot ownership.
+                    const bool solo_wide=!batch_rec_ && !proposal && solo_tile_ && T>32 &&
+                        T<=48 && T<=max_t_ && T<=haro::kernels::kVerifyMaxT && n==T && tb==0;
+                    const bool admitted=batch_rec_ && mih5_batch_tile_ && n==T && tb==0 &&
+                        T<=max_t_ && T<=haro::kernels::kVerifyMaxT &&
+                        T<=haro::kernels::mih5::v2::batch_rows;
+                    if (mih5_workers_ && ar_on() && !proposal &&
+                        (admitted || solo_wide || (!batch_rec_ && T<=32 && haro::kernels::mih5::v3::plan_decode())) &&
+                        n>=1 && cap==8*n && N==2048 && g.n_expert==256 &&
+                        !(haro_moe_topp_is_enabled() && haro_moe_topp_get_thresh()<1.f)) {
+                        namespace m5=haro::kernels::mih5;
+                        const auto* pool=mih_->base_vram_ptr();
+                        if (!pool || pool!=hits_.cache_base || hits_.blob!=8 || !disp.base_resident ||
+                            !m_plan_err_ || !h_plan_err_ || l<0 || l>=40) {
+                            err="verify: MIH5 v2 needs a resident layer directory and plan fence"; return false;
+                        }
+                        const m5::v2::Routes routes{gp,gs,gn,p_dst,p_tok,ids_+tb*K,
+                            pool+size_t(l)*256*8,mih_->mih5_layer_bytes(unsigned(l)),m_plan_err_,
+                            step_+tb*kStepCount,unsigned(l),
+                            (admitted || solo_wide) ? reinterpret_cast<m5::v2::Flight*>(m_plan_err_+4) : nullptr};
+                        const int schedule=admitted ? mih5_batch_tile_ : solo_wide ? solo_tile_ : m5::v3::options().decode();
+                        const m5::LayerView view{disp.base_layer_dev,mih_->mih5_clusters()};
+                        const float* input=mixed_+size_t(tb)*N;
+                        const size_t bytes=m5::scratch_bytes(size_t(cap));
+                        const int rc=schedule ?
+                            m5::v3::decode(view,routes,n,input,hit_scratch_,bytes,dst_buf,cs,mih5_workers_,
+                                           schedule,!admitted && !solo_wide && haro::v095::tracing() ? m_plan_err_+2 : nullptr,mih5_gu_workers_) :
+                            m5::v2::decode(view,routes,n,input,hit_scratch_,bytes,dst_buf,cs,mih5_workers_);
+                        if (rc) err="verify: MIH5 grouped launch failed at layer "+std::to_string(l)
+                            +" rc="+std::to_string(rc);
+                        if (!schedule) haro::v095::trace("mih5_v2_decode",n,m5::v2::options().four ? 4 : 3);
+                        return rc==0;
+                    }
+                    if ((batch_rec_ && mih5_batch_tile_) || (!batch_rec_ && !proposal && solo_tile_)) {
+                        err="verify: MIH5 v4 eligibility changed during capture"; return false;
+                    }
+                    const bool bounded = !batch_rec_ && haro::v095::compact_mih5() &&
+                    n>=1 && n<=32 && cap==8*n;
+                if (bounded) ++config_work(T).compact5;
+                const int tile = haro::v095::wide_mih5()
+                            ? haro::kernels::mih5::wide_tile(n,haro::v095::wide_mih5_tile(),bounded) : 0;
+                        const bool owner = tile && haro::v095::wide_mih5_owner()==1;
+                        if (tile && !batch_rec_) {
+                            auto& plan=config_work(T);
+                            if (tile==16) ++plan.gu16; else ++plan.gu8;
+                            plan.maps+=owner;
+                            haro::v095::trace("mih5_wide_tile",n,tile);
+                        }
+                        const int rc = haro::kernels::mih5::grouped(
+                        {disp.base_layer_dev, mih_->mih5_clusters()}, gp, gs, gn, p_dst, p_tok,
+                        cap, n, mixed_ + size_t(tb)*N, hit_scratch_, dst_buf, cs, owner, tile ? tile : 8, bounded);
+                    if (rc) err = "verify: MIH5 launch failed at layer " + std::to_string(l)
+                                + " rc=" + std::to_string(rc);
+                    return rc == 0;
+                }
+#endif
                 static const bool grouped_v2 = haro::kernels::mih::haro_mih_grouped_v2_on();
                 const bool is_cold_host = (!disp.base_resident && disp.base_layer_host != nullptr);
                 if (is_cold_host && opp_state_ != nullptr &&
@@ -3985,6 +4566,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 } else if (is_cold_host && partb_state_ != nullptr && !mih_base_only_) {
                     haro_partb_exec_cold_moe(partb_state_, const_cast<haro::core::MihRuntime*>(mih_), (int) l, n, cap, disp, gp, gs, gn, p_dst, p_tok,
                                              mixed_ + (size_t) tb * N, hit_scratch_, dst_buf, grouped_v2, cs);
+                } else if (vram && !batch_rec_ && disp.base_resident && haro::v095::compact_mih1() &&
+                           n >= 1 && n <= 32 && cap == 8*n) {
+                    bool used = false;
+                    const int rc = haro::kernels::mih::mih_expert_compact_cuda(
+                        disp, gp, gs, gn, p_dst, p_tok, cap, int64_t(n),
+                        mixed_ + size_t(tb)*N, hit_scratch_, dst_buf, cs, grouped_v2, used);
+                    if (rc) err = "verify: MIH1 group launch failed at layer " + std::to_string(l)
+                                + " rc=" + std::to_string(rc);
+                    if (used) ++config_work(T).compact1;
+                    return rc == 0;
                 } else if (grouped_v2) {
                     (void) haro::kernels::mih::mih_expert_grouped_v2_cuda(
                         disp, gp, gs, gn, p_dst, p_tok, cap, (int64_t) n,
@@ -4012,17 +4603,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 moe_grouped_s2_window(gp, gs, gn, p_dst, p_tok, cap, cap, hit_xq_ + (size_t) tb * (N / 32) * 34,
                                       hit_xs_ + (size_t) tb * (N / 32), hit_scratch_, dst_buf, cs, n);   // (a group holds <= n entries)
             }
+            return true;
         };
         bool hits_in_combine = false;
         if (ar_on()) {
             haro::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
             stamp(l, 19, grp);
-            grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
+            if (!grouped(p_ptr, p_start, p_counts, 0, parts_out, true)) return false;
             stamp(l, 20, grp);
         } else if (dev_hits) {
             haro::dispatch::note("experts layer: partial residency, device_hits_plan (--pcie-frac 0: no flagA/flagB spins, no PCIe staging)");
             stamp(l, 19, grp);
-            grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
+            if (!grouped(p_ptr, p_start, p_counts, 0, hit_out, true)) return false;
             stamp(l, 20, grp);
             if (!l2pf.empty() && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
                 ev_fork_ != nullptr && ev_join_ != nullptr) {
@@ -4065,7 +4657,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
             }
             stamp(l, 19, grp);
-            grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
+            if (!grouped(p_ptr, p_start, p_counts, 0, hit_out, true)) return false;
             stamp(l, 20, grp);
             if (device_plan_) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
             else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
@@ -4081,7 +4673,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 21, grp);
             // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (always none at
             // pcie_frac 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
-            grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
+            if (!grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false)) return false;
             stamp(l, 22, grp);
             if (!l2pf.empty() && !device_plan_ && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
                 ev_fork_ != nullptr && ev_join_ != nullptr) {
@@ -4127,10 +4719,33 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
-        if (sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
-            cudaStreamWaitEvent(cs, ev_join_, 0);
+        if (!last6 && sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
+            if(cudaStreamWaitEvent(cs,ev_join_,0)!=cudaSuccess && mih6_generation_) {
+                err="MIH6 shared join";return false;
+            }
         }
         haro::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated)", (long) (sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
+#if defined(HARO_MIH5_CUDA)
+        if (mih_ && mih_->is_fitq2()) {
+            if (!mih_->run_fitq2_moe(unsigned(l), unsigned(n), mixed_ + size_t(tb) * N, ids_ + tb * K,
+                                     w_ + tb * K, shared_ + tb * N, sg_gated_[grp] ? (sh_g_ + tb) : nullptr,
+                                     bo_ + tb * N, false, cs)) {
+                err = "FITQ2 MoE forward launch failed";
+                return false;
+            }
+        } else if (mih6_generation_) {
+            if(mih_->is_mih7()){
+                if(haro::kernels::mih7::combine(mih_->request7(unsigned(l),unsigned(n),
+                      mixed_+size_t(tb)*N,ids_+tb*K,w_+tb*K,m_plan_err_),shared_+tb*N,
+                      sg_gated_[grp]?sh_g_+tb:nullptr,bo_+tb*N,cs)){
+                    err="MIH7 fold launch";return false;
+                }
+            } else if (!last6 && haro::kernels::mih6::combine(unsigned(l),unsigned(n),parts_out,w_+tb*K,
+                    shared_+tb*N,sg_gated_[grp]?sh_g_+tb:nullptr,bo_+tb*N,m_plan_err_,cs)) {
+                err="verify: MIH6 combine launch failed";return false;
+            }
+        } else
+#endif
         if (sg_gated_[grp]) {   // HARO_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
             try {
                 native_moe_combine_multi_hits_gated(parts_out, w_ + tb * K, shared_ + tb * N, sh_g_ + tb, bo_ + tb * N, N, K, n, cs);
@@ -4155,7 +4770,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (remote_opt_) remote_opt_->combine(bo_ + tb * N, y_dummy_ + tb * N, tb, n,
                               device_plan_ ? skip_ + grp : nullptr, ring, cs);
         stamp(l, 24, grp);
-        if (tap_on_ && !tap_block_input_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
+        return true;
+    };
+    auto post = [&](int64_t l, int grp) -> bool {
+        const int tb = tb_[grp], te = te_[grp], n = te - tb;
+#if !defined(HARO_GPU_METAL) && !defined(HARO_USE_HIP)
+        if (proposal) {
+            if (!retained_expert(int(l),n,cs,err)) return false;
+        } else
+#endif
+        if (!target_post(l,grp)) return false;
+        if (!proposal && tap_on_ && !tap_block_input_ && (!batch_rec_ || tap_batch_) && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
             // the layer's completed output: R with this FFN half's write applied (the next layer's read would fold it), the mean of
             // the hc streams, all rows of the group in one launch
             const int64_t nt = (int64_t) tap_layers_.size();
@@ -4182,6 +4807,39 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         return true;
     };
 
+#if !defined(HARO_GPU_METAL) && !defined(HARO_USE_HIP)
+    if (coarse) {
+        const auto& opt=ri510::policy();
+        const bool local=opt.coarse==ri510::Mode::p1;
+        const int iterations=local ? opt.sweeps : 1;
+        const int stride=int(HC*N);
+        for (int l=0;l<le_;++l) {
+            copy_from_mapped(wave_anchor_,R_,T*stride,cs);
+            for (int j=0;j<iterations;++j) {
+                copy_from_mapped(wave_previous_,R_,T*stride,cs);
+                // pre() reads the same GDN/conv and PLE boundary and restores
+                // the layer's KV and index journal before the next iteration.
+                if (!pre(l,0)) return false;
+                if (dec_batch && !g_no_multi_gr)
+                    gr_write_multi(R_,shared_,inj2_,gs,R_,T,cs);
+                else for(int t=0;t<T;++t)
+                    gr_write(Rt(t),shared_+t*N,inj2_+t*HC,gs,Rt(t),cs);
+                wave_relax(wave_anchor_,wave_previous_,R_,wave_residual_,T,stride,
+                           opt.lambda,j,local,wave_bad_,cs);
+            }
+        }
+        return true;
+    }
+#endif
+    if (proposal) {
+        // A skipped interval is an identity on the residual streams. Preserve
+        // the pending write from the last actual FFN across that interval.
+        for (int l=0;l<le_;++l) {
+            if (l>=retain_first_ && l<=retain_last_) continue;
+            if (!pre(l,0) || !post(l,0)) return false;
+        }
+        return true; // project only the requested rows, outside this graph
+    }
     for (int grp = 0; grp < G; ++grp)
         if (!pre(lb_, grp)) return false;
     for (int64_t l = lb_; l < le_; ++l)
@@ -4213,22 +4871,33 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
-        static const bool logits_dump = std::getenv("HARO_LOGITS_DUMP") != nullptr;
+        static const bool logits_dump = std::getenv("HARO_LOGITS_DUMP") != nullptr || std::getenv("HARO_EXACT_LOGITS_SINK") != nullptr;
         const bool hot_lm_head = haro::kernels::vhead_hot_lm_head_enabled();
-        const bool head_fp8 = head_ != nullptr && head_->loaded() && head_->fp8_active();
-        const bool use_bitplane = head_ != nullptr && head_->loaded() && !head_fp8 && head_->bitplane() != nullptr &&
+#if defined(HARO_MIH5_CUDA)
+        const bool head_o7 = head_ != nullptr && head_->ordinary7() != nullptr;
+        const bool head_fq2 = head_ != nullptr && head_->fitq2() != nullptr;
+        const bool mix_o7 = o7 != nullptr && (hd->ordinary7 != nullptr || hu->ordinary7 != nullptr);
+        const bool mix_fq2 = ofq2 != nullptr && (hd->fitq2_proj != nullptr || hu->fitq2_proj != nullptr);
+#else
+        const bool head_o7 = false;
+        const bool head_fq2 = false;
+        const bool mix_o7 = false;
+        const bool mix_fq2 = false;
+#endif
+        const bool head_fp8 = !head_o7 && !head_fq2 && head_ != nullptr && head_->loaded() && head_->fp8_active();
+        const bool use_bitplane = !head_o7 && !head_fq2 && head_ != nullptr && head_->loaded() && !head_fp8 && head_->bitplane() != nullptr &&
                                   T <= 16 && (hot_lm_head || head_->type() == 8 || T >= 4) && !logits_dump;
         static const bool single_pass_head_env = [] {
             const char* v = std::getenv("HARO_SINGLE_PASS_HEAD_W32");
             return !(v != nullptr && v[0] == '0' && v[1] == '\0');
         }();
         const bool single_pass_bp = use_bitplane && (T > kFusedGrMaxT) && (T <= 16) && !head_->is_split();
-        const bool single_pass_head = single_pass_bp || (single_pass_head_env && (T > kFusedGrMaxT) && (T <= haro::kernels::kVerifyMaxT) &&
+        const bool single_pass_head = single_pass_bp || (!head_o7 && !head_fq2 && !mix_o7 && !mix_fq2 && single_pass_head_env && (T > kFusedGrMaxT) && (T <= haro::kernels::kVerifyMaxT) &&
                                       head_ != nullptr && head_->loaded() && !head_fp8 && !head_->is_split() && !use_bitplane &&
                                       haro::kernels::dense_i8_tc_decode_enabled() &&
                                       haro::kernels::dense_i8_tc_type_ok(head_->type()));
         const bool mimir_proj_on = (mih_ != nullptr && mih_->engram_proj_active());
-        const bool wide_mix_q8 = single_pass_head && (T <= kFusedGrWideT) &&
+        const bool wide_mix_q8 = !mix_o7 && !mix_fq2 && !head_o7 && !head_fq2 && single_pass_head && (T <= kFusedGrWideT) &&
                                  hd->hc_q8 != nullptr && hu->hc_q8 != nullptr;
         if (wide_mix_q8) {
             FusedGrArgs fa[kFusedGrWideT];
@@ -4276,12 +4945,30 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const int HT = std::min(T - h0, kFusedGrMaxT);   // this chunk's columns: h0 .. h0 + HT
         // S25 (HARO_HC_Q8=1): the final mixer from the GGUF's Q8_0 projections too, through the same multi read
         // (no pending write, no inject)
-        const bool mix_q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
+        const bool mix_q8 = !mix_o7 && !mix_fq2 && hd->hc_q8 != nullptr && hu->hc_q8 != nullptr && head_ != nullptr && head_->loaded();
         bool q8_head = false;   // the fused read wrote the head's q8_1 activation image (xq_) itself
         haro::dispatch::notef("head: final mixer q8=%ld fuse_head_gr=%ld native_head=%ld", (long) mix_q8, (long) fuse_head_gr, (long) (head_ != nullptr && head_->loaded()));
         if (head_ != nullptr && head_->loaded())   // the head matrix itself is counted by native_mmvq / native_mmvq_il (n_out = the vocabulary)
             haro::dispatch::notef("head: type %ld, T=%ld columns, vocabulary %ld", (long) head_->type(), (long) T, (long) n_vocab_);
-        if (mix_q8) {
+        if (mix_fq2) {
+#if defined(HARO_MIH5_CUDA)
+            if (!ofq2->hc(hn, hd, hu, nullptr, Rt(h0), EPS, xn_ + (size_t) h0 * HC * N,
+                          lo_ + (size_t) h0 * g.hc_lr, nullptr, head_mixed_ + (size_t) h0 * N,
+                          (unsigned) HT, m_plan_err_, cs)) {
+                err = "verify: FITQ2 ordinary final mixer failed";
+                return false;
+            }
+#endif
+        } else if (mix_o7) {
+#if defined(HARO_MIH5_CUDA)
+            if (!o7->hc(hn, hd, hu, nullptr, Rt(h0), EPS, xn_ + (size_t) h0 * HC * N,
+                        lo_ + (size_t) h0 * g.hc_lr, nullptr, head_mixed_ + (size_t) h0 * N,
+                        (unsigned) HT, m_plan_err_, cs)) {
+                err = "verify: MIH7 ordinary final mixer failed";
+                return false;
+            }
+#endif
+        } else if (mix_q8) {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = h0; t < h0 + HT; ++t) {
                 FusedGrArgs& a = fa[t - h0];
@@ -4349,7 +5036,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             (void) mih_->engram_proj_apply(head_mixed_ + (size_t) h0 * N, HT, cs, h0);
             q8_head = false;
         }
-        if (head_ != nullptr && head_->loaded()) {
+        if (head_fq2) {
+#if defined(HARO_MIH5_CUDA)
+            float* const hl = head_logits_ + (size_t) h0 * (size_t) n_vocab_;
+            if (!head_->fitq2()->run(head_mixed_ + (size_t) h0 * N, hl, (unsigned) HT, cs)) {
+                err = "verify head: FITQ2 ordinary output head failed";
+                return false;
+            }
+#endif
+        } else if (head_o7) {
+#if defined(HARO_MIH5_CUDA)
+            float* const hl = head_logits_ + (size_t) h0 * (size_t) n_vocab_;
+            if (!head_->ordinary7()->run(head_mixed_ + (size_t) h0 * N, hl, (unsigned) HT, m_plan_err_, cs)) {
+                err = "verify head: MIH7 ordinary output head failed";
+                return false;
+            }
+#endif
+        } else if (head_ != nullptr && head_->loaded()) {
             try {
                 if (single_pass_head) {
                     if (!q8_head) {
@@ -4443,7 +5146,7 @@ std::string Verifier::profile_by_t_report() {
                                           "(gap)", "head", "hc0 norm", "hc0 down", "hc0 up", "hc1 norm", "hc1 down", "hc1 up"};
     std::string out;
     char b[96];
-    for (int T = 1; T <= 16; ++T) {
+    for (int T = 1; T <= haro::kernels::kVerifyLongT; ++T) {
         if (prof_t_win_[T] == 0) continue;
         double total = 0;
         std::snprintf(b, sizeof b, "T%d (n=%lld):", T, (long long) prof_t_win_[T]);
@@ -4587,9 +5290,207 @@ void Verifier::refresh_ar() {
     }
 }
 
+// A changed page mode or newly bound cache/head invalidates both proposal
+// and tree graphs. They capture cache addresses just like linear graphs.
+int Verifier::drop_proposals(bool trees) {
+    int count=0;
+    for (auto& row:retain_exec_) for (auto& e:row)
+        if (e) { cudaGraphExecDestroy(e); e=nullptr; ++count; }
+    if (trees) {
+        for (int s=0;s<2;++s) for (int ar=0;ar<2;++ar)
+            for (int t=1;t<=haro::tree::wave;++t) {
+                auto& e=exec_tree_[s][ar][t];
+                if (e) { cudaGraphExecDestroy(e); e=nullptr; ++count; }
+                launched_tree_[s][ar][t]=false;
+            }
+    }
+    return count;
+}
+
+// A stale binding must fail before replay. Recheck the owner after graph
+// lookup and before reading the completed descriptor.
+int Verifier::solo_admit(int T) const {
+#if defined(HARO_MIH5_CUDA)
+    namespace m5=haro::kernels::mih5;
+    const int tile=ri510::policy().solo;
+    if (!tile || T<=32 || !mih5_workers_ || !ss_ || !g_ || !mih_ || !mih_->is_mih5()) return 0;
+    const bool resident=ar_on() && hits_.blob==8 && hits_.d_res && hits_.cache_base &&
+        mih_->base_vram_ptr()==hits_.cache_base && mih_->mih5_pool_epoch()==mih5_pool_epoch_;
+    const bool dense=ss_->k==8 && g_->n_embd==2048 && g_->n_expert==256 &&
+        !(haro_moe_topp_is_enabled() && haro_moe_topp_get_thresh()<1.f);
+    const bool single=!batch_rec_ && !retain_rec_ && !next_ && !split_ && !remote_opt_ &&
+        !lb_ && le_==40 && g_->n_layers==40 && !always_publish_ && !staging_deferred_ &&
+        !b_running_.load() && !mih_base_only_ && !prelaunched_ && !released_.load();
+    if(!ri510::solo_shape(T,max_t_,haro::kernels::kVerifyMaxT,tile,m5::v3::options().approx,
+                          resident,dense,single)) return 0;
+    const size_t cap=8*size_t(max_t_), bytes=m5::scratch_bytes(T*8);
+    const unsigned k=mih_->mih5_clusters();
+    if ((k!=8 && k!=16) || !plan_ || !w_ || !ids_ || !h_plan_err_ || !m_plan_err_ ||
+        (uintptr_t(m_plan_err_)&15) || (uintptr_t(h_plan_err_)&15) ||
+        ((uintptr_t(hit_scratch_)|uintptr_t(parts_)|uintptr_t(mixed_)|uintptr_t(plan_))&15) ||
+        size_t(plan_i32_)<8*cap+7 || solo_capacity_<bytes ||
+        bytes<m5::v3::decode_bytes(T,k,m5::v3::options().scaled)) return 0;
+    struct Region {const void* p; size_t size;};
+    const Region region[]={{hit_scratch_,bytes},{mixed_,size_t(T)*8192},{parts_,size_t(T)*65536},
+        {hit_out_,size_t(T)*65536},{plan_,size_t(plan_i32_)*4},{ids_,cap*4},{w_,cap*4}};
+    for(int j=0;j<7;++j) for(int i=0;i<j;++i)
+        if(!m5::v2::disjoint(region[j].p,region[j].size,region[i].p,region[i].size)) return 0;
+    return tile;
+#else
+    (void)T; return 0;
+#endif
+}
+#include "ri556_flight.inl"
+
+cudaError_t Verifier::launch6(cudaGraphExec_t exec) {
+#if defined(HARO_MIH5_CUDA)
+    if(partial6_) {
+        journal6_ready_=false;
+        ri550::Submission lease;
+        if(!mih_ || mih_->partial6()!=partial6_ || mih_->mih6_generation()!=mih6_generation_ ||
+           !partial6_->begin(lease,cs_) || !partial6_->room())return cudaErrorInvalidValue;
+        if(journal6_ && cudaMemsetAsync(journal6_,0xff,size_t(max_t_)*40*8*sizeof(int32_t),cs_)!=cudaSuccess)
+            return cudaErrorInvalidValue;
+        auto rc=cudaGraphLaunch(exec,cs_);
+        if(rc!=cudaSuccess)return rc;
+        // The captured graph joins its side streams. Copy one immutable
+        // window snapshot before releasing the reader. Only a completed
+        // verification and a successful prefix commit can consume it.
+        if(journal6_) {
+            rc=cudaMemcpyAsync(snapshot6_,journal6_,size_t(max_t_)*40*8*sizeof(int32_t),
+                               cudaMemcpyDeviceToHost,cs_);
+            if(rc!=cudaSuccess) {
+                (void)release_gpu_waits(5000);
+                return rc;
+            }
+        }
+        if(!lease.finish()) {
+            (void)release_gpu_waits(5000);
+            return cudaErrorInvalidValue;
+        }
+        return finish6();
+    }
+#endif
+    const auto rc=cudaGraphLaunch(exec,cs_);
+    return rc==cudaSuccess ? finish6() : rc;
+}
+bool Verifier::mih6_bound(std::string& err) const {
+    if (!mih6_generation_) return true;
+    if (!ar_on() || !mih_ || !mih_->indexed() || mih_->mih6_generation()!=mih6_generation_ ||
+        mih_->base_vram_ptr()!=hits_.cache_base || mih_->device_res()!=hits_.d_res) {
+        err="verify: MIH6 residency or generation changed, reinitialize";return false;
+    }
+#if defined(HARO_MIH5_CUDA)
+    if(mih_->partial6()!=partial6_ || (partial6_ && (partial6_->binding.map!=map6_ ||
+       partial6_->binding.slab!=slab6_ || partial6_->binding.alias!=alias6_ || partial6_->gather!=gather6_ ||
+       partial6_->binding.generation!=mih6_generation_ || partial6_->directory!=mih_->mih6_file() ||
+       partial6_->fence.device!=device_ || !descriptors6_))) {
+        err="verify: stale MIH6 partial binding";return false;
+    }
+#endif
+    return true;
+}
+bool Verifier::reset_plan(int rows,std::string& err,bool batch) {
+    folds6_=mih6_generation_ && fusion6_==unsigned(ri556::Mode::last) && !tree_rec_ &&
+            (batch?rows<=48:rows<=16) ? unsigned(rows*(le_-lb_)) : 0;
+    if (!mih6_bound(err)) return false;
+    if ((mih6_generation_ || mih5_workers_) && commit_pending_ && !wait_commit(err)) return false;
+#if defined(HARO_MIH5_CUDA)
+    if (solo_tile_) {
+        namespace m=haro::kernels::mih5;
+        unsigned idle=0;
+        if (solo_tile_!=solo_admit(rows) || mih5_nonce_>=m::v2::max_nonce ||
+            !mih5_flight_state_.compare_exchange_strong(idle,1)) {
+            err="verify: solo flight unavailable or nonce exhausted"; return false;
+        }
+        const uint32_t id=++mih5_nonce_;
+        const m::v2::Flight flight{id,41u*id,0,0,0,0,0,0};
+        std::memset(h_plan_err_,0,sizeof(m::v42::Latch));
+        std::memcpy(h_plan_err_+4,&flight,sizeof flight);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        haro_store_fence();
+        return true;
+    }
+    if (ri510::policy().w11 && mih5_workers_ && mih5_flight_state_.load(std::memory_order_acquire)!=0) {
+        err="verify: refusing to overwrite an unretired flight"; return false;
+    }
+#endif
+    if(h_trace6_)std::fill_n(h_trace6_,40*max_t_*256,0u);
+    std::memset(h_plan_err_,0,sizeof(haro::kernels::mih5::v42::Latch));
+    return true;
+}
+bool Verifier::solo_complete(int T,std::string& err) {
+#if defined(HARO_MIH5_CUDA)
+    if(solo_tile_) {
+        namespace m=haro::kernels::mih5;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        m::v2::Flight f{};
+        std::memcpy(&f,h_plan_err_+4,sizeof f);
+        if(mih5_flight_state_.load()!=1 || solo_admit(T)!=solo_tile_ ||
+           !m::v2::completed(f,mih5_nonce_,T,solo_tile_,h_plan_err_[0])) {
+            last_t_=0; tree_commit_ready_=false;
+            outcome_=m::v42::Result::invalid;
+            err="verify: solo MIH5 flight did not retire, reinitialize"; return false;
+        }
+        const bool ok=plan_complete(err);
+        if(ok || numerical_discard()) mih5_flight_state_.store(0,std::memory_order_release);
+        if(ok && haro::v095::tracing())
+            std::fprintf(stderr,"[haro-v095-trace] solo_wide_flight T=%d tile=%d id=%u hits=%u tc8=%u tc16=%u padded=%u\n",
+                         T,solo_tile_,f.nonce,f.hits,f.tc8,f.tc16,f.padded);
+        return ok;
+    }
+#endif
+    return plan_complete(err);
+}
+
+bool Verifier::oracle_restore(std::string& err) {
+    using namespace haro::kernels;
+    if(!tree_commit_ready_ || !oracle_hist_ || !ss_ || !g_ || next_ || lb_ || le_!=40) {
+        err="unavailable oracle journal"; return false;
+    }
+    const OnDevice device(device_);
+    const int64_t ts=(shapes_of(*g_).idx_block-1)*g_->idx_key_dim;
+    for(int q=0;q<10;++q) {
+        auto& st=ss_->qsa_states[q];
+        if(!st.lsa_rank && !st.splat.enabled)
+            copy_from_mapped(st.idx_tail,tail_snap_+q*ts,ts,cs_);
+    }
+    if(ss_->ple.ready() && ple_stage()) copy_from_mapped(ss_->ple.hist,oracle_hist_,NG_HIST*NG_HC_DIM,cs_);
+    if(cudaStreamSynchronize(cs_)!=cudaSuccess) { err="oracle prefix restore failed"; return false; }
+    return true;
+}
+
 bool Verifier::capture(int T, std::string& err) {
     const auto cap_t0 = std::chrono::steady_clock::now();
-    cudaGraphExec_t& exec_t = active_exec(sel_long_, T);
+    cudaGraphExec_t& exec_t = retain_rec_ ? retain_exec_[sel_long_][T] : active_exec(sel_long_, T);
+#if defined(HARO_MIH5_CUDA)
+    solo_tile_=solo_admit(T);
+    if (!mih6_bound(err)) return false;
+    if ((mih6_generation_ || mih5_workers_) && !retain_rec_ && !batch_rec_) {
+        const auto& opt=haro::kernels::mih5::v2::options();
+        const bool full=ar_on() && T<=32 && !(haro_moe_topp_is_enabled() &&
+            haro_moe_topp_get_thresh()<1.f);
+        const int mode=(full ? ((opt.four ? 4 : 3)+(opt.scalar ? 8 : 0)) : 0)
+                      | int(haro::kernels::mih5::v3::options().key()<<4);
+        const Mih5Capture key{&exec_t,cs_,hit_scratch_,mih_->base_vram_ptr(),plan_,parts_,mode,device_,
+                              mih6_generation_?mih6_schedule_:mih5_sched_,mih5_scratch_gen_,
+                              mih6_generation_?mih6_generation_:mih_->mih5_pool_epoch(),solo_tile_,m_plan_err_,mixed_,ids_,map6_,slab6_,alias6_,gather6_,journal6_,identity6(T)};
+        auto it=std::find_if(mih5_captures_.begin(),mih5_captures_.end(),
+                             [&](const Mih5Capture& x){return x.slot==key.slot;});
+        if (exec_t) {
+            if (it==mih5_captures_.end() || it->stream!=key.stream || it->workspace!=key.workspace ||
+                it->records!=key.records || it->plans!=key.plans || it->outputs!=key.outputs ||
+                it->schedule!=key.schedule || it->device!=device_ ||
+                it->v4_schedule!=key.v4_schedule || it->scratch_gen!=key.scratch_gen ||
+                it->pool_epoch!=key.pool_epoch || it->solo_tile!=key.solo_tile ||
+                it->map6!=key.map6 || it->slab6!=key.slab6 || it->alias6!=key.alias6 ||
+                it->dependency6!=key.dependency6 || it->gather6!=key.gather6 || it->journal6!=key.journal6 || it->latch!=key.latch || it->input!=key.input || it->ids!=key.ids) {
+                err="verify: MIH5 graph binding changed, reinitialize the verifier"; return false;
+            }
+        } else if (it!=mih5_captures_.end()) *it=key;
+        else mih5_captures_.push_back(key);
+    }
+#endif
     if (exec_t != nullptr) return true;
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
@@ -4799,7 +5700,7 @@ bool Verifier::capture_commit(std::string& err) {
             if (!norms_ok) ok = false;
             else if (n_gdn > 0)
                 gdn_batched = gdn_commit_layers(
-                    ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
+                    private6(ss.gdn_state) + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
                     (int64_t) gdn_state_s_u32(g), qkv_L_ + (size_t) gdn_index * MT * C,
                     MT * C, h_L_ + (size_t) gdn_index * MT * C, MT * C, gate_L_ + (size_t) gdn_index * MT * HV,
                     beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) MT,
@@ -4824,8 +5725,8 @@ bool Verifier::capture_commit(std::string& err) {
                 mc = idx_mc;
                 il.gamma[nq] = (const float*) wikn->data;
                 il.tail_src[nq] = tail_snap_ + (size_t) qi * TS;
-                il.tail[nq] = st.idx_tail; il.dead[nq] = st.idx_dead; il.pooled[nq] = st.idx_pooled;
-                il.block_pos[nq] = st.idx_block_pos;
+                il.tail[nq] = private6(st.idx_tail); il.dead[nq] = private6(st.idx_dead); il.pooled[nq] = private6(st.idx_pooled);
+                il.block_pos[nq] = private6(st.idx_block_pos);
                 ++nq;
                 ++qi;
             }
@@ -4850,7 +5751,7 @@ bool Verifier::capture_commit(std::string& err) {
                 }
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
-                float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
+                float* state = private6(ss.gdn_state) + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
                 float* conv = state + gdn_state_s_u32(g);
                 const float* qkv = qkv_L_ + (size_t) gdn_index * MT * C;
                 gdn_conv_commit(conv, qkv, (int) C, commit_, cs_);
@@ -4864,8 +5765,8 @@ bool Verifier::capture_commit(std::string& err) {
                 if (st.lsa_rank == 0 && !st.splat.enabled) {
                     const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                     if (!wikn) { ok = false; break; }
-                    copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qsa_index * TS, TS, cs_);
-                    const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    copy_from_mapped(private6(st.idx_tail), tail_snap_ + (size_t) qsa_index * TS, TS, cs_);
+                    const QsaIndexerBuffers ib{private6(st.idx_tail), private6(st.idx_dead), private6(st.idx_pooled), private6(st.idx_block_pos)};
                     const int64_t idx_mc = (st.idx_pooled_rows >= 2 && s.idx_block > 0)
                         ? std::min<int64_t>(st.max_cells, (st.idx_pooled_rows - 1) * s.idx_block)
                         : st.max_cells;
@@ -4882,7 +5783,7 @@ bool Verifier::capture_commit(std::string& err) {
                 ++qsa_index;
             }
         }
-        if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cs_);
+        if (ok && ss.ple.ready() && ple_stage()) copy_indexed(private6(ss.ple.hist), hist_snap_, HS, commit_ + 1, HS, cs_);
     } catch (const std::exception& e) {
         err = std::string("verify commit: ") + e.what();
         ok = false;
@@ -4929,6 +5830,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     if (hdrop_h_ != nullptr) *(volatile uint32_t*) hdrop_h_ = (g_test_drop > 0 && windows + 1 == g_test_drop) ? 1u : 0u;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     haro_store_fence();
+    if (retain_rec_) return; // no commit authority for the staged scratch input
     last_t_ = T;
     if (rs_on_ && T >= 1 && T <= 16) ++rs_win_[T];
     last_pos0_ = pos0;
@@ -5053,6 +5955,8 @@ bool Verifier::chain_overlap() const {
 }
 
 bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
+    if(ticket6_) {err="RI556 requires a single stage";return false;}
+    if (mih5_pending() && !wait_commit(err)) return false;
     const OnDevice on_device(device_);
     prelaunched_ = 0;
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant the previous stage captured
@@ -5067,13 +5971,14 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     trace_ev("WINDOW-PRE", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
     if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
-    if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    if (ar_on() && h_plan_err_ && !reset_plan(T,err)) return false;
     // 0.1.43: the same gate run() applies before it launches (the adaptive tier's copies land first)
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g_->n_layers, err)) return false;
     haro::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
-    const cudaError_t le = cudaGraphLaunch(exec_t, cs_);
+    const cudaError_t le = launch6(exec_t);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
+    if (le==cudaSuccess && !batch_rec_) last_work_=config_work(T);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     prelaunched_ = T;
@@ -5107,8 +6012,8 @@ static uint32_t metal_scan_rows(void* metal, int T, int64_t n_vocab) {
     return mask;
 }
 // fold a scan's rows into the note_nonfinite fact (the first flagged row wins, as the CUDA mask reads it)
-static inline void metal_fold_nf(uint32_t nf_mask, uint32_t scan, int T, const int64_t* pos_b, int64_t pos0,
-                                 uint32_t& mask_out, int& row_out, int64_t& pos_out) {
+static inline void metal_fold_nf(uint64_t nf_mask, uint32_t scan, int T, const int64_t* pos_b, int64_t pos0,
+                                 uint64_t& mask_out, int& row_out, int64_t& pos_out) {
     if (scan == 0) return;
     mask_out |= scan;
     row_out = -1;
@@ -5118,8 +6023,46 @@ static inline void metal_fold_nf(uint32_t nf_mask, uint32_t scan, int T, const i
 }
 #endif
 
+// Inspect only retired work. A missing owner or stale generation is fatal,
+// even when a projection also reported overflow in the same flight.
+bool Verifier::plan_complete(std::string& err) {
+    namespace f=haro::kernels::mih5::v42;
+    f::Latch status{};
+    std::memcpy(&status,h_plan_err_,sizeof status);
+    if(h_trace6_ && haro::v095::tracing())report6();
+    // Words 4 and 5 count completed and planned row folds on this replay.
+    // A missing layer, arrival or fold cannot retire a stale output.
+    if(mih6_generation_ && fusion6_==unsigned(ri556::Mode::last) &&
+       (status.flight[0]!=status.flight[1] ||
+        status.flight[1]!=folds6_))status.plan|=32;
+    outcome_=f::classify(status);
+    if (outcome_==f::Result::ok) {
+#if defined(HARO_MIH5_CUDA)
+        if (mih_ && mih_->is_mih7() && mih_->ordinary7() && !mih_->ordinary7()->finish(cs_, err)) {
+            last_t_=0; last_batch_=false; tree_commit_ready_=false;
+            return false;
+        }
+#endif
+        return true;
+    }
+    const auto& d=status.first;
+    std::fprintf(stderr,"[%s] plan=%u numeric=%u stage=%u layer=%u down=%u row_or_hit=%u abs_bits=%08x pre=%u post=%u lane=%u sign=%u\n",
+                 mih6_generation_?(mih_->is_mih7()?"mih7":"mih6"):"mih5",status.plan,status.numeric,d.stage,d.layer_family>>1,d.layer_family&1,d.index,d.magnitude,
+                 status.trace>>28,(status.trace>>21)&127,(status.trace>>16)&31,(status.trace>>15)&1);
+    last_t_=0; last_batch_=false; tree_commit_ready_=false;
+    err=numerical_discard() ? "verify: numerical discard" : "verify: invalid plan or stale descriptor";
+    return false;
+}
+
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
+    if(!free6(err))return false;
+#if defined(HARO_MIH5_CUDA)
+    if(wave2_) discard_forest();
+    journal6_ready_=false;
+#endif
+    if (mih5_pending() && !wait_commit(err)) return false;
+    outcome_=haro::kernels::mih5::v42::Result::ok;
     tree_commit_ready_ = false;
     const bool measure = spec_measure_;
     // Clear this borrow and propagated stage borrows on every exit.
@@ -5219,6 +6162,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                              static_cast<long long>(live_ctx));
             }
             if (any_changed) {
+                drop_proposals(true);
                 for (auto& row : exec_) {
                     for (auto& e : row) {
                         if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
@@ -5293,15 +6237,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (do_ple) {
         if (tree_rec_) {
             for (int t = 0; t < T; ++t) {
-                const int p = h_tree_meta_[t];
                 int32_t prev[2];
-                if (p < 0) {
-                    prev[0] = ss.ple_prev[0];
-                    prev[1] = ss.ple_prev[1];
-                } else {
-                    prev[0] = (p == 0) ? ss.ple_prev[1] : tokens[p - 1];
-                    prev[1] = tokens[p];
-                }
+                haro::tree::ple_pair(h_tree_meta_,t,tokens,ss.ple_prev,prev);
                 ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
                 ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
             }
@@ -5350,7 +6287,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ms_host += ms_since(t0);
         VDBG("staged; launching\n");
         if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
-        if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+        if (ar_on() && h_plan_err_ && !reset_plan(T,err)) return false;
+        if(!stage6(T,tree_rec_?ri556::Route::tree:ri556::Route::solo,err))return false;
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
@@ -5385,16 +6323,18 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 }
             });
         }
-        const int G_launch = groups_[T] > 0 ? groups_[T] : 1;
+        const int G_launch = haro::v095::plan_groups(groups_[T],tree_rec_);
         if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
             if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss_->k, 1, G_launch)) {
                 err = "verify: peer autonomous window launch failed";
                 return false;
             }
         }
-        launch_o.emplace(active_exec(sel_long_, T), cs_, device_, threaded_launch,
+        // A partial MIH6 graph has no CPU expert doorbells. Submit on the
+        // lease-owning thread, including the route snapshot and tail event.
+        if(!partial6_ && !ticket6_)launch_o.emplace(active_exec(sel_long_, T), cs_, device_, threaded_launch,
                          [this] { (void) release_gpu_waits(5000); });
-        const cudaError_t le = launch_o->status();
+        const cudaError_t le = launch_o ? launch_o->status() : launch6(active_exec(sel_long_,T));
         if (probe_this) {
             probe_done.store(true, std::memory_order_release);
             probe_th.join();
@@ -5404,20 +6344,21 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
 #else
         haro::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
-        const int G_launch = groups_[T] > 0 ? groups_[T] : 1;
+        const int G_launch = haro::v095::plan_groups(groups_[T],tree_rec_);
         if (peer_ != nullptr && peer_->valid() && peer_autonomous_) {
             if (!peer_->launch_window(parity_, lb_, le_, T, (int) ss_->k, 1, G_launch)) {
                 err = "verify: peer autonomous window launch failed";
                 return false;
             }
         }
-        const cudaError_t le = cudaGraphLaunch(active_exec(sel_long_, T), cs_);
+        const cudaError_t le = launch6(active_exec(sel_long_, T));
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
+        if (le==cudaSuccess && !batch_rec_) last_work_=config_work(T);
         graph_launched = true;
-        if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+        if (le != cudaSuccess) { if(ticket6_)return fault6(err,cudaGetErrorString(le)); if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
 #if defined(HARO_VERIFY_HGL)
-        (void) launch_o->query();
+        if(launch_o)(void) launch_o->query();else (void)cudaStreamQuery(cs_);
 #else
         (void) cudaStreamQuery(cs_);
 #endif
@@ -5449,7 +6390,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
-    const int G = groups_[T] > 0 ? groups_[T] : 1;
+    const int G = haro::v095::plan_groups(groups_[T],tree_rec_);
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
     const int64_t steps = (le_ - lb_) * G;
     if (ar_on() && !test_stall) {
@@ -5612,19 +6553,22 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const bool ok = next_->run(T, tokens, pos0, pool, next_user_, out, err);
         const OnDevice back(device_);
         const cudaError_t se = cudaStreamSynchronize(cs_);
-        if (copy_used_) {
-            cudaStreamSynchronize(copy_);
-            copy_used_ = false;
-        }
-        if (!ok) return false;
-        if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
-        if (handoff_failed(err)) return false;   // a middle stage of three or more: its own hand-in
-        if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871, as below
-            *(volatile uint32_t*) h_plan_err_ = 0;
-            err = "verify: the all-resident plan met an expert that is not in VRAM (the residency table changed during the window)";
+        const auto copied=copy_used_ ? cudaStreamSynchronize(copy_) : cudaSuccess;
+        copy_used_=false;
+        if (copied!=cudaSuccess || se!=cudaSuccess) {
+            outcome_=haro::kernels::mih5::v42::Result::device;
+            err=std::string("verify: drain: ")+cudaGetErrorString(se!=cudaSuccess ? se : copied);
             return false;
         }
-        commit_pending_ = false;
+        if (!ok) return false;
+        if (handoff_failed(err)) return false;   // a middle stage of three or more: its own hand-in
+        if (mih5_workers_ && h_plan_err_ && haro::v095::tracing()) {
+            const uint32_t mask=static_cast<volatile uint32_t*>(h_plan_err_)[2];
+            if (mask&1) haro::v095::trace("mih5_v3_tc8",T,4);
+            if (mask&2) haro::v095::trace("mih5_v3_thin",T,4);
+        }
+        commit_pending_=false;
+        if (ar_on() && h_plan_err_ && !solo_complete(T,err)) return false;
         if (prof_on_ && G == 1) collect_profile();
         if (tap_split_ && !batch_rec_) tap_write(T, tokens, pos0);   // the chain is synced: every stage's taps are final
         return true;
@@ -5643,25 +6587,28 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
 #endif
     trace_ev("SYNC", -1, -1, 0);
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    const cudaError_t se = ticket6_ ? cudaEventSynchronize(compute6_) : cudaStreamSynchronize(cs_);
     trace_ev("SYNCED", -1, -1, (int64_t) se);
-    if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+    const auto copy_result=copy_used_ ? cudaStreamSynchronize(copy_) : cudaSuccess;
+    copy_used_=false;
+    if (se!=cudaSuccess || copy_result!=cudaSuccess) {
+        if(ticket6_)return fault6(err,"RI556 solo drain failure");
+        outcome_=haro::kernels::mih5::v42::Result::device;
+        err=std::string("verify: drain: ")+cudaGetErrorString(se!=cudaSuccess ? se : copy_result);
+        return false;
+    }
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
     if (haro::kernels::bounded_spin_take() != 0u) {   // -1 (: qualified): a capped GPU flag wait read a flag that never came: nothing of this window is used
         err = "verify: a GPU flag wait hit the HARO_BOUNDED_SPIN cap; the window is discarded";
         return false;
     }
-    if (ar_on() && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
-        *(volatile uint32_t*) h_plan_err_ = 0;
-        err = "verify: the all-resident plan met an expert that is not in VRAM (the residency table changed during the window)";
-        return false;
+    if (mih5_workers_ && h_plan_err_ && haro::v095::tracing()) {
+        const uint32_t mask=static_cast<volatile uint32_t*>(h_plan_err_)[2];
+        if (mask&1) haro::v095::trace("mih5_v3_tc8",T,4);
+        if (mask&2) haro::v095::trace("mih5_v3_thin",T,4);
     }
-    commit_pending_ = false;
-    progress_at("verify window: waiting for the expert copies", (int64_t) T);
-    if (copy_used_) {
-        cudaStreamSynchronize(copy_);   // no host function of this window may raise flag B in the next one
-        copy_used_ = false;
-    }
+    commit_pending_=false;
+    if (ticket6_ ? !join6(T,err) : (ar_on() && h_plan_err_ && !solo_complete(T,err))) return false;
     if (h_bal_ != nullptr && !all_resident_ && !bal_paused_) pcie_balance_window(steps, G);
     if (prof_on_ && G == 1) collect_profile();   // the window's GPU stage stamps
     // ---- a sampled or penalized request: the head's sampling again, host-side so its parameters are this call's
@@ -5721,6 +6668,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             return false;
         }
     }
+    if(!check6(T,head_sampling_ && (sampled || hist_d_!=nullptr || sampling_.logit_bias!=nullptr || has_sbias),err))return false;
     if (measure) {
         for (int t = 0; t < T; ++t)
             if (((volatile int32_t*) h_out_)[t] == haro::core::proposal::kProposalSamplerErrorToken) {
@@ -5739,7 +6687,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
     }
     if (tap_file_ != nullptr && !batch_rec_) tap_write(T, tokens, pos0);
-    note_nonfinite(T, nullptr);
+    if(!ticket6_)note_nonfinite(T, nullptr);
+    if (mih6_generation_ && nonfinite_row()>=0) {
+        outcome_=haro::kernels::mih5::v42::Result::discard;
+        last_t_=0;tree_commit_ready_=false;err="verify: nonfinite MIH6 logits";return false;
+    }
     // HARO_LOGITS_DUMP=<path> (debug tap, off by default): the window's logits as the sampler saw them, written
     // AFTER the window (the stream is synchronised above and the graph capture is over, so a plain copy is legal -
     // the same place HARO_DBG_NAN copies from).  One record is
@@ -5794,6 +6746,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     ++windows;
     progress_at("decode");
     progress_beat();
+    journal6_ready_=snapshot6_!=nullptr;
     return true;
 }
 
@@ -5850,7 +6803,7 @@ void Verifier::set_plan_slot(int grp) {
     sink_.ptr2 = sink_.ptr + cap;
     sink_.start2 = base + ptr_off + 4 * cap;
     sink_.dst2 = (unsigned long long*) (base + dst2_off_);
-    const int G = last_batch_ ? 1 : (groups_[last_t_] > 0 ? groups_[last_t_] : 1);
+    const int G = last_batch_ ? 1 : haro::v095::plan_groups(groups_[last_t_],tree_rec_);
     const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * haro::kernels::cpu::expert_layout().max_blob);
     sink_.device_hits_only = !last_batch_ && device_hits_active();
@@ -5936,6 +6889,29 @@ void Verifier::ensure_head_logits(int T) {
         }
     }
     head_bitplane_used_ = false;
+}
+
+bool Verifier::exact_row(int64_t pos,float* logits,std::string& err) {
+    if(next_ || last_t_!=1 || last_pos0_!=pos || last_batch_ || !logits ||
+       n_vocab_!=248320 || nonfinite_row()>=0 || std::getenv("HARO_NAN_INJECT") || std::getenv("HARO_FORCE_FAULT")){
+        err="invalid exact row, position, vocabulary or fault injection";return false;
+    }
+    const OnDevice on_device(device_);
+#if defined(HARO_GPU_METAL)
+    if(!haro::metal_engine::window_copy_logits(metal_,0,logits)){err="Metal copy";return false;}
+#else
+    // Never consume the unmaterialized argmax-only or a failed split-head buffer.
+    if(!head_logits_ || head_bitplane_used_ || (head_ && head_->is_split() && head_->max_split_t()<1)){
+        err="unavailable full head";return false;
+    }
+    ensure_full_logits(1,false);
+    if(cudaPeekAtLastError()!=cudaSuccess || cudaStreamSynchronize(cs_)!=cudaSuccess ||
+       cudaMemcpy(logits,head_logits_,248320*sizeof(float),cudaMemcpyDeviceToHost)!=cudaSuccess){
+        err="head completion or copy failed";return false;
+    }
+#endif
+    for(int i=0;i<248320;++i)if(!std::isfinite(logits[i])){err="nonfinite exact logit";return false;}
+    return true;
 }
 
 bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out,
@@ -6059,7 +7035,40 @@ void Verifier::flush_deferred_sealkv(SessionState& sx, const int32_t* dev_pos, i
     }
 }
 
+bool Verifier::prepare_commit6(int n,std::string& err) {
+    if(!ticket6_ || !g_commit_async)return true;
+    std::lock_guard<std::recursive_mutex> guard(publication6_);
+    const auto& f=flight6_;
+    if(!ready6(err) || f.phase!=ri556::Phase::valid || f.nonce!=replay6_ ||
+       !(key6()==f.key) || !mih6_bound(err) || f.count!=last_t_ || n<1 || n>last_t_ ||
+       prepared6_ || (snapshot6_ && !journal6_ready_)) {
+        err="RI556 invalid private prefix";return false;
+    }
+    if(f.self || f.route!=ri556::Route::solo || !commit_exec_)return true;
+    for(int a=0;a<n;++a)if(f.pos[a]!=last_pos0_+a || f.tokens[a]!=last_tokens_[a]) {
+        err="RI556 stale private prefix";return false;
+    }
+    const OnDevice on_device(device_);
+    h_commit_[0]=n;h_commit_[1]=n-1;
+    for(int a=0;a<max_t_;++a)h_commit_[2+a]=a<n?int32_t(last_pos0_+a):-1;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    haro_store_fence();
+    if(cudaGraphLaunch(commit_exec_,cs_)!=cudaSuccess ||
+       cudaEventRecord(commit_done_,cs_)!=cudaSuccess)return fault6(err,"RI556 private commit launch failed");
+    prepared6_=n;
+    return true;
+}
+
 bool Verifier::commit(int n_keep, std::string& err) {
+    std::unique_lock<std::recursive_mutex> bank(publication6_,std::defer_lock);
+    if(ticket6_) {
+        bank.lock();
+        if(!ready6(err) || flight6_.phase!=ri556::Phase::valid) {
+            err="RI556 requires a validated successor";return false;
+        }
+    }
+    if (!mih6_bound(err)) return false;
+    if (mih5_pending() && !wait_commit(err)) return false;
     tree_commit_ready_ = false;
 #if defined(HARO_GPU_METAL)
     return haro::metal_engine::window_commit(metal_, n_keep, err);
@@ -6067,15 +7076,25 @@ bool Verifier::commit(int n_keep, std::string& err) {
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
     const Clock::time_point t0 = Clock::now();
-    h_commit_[0] = n_keep;
-    h_commit_[1] = n_keep - 1;
+    haro::ri554::Journal accepted6{};
+    if((snapshot6_ || ticket6_) && ((snapshot6_ && !journal6_ready_) || (length6_ && n_keep!=length6_) || !accepted6.linear(last_t_,n_keep,length6_?path6_:nullptr))) {
+        err="verify: no verified MIH6 prefix";return false;
+    }
+    if(prepared6_ && prepared6_!=n_keep) {err="RI556 changed private prefix";return false;}
+    if(!begin_commit6(accepted6,err))return false;
+    journal6_ready_=false;
+    // The private launch may still be reading the mapped keep list.
+    if(!prepared6_) {
+        h_commit_[0] = n_keep;
+        h_commit_[1] = n_keep - 1;
+    }
     bool seal_hit = false;
-    for (int t = 0; t < max_t_; ++t) {
+    for (int t = 0; !prepared6_ && t < max_t_; ++t) {
         const int32_t pos = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
         h_commit_[2 + t] = pos;
         if (pos >= 0 && (pos & 63) == 63) seal_hit = true;
     }
-    const bool self_done = (last_t_ == 1 && !always_publish_ && one_token_self_commit());
+    const bool self_done = (ticket6_ && flight6_.self) || (last_t_ == 1 && !always_publish_ && !mih6_generation_ && one_token_self_commit());
     const bool one_tok_seal = self_done && seal_hit && haro_sealkv_b64_deferred();
     if (self_done) {
         // r73 unified commit-seal: under HARO_SEALKV_B64=1, seal completed 64-token page identically to T>1.
@@ -6084,7 +7103,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
             haro::kernels::copy_i32_from_mapped(commit_ + 2, m_commit_ + 2, n_keep, cs_);
             flush_deferred_sealkv(*ss_, commit_ + 2, n_keep);
         }
-    } else {
+    } else if(!prepared6_) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         // HARO_COMMIT_TIMING=1 (measurement only): the commit graph's GPU time, from an event pair around it (read at the
         // next commit, when the pair has long completed); printed every 300 commits
@@ -6109,10 +7128,40 @@ bool Verifier::commit(int n_keep, std::string& err) {
         const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
         if (le == cudaSuccess && seal_hit) flush_deferred_sealkv(*ss_, commit_ + 2, n_keep);
         if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
-        if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
+        if (le != cudaSuccess) { if(ticket6_)return fault6(err,cudaGetErrorString(le)); err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
     }
-    if (!self_done || one_tok_seal) {
-        if (!g_commit_async || next_ != nullptr) {
+    bool publish = !self_done || one_tok_seal;
+    if (ss_->qsa_states != nullptr) {
+        const ModelGeometry& g = *g_;
+        int64_t qsa_index = 0;
+        for (int64_t l = 0; l < lb_; ++l) if (is_qsa_layer(g, l)) ++qsa_index;
+        for (int64_t l = lb_; l < le_; ++l) {
+            if (!is_qsa_layer(g, l)) continue;
+            QsaState& st = ss_->qsa_states[qsa_index++];
+            if (st.splat.enabled && !splat6_) {
+                publish = true;
+                haro::kernels::haro_splat_kv_compress_ready_cuda(st.splat, last_pos0_ + n_keep, cs_);
+            }
+        }
+    }
+    if(!publish6(err))return false;
+    if (ple_stage())   // stages that share one session must advance it once
+        for (int t = 0; t < n_keep; ++t) {
+            ss_->ple_prev[0] = ss_->ple_prev[1];
+            ss_->ple_prev[1] = last_tokens_[t];
+        }
+    if (partb_state_ != nullptr && mih_ != nullptr && mih_->active()) {
+        publish = true;
+        if (!haro_partb_on_commit_linear(partb_state_, const_cast<haro::core::MihRuntime*>(mih_), n_keep, slot_off_d_, cs_)) {
+            released_.store(true);
+            err="verify: failed committed hotpin upload or publication. Discard this session";
+            return false;
+        }
+    }
+    // Publish the complete accepted state. The linear and leaf paths
+    // share this point after tap promotion, Splat, PLE and tier updates.
+    if (publish && !ticket6_) {
+        if (snapshot6_ || !g_commit_async || next_ != nullptr) {
             const cudaError_t se = cudaStreamSynchronize(cs_);
             if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
         } else {
@@ -6122,44 +7171,42 @@ bool Verifier::commit(int n_keep, std::string& err) {
             commit_pending_ = true;
         }
     }
-    if (ss_->qsa_states != nullptr) {
-        const ModelGeometry& g = *g_;
-        int64_t qsa_index = 0;
-        for (int64_t l = 0; l < lb_; ++l) if (is_qsa_layer(g, l)) ++qsa_index;
-        for (int64_t l = lb_; l < le_; ++l) {
-            if (!is_qsa_layer(g, l)) continue;
-            QsaState& st = ss_->qsa_states[qsa_index++];
-            if (st.splat.enabled) {
-                haro::kernels::haro_splat_kv_compress_ready_cuda(st.splat, last_pos0_ + n_keep, cs_);
-            }
-        }
-    }
-    if (ple_stage())   // stages that share one session must advance it once
-        for (int t = 0; t < n_keep; ++t) {
-            ss_->ple_prev[0] = ss_->ple_prev[1];
-            ss_->ple_prev[1] = last_tokens_[t];
-        }
-    if (partb_state_ != nullptr && mih_ != nullptr && mih_->active()) {
-        haro_partb_on_commit_linear(partb_state_, const_cast<haro::core::MihRuntime*>(mih_), n_keep, slot_off_d_, cs_);
-    }
     ms_commit += ms_since(t0);
+#if defined(HARO_MIH5_CUDA)
+    if(snapshot6_ && !partial6_->commit(snapshot6_,max_t_,accepted6)) {
+        released_.store(true);err="verify: MIH6 publication failed, reload required";return false;
+    }
+#endif
     return next_ == nullptr || next_->commit(n_keep, err);
 }
 
 bool Verifier::run_tree(const haro::vxdf::VxdfTreeSpec& tree, int64_t pos0, PoolMultiFn pool, void* user,
                         int32_t* out, std::string& err) {
+    if (mih5_pending() && !wait_commit(err)) return false;
+    outcome_=haro::kernels::mih5::v42::Result::ok;
     tree_commit_ready_ = false;
-    if (tree.spine_len < 1 || tree.spine_len > tree.n_nodes || tree.n_nodes > 16 ||
+    if (tree.spine_len < 1 || tree.spine_len > tree.n_nodes || tree.n_nodes > haro::tree::wave ||
         pos0 < 0 || pos0 > INT32_MAX - tree.n_nodes) {
         err = "verify: invalid branch extent"; return false;
     }
-    for (int t = 0; t < tree.n_nodes; ++t) {
-        const int parent = tree.parent[t];
-        if (!haro::continuation::ancestry(t, tree.spine_len, parent, tree.depth[t], tree.ancestor_mask[t])) {
-            err = "verify: invalid branch ancestry"; return false;
+    if (tree.continuing && !ri510::policy().w11 && !haro::v095::enabled("HARO_RI510_CONT_FORK")) {
+        err="verify: continuing path disabled"; return false;
+    }
+    for(int t=0;t<tree.n_nodes;++t) h_tree_meta_[t]=tree.parent[t];
+    if (!haro::tree::schedule(h_tree_meta_,tree.n_nodes,tree.spine_len,int32_t(pos0),
+                              tree.continuing ? tree.token_id : nullptr)) {
+        err="verify: invalid tree topology"; return false;
+    }
+    for (int t=0;t<tree.n_nodes;++t) {
+        if (tree.token_id[t]<0 || tree.token_id[t]>=n_vocab_ || tree.depth[t]!=h_tree_meta_[haro::tree::depths+t] ||
+            tree.ancestor_mask[t]!=haro::tree::ancestors(h_tree_meta_,t)) {
+            err="verify: invalid branch ancestry"; return false;
         }
     }
-    if (!tree.has_branches() || tree.n_nodes <= 1) {
+    fork_stats_={};
+    if(ri510::policy().w11) fork_stats_=haro::tree::index_sides(h_tree_meta_,fork_snapshot_!=nullptr);
+    static const bool fused=haro::v095::enabled("HARO_V096_FUSED_TREE_MK");
+    if ((!tree.has_branches() && !fused) || tree.n_nodes <= 1) {
         return run(tree.spine_len, tree.token_id, pos0, pool, user, out, err);
     }
     const int T = tree.n_nodes;
@@ -6175,6 +7222,7 @@ bool Verifier::run_tree(const haro::vxdf::VxdfTreeSpec& tree, int64_t pos0, Pool
         h_tok_[t] = tree.token_id[t];
         last_tokens_[t] = tree.token_id[t];
         haro::kernels::qsa_step_fill(h_step_ + t * haro::kernels::kStepCount, pos0 + t, s);
+        if (fused) continue;  // tree_stage derives all three RoPE views on device.
         const int32_t rope_pos = (int32_t) (pos0 + (int64_t) tree.depth[t]);
         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = rope_pos;
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rope_pos;
@@ -6182,10 +7230,6 @@ bool Verifier::run_tree(const haro::vxdf::VxdfTreeSpec& tree, int64_t pos0, Pool
     }
     last_t_ = T;
     last_pos0_ = pos0;
-    for (int t = 0; t < 16; ++t) h_tree_meta_[t] = (t < T) ? (int32_t) tree.parent[t] : -1;
-    h_tree_meta_[16] = tree.spine_len;
-    h_tree_meta_[17] = (int32_t) pos0;
-    h_tree_meta_[18] = T;
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;
@@ -6203,23 +7247,36 @@ bool Verifier::run_tree(const haro::vxdf::VxdfTreeSpec& tree, int64_t pos0, Pool
 }
 
 bool Verifier::commit_tree(int spine_keep, int accepted_leaf, std::string& err) {
+    std::unique_lock<std::recursive_mutex> bank(publication6_,std::defer_lock);
+    if(ticket6_) {
+        bank.lock();
+        if(!ready6(err) || flight6_.phase!=ri556::Phase::valid) {
+            err="RI556 requires a validated successor";return false;
+        }
+    }
+    if (!mih6_bound(err)) return false;
+    if (mih5_pending() && !wait_commit(err)) return false;
     if (accepted_leaf < 0) {
         return commit(spine_keep, err);
     }
     const OnDevice on_device(device_);
-    if (!tree_commit_ready_ || !haro::continuation::leaf_commit(accepted_leaf, last_t_, h_tree_meta_[16],
-                                                           spine_keep, h_tree_meta_) ||
-        h_tree_meta_[17] != last_pos0_ ||
-        h_tree_meta_[18] != last_t_) {
+    int path[haro::tree::wave], keep=0;
+    if (!tree_commit_ready_ || !haro::tree::winner(h_tree_meta_,last_t_,spine_keep,accepted_leaf,path,keep) ||
+        h_tree_meta_[haro::tree::position] != last_pos0_ ||
+        h_tree_meta_[haro::tree::count] != last_t_) {
         err = "verify: commit_tree indices out of range";
         return false;
     }
     using namespace haro::kernels;
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
+    if(ticket6_){length6_=keep;std::copy_n(path,keep,path6_);}
     tree_commit_ready_ = false;
-    const int dst_row = spine_keep;
-    const int src_row = accepted_leaf;
+    // Gather in ascending order. A surviving row never moves right, so a
+    // destination cannot overwrite a later source. Publish once after gather.
+    for(int dst_row=spine_keep;dst_row<keep;++dst_row) {
+    const int src_row=path[dst_row];
+    if (src_row==dst_row) continue;
     const int64_t MT = max_t_;
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, ID = g.idx_key_dim;
     int64_t n_gdn = 0, n_qsa = 0, gdn_ord0 = 0, qsa_ord0 = 0;
@@ -6233,7 +7290,7 @@ bool Verifier::commit_tree(int spine_keep, int accepted_leaf, std::string& err) 
         tree_copy_layer_rows_f32(gate_L_ + (size_t) gdn_ord0 * MT * HV, MT * HV, HV, src_row, dst_row, (int) n_gdn, cs_);
         tree_copy_layer_rows_f32(beta_L_ + (size_t) gdn_ord0 * MT * HV, MT * HV, HV, src_row, dst_row, (int) n_gdn, cs_);
     }
-    // 2. Promote accepted leaf's drafter tap row so DFlash2/Vortex-D sees the exact accepted path.
+    // 2. Promote accepted leaf's drafter tap row so DFlash2 sees the exact accepted path.
     if (tap_dev_ != nullptr && !tap_layers_.empty()) {
         const int64_t tap_stride = (int64_t) tap_layers_.size() * g.n_embd;
         tree_copy_layer_rows_f32(tap_dev_, tap_stride * MT, tap_stride, src_row, dst_row, 1, cs_);
@@ -6252,7 +7309,7 @@ bool Verifier::commit_tree(int spine_keep, int accepted_leaf, std::string& err) 
     for (int64_t qi = qsa_ord0; qi < qsa_ord0 + n_qsa; ++qi) {
         const QsaState& st = ss_->qsa_states[qi];
         if (st.splat.enabled) {
-            haro_splat_kv_copy_cell_cuda(st.splat, src_pos, dst_pos, cs_);
+            haro_splat_kv_copy_cell_cuda(overlay6(st.splat), src_pos, dst_pos, cs_);
             continue;
         }
         if (st.seal_stage_k && st.seal_stage_v) {
@@ -6301,7 +7358,11 @@ bool Verifier::commit_tree(int spine_keep, int accepted_leaf, std::string& err) 
         }
     }
     last_tokens_[dst_row] = last_tokens_[src_row];
-    if (!commit(spine_keep + 1, err)) return false;
+    }
+    // All selected rows move toward lower addresses in increasing order.
+    if(!ticket6_ && snapshot6_ && journal6_ready_)for(int l=0;l<40;++l)for(int t=0;t<keep;++t)
+        if(path[t]!=t)std::copy_n(snapshot6_+8*(l*max_t_+path[t]),8,snapshot6_+8*(l*max_t_+t));
+    if (!commit(keep, err)) return false;
     // Ensure promoted tap_dev_ row (and KV/GDN state) on cs_ is 100% landed before drafter reads tap_dev_ on its stream.
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) {
@@ -6317,21 +7378,113 @@ bool Verifier::commit_deferred() const {
     return false;   // the Metal window keeps its own bookkeeping: never dropped
 #else
     if (last_t_ < 1) return false;
-    const bool self = last_t_ == 1 && !always_publish_ && one_token_self_commit();   // as commit() above
+    const bool self = (ticket6_ && flight6_.phase==ri556::Phase::valid && flight6_.self) || (last_t_ == 1 && !always_publish_ && !mih6_generation_ && one_token_self_commit());   // as commit() above
     return !self && (next_ == nullptr || next_->commit_deferred());
 #endif
 }
 
+bool Verifier::mih5_snapshot(mih5_commit::Ticket& dst, bool prefixes) const {
+    if (!mih_ || !mih5_batch_tile_ || last_t_<=0 || last_t_>max_t_ ||
+        last_t_>haro::kernels::kWindowMaxT || !h_plan_err_ || !h_commitb_ ||
+        !ar_on() || released_.load() || !last_batch_ || !commit_done_ ||
+        mih_->mih5_pool_epoch()!=mih5_pool_epoch_ || mih_->base_vram_ptr()!=hits_.cache_base ||
+        outcome_!=haro::kernels::mih5::v42::Result::ok || nonfinite_row()>=0) return false;
+    dst.owner=std::this_thread::get_id();
+    dst.generation=mih5_event_gen_;
+    dst.epoch=mih5_pool_epoch_;
+    dst.scratch=mih5_scratch_gen_;
+    dst.nonce=mih5_nonce_;
+    dst.tile=mih5_batch_tile_;
+    dst.event=uintptr_t(commit_done_);
+    dst.mapped=uintptr_t(h_plan_err_);
+    dst.keep=uintptr_t(h_commitb_);
+    dst.key=bkey(last_rows_,last_t_,row_base_);
+    const auto it=commit_bm_.find(dst.key);
+    if (it==commit_bm_.end()) return false;
+    dst.graph=uintptr_t(it->second);
+    std::memcpy(&dst.latch,h_plan_err_,sizeof dst.latch);
+    dst.slots.clear();
+    dst.prefixes.clear();
+    for (int t=0;t<last_t_;++t) {
+        const int slot=last_rows_[t];
+        if (slot<0 || size_t(slot)>=slots_.size() || !slots_[slot]) return false;
+        dst.slots.push_back({slot,last_pos_b_[t],uintptr_t(slots_[slot])});
+        if (prefixes && (!t || slot!=last_rows_[t-1])) {
+            const auto* p=h_commitb_+size_t(slot)*(max_t_+2);
+            dst.prefixes.insert(dst.prefixes.end(),p,p+max_t_+2);
+        }
+    }
+    return dst.valid();
+}
+
+bool Verifier::mih5_commit_failed(const char* why,std::string& err) {
+    err=std::string("verify: MIH5 commit: ")+why;
+    released_.store(true);
+    last_batch_=false;
+    last_t_=0;
+    outcome_=haro::kernels::mih5::v42::Result::device;
+    // Retain ownership until destruction. No fallback after a failed launch.
+    if (cs_) (void)cudaStreamSynchronize(cs_);
+    if (haro::v095::tracing())
+        std::fprintf(stderr,"[haro-v095-trace] path=mih5_v42_failed nonce=%u faults=%llu reason=%s\n",
+                     mih5_nonce_,(unsigned long long)++mih5_faults_,why);
+    return false;
+}
+
+bool Verifier::publish_to(cudaStream_t reader,std::string& err) {
+    if(!ready6(err))return false;
+    if(ticket6_ && !flight6_.idle()) {err="RI556 successor not published";return false;}
+#if defined(HARO_GPU_METAL)
+    (void)reader; (void)err;
+    return true;
+#else
+    if (next_ || !reader) return wait_commit(err);
+    if (!commit_pending_ || reader==cs_) return true;
+    const OnDevice on_device(device_);
+    const auto rc=cudaStreamWaitEvent(reader,commit_done_,0);
+    if (rc==cudaSuccess) return true;
+    if (mih5_pending()) return mih5_commit_failed(cudaGetErrorString(rc),err);
+    err=std::string("verify: commit reader fence: ")+cudaGetErrorString(rc);
+    return false;
+#endif
+}
+
 bool Verifier::wait_commit(std::string& err) {
+    if(!ready6(err))return false;
 #if defined(HARO_GPU_METAL)
     (void) err;
     return true;
 #endif
+    if (mih5_pending()) {
+        namespace mc=mih5_commit;
+        if (mih5_ticket_.owner!=std::this_thread::get_id()) {
+            err="verify: MIH5 commit belongs to a different thread";
+            return false;
+        }
+        const OnDevice on_device(device_);
+        if (!commit_pending_ || !commit_done_ || uintptr_t(commit_done_)!=mih5_ticket_.event)
+            return mih5_commit_failed("missing or replaced event",err);
+        auto rc=cudaEventQuery(commit_done_);
+        if (rc==cudaErrorNotReady) {
+            // Keep phase 4 and all resources pinned until the blocking wait completes.
+            rc=cudaEventSynchronize(commit_done_);
+        }
+        if (rc!=cudaSuccess) return mih5_commit_failed(cudaGetErrorString(rc),err);
+        mih5_commit::Ticket live;
+        if (!mih5_snapshot(live,true) ||
+            mc::retire(mih5_flight_state_.load(std::memory_order_acquire),mc::Event::done,
+                       mih5_ticket_,live)!=mc::Action::release)
+            return mih5_commit_failed("stale event, slot or descriptor",err);
+        last_batch_=false;
+        commit_pending_=false;
+        mih5_flight_state_.store(mc::idle,std::memory_order_release);
+        return true;
+    }
     if (commit_pending_) {
         const OnDevice on_device(device_);
-        commit_pending_ = false;
         const cudaError_t se = cudaEventSynchronize(commit_done_);
         if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
+        commit_pending_ = false;
     }
     return next_ == nullptr || next_->wait_commit(err);
 }
@@ -6340,8 +7493,51 @@ bool Verifier::wait_commit(std::string& err) {
 // ================================ BATCH WINDOWS (see init_slots) ================================
 
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {
+    if(!free6(err))return false;
+    if(ticket6_)for(size_t j=0;j<slots.size();j++)
+        if(!slots[j] || std::find(slots.begin(),slots.begin()+j,slots[j])!=slots.begin()+j) {
+            err="RI556 duplicate batch owner";return false;
+        }
+#if defined(HARO_MIH5_CUDA)
+    if(wave2_) discard_forest();
+    journal6_ready_=false;
+#endif
+    if (mih5_pending() && !wait_commit(err)) return false;
     const OnDevice on_device(device_);
     if (g_ == nullptr || ss_ == nullptr) { err = "verify: init_slots before init"; return false; }
+    if (ri549_tile_ || ri549_6_) {
+        for (size_t j=0;j<slots.size();++j) {
+            const auto* x=slots[j];
+            if (!x || !x->gdn_state || !x->qsa_states || x->qsa_ord0!=0 ||
+                x->qsa_alloc!=g_->n_qsa_layers() || (ss_->ple.ready() && !x->ple_hist)) {
+                err="verify: RI549 missing slot storage"; return false;
+            }
+            // Cold immutable CoW pages can be shared. Open TQT blocks,
+            // Splat hot rows and the indexer tail must be writable per slot.
+            for (int64_t q=0;q<x->qsa_alloc;++q) {
+                const auto& z=x->qsa_states[q];
+                if ((z.kv_tqt>0 && (!z.seal_stage_k || !z.seal_stage_v || !z.tqt_sealed_end)) ||
+                    (z.splat.enabled && (!z.splat.hot_ring_k || !z.splat.hot_ring_v))) {
+                    err="verify: RI549 missing mutable KV storage"; return false;
+                }
+                for (size_t a=0;a<j;++a) {
+                    const auto& y=slots[a]->qsa_states[q];
+                    if ((z.idx_tail && z.idx_tail==y.idx_tail) ||
+                        (z.kv_tqt>0 && (z.seal_stage_k==y.seal_stage_k || z.seal_stage_v==y.seal_stage_v ||
+                                        z.tqt_sealed_end==y.tqt_sealed_end)) ||
+                        (z.splat.enabled && (z.splat.hot_ring_k==y.splat.hot_ring_k ||
+                                             z.splat.hot_ring_v==y.splat.hot_ring_v))) {
+                        err="verify: RI549 aliased mutable KV storage"; return false;
+                    }
+                }
+            }
+            for (size_t a=0;a<j;++a)
+                if (slots[a]->gdn_state==x->gdn_state || slots[a]->qsa_states==x->qsa_states ||
+                    (x->ple_hist && slots[a]->ple_hist==x->ple_hist)) {
+                    err="verify: RI549 aliased mutable slot storage"; return false;
+                }
+        }
+    }
     if (slots.empty()) {
         err = "verify: init_slots needs at least one session";
         return false;
@@ -6400,6 +7596,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     commitb_ = (int32_t*) d;
     tail_snap_b_ = (float*) ((uint8_t*) d + a);
     slots_ = slots;
+    if(ticket6_)for(auto* slot:slots_)if(!init6(slot,err))return false;
     slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
     slot_bias_dev_.assign(slots.size(), nullptr);
     slot_tail_.assign(slots.size(), {});
@@ -6409,7 +7606,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         for (const SessionState* x : slots)
             for (int64_t j = 0; j < x->qsa_alloc && !any_splat; ++j)
                 any_splat = x->qsa_states[x->qsa_ord0 + j].splat.enabled;
-        if (ln != nullptr && ln[0] == '1' && any_splat && splat_lane_s_[0] == nullptr) {
+        if (!splat6_ && ln != nullptr && ln[0] == '1' && any_splat && splat_lane_s_[0] == nullptr) {
             bool ok = cudaEventCreateWithFlags(&splat_lane_fork_, cudaEventDisableTiming) == cudaSuccess;
             for (int k = 0; k < 4 && ok; ++k)
                 ok = cudaStreamCreateWithFlags(&splat_lane_s_[k], cudaStreamNonBlocking) == cudaSuccess &&
@@ -6455,7 +7652,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             }
         }
         // B1 (Haro v13 r7b): ensure Cascade-QSA whenever ANY Splat-KV slot exists with lanes, CoW, or coalesce.
-        if (any_splat && (splat_lane_s_[0] != nullptr || haro::kernels::haro_splat_kv_cow_on() ||
+        if (!splat6_ && any_splat && (splat_lane_s_[0] != nullptr || haro::kernels::haro_splat_kv_cow_on() ||
                           haro::kernels::haro_cross_stream_coalesce_on())) {
             int64_t max_pages = 0;
             for (const SessionState* x : slots)
@@ -6528,7 +7725,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
 }
 
 bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::string& err) {
-    if (batch_self_commits(rows, S)) return true;   // the window keeps its rows: no commit graph
+    if (batch_self6_ || (!mih6_generation_ && !mih5_batch_tile_ && batch_self_commits(rows, S))) return true;   // the window keeps its rows: no commit graph
     cudaGraphExec_t& cex = commit_bm_[bkey(rows, S, hbase)];
     if (cex != nullptr) return true;
     using namespace haro::kernels;
@@ -6555,28 +7752,36 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
             if (!is_qsa_layer(g, l)) {
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
-                // HARO_BATCH_GDN_GROUPS=1: one-row groups (no --batch-mtp proposals) commit their recurrence
-                // in one launch for all slots; the conv commits stay per slot
-                bool one_row = S <= 8;
-                for (int t = 1; one_row && t < S; ++t) one_row = rows[t] != rows[t - 1];
-                haro::kernels::GdnGroups gg;
+                // MIH5 flight validation precedes any deferred commit. Keep
+                // both recurrent and convolution launches bounded per strip.
+#if !defined(HARO_GPU_METAL) && !defined(HARO_USE_HIP)
+                if (ri549_group_ || ((g_batch_gdn_groups || mih5_batch_tile_) && one_row_per_slot(rows,S))) {
+                    for(int t=0;t<S;) {
+                        GdnGroups gg;
+                        while(t<S && gg.n<kGdnStrip) {
+                            auto& sx=*slots_[size_t(rows[t])];
+                            const int j=gg.n++;
+                            gg.state[j]=private6(sx.gdn_state)+size_t(gdn_index-sx.gdn_ord0)*gdn_floats;
+                            gg.keep[j]=commitb_+size_t(rows[t])*CB;
+                            gg.first[j]=t;
+                            t=ri549_group_ ? ri549::end(rows,S,t) : t+1;
+                            gg.ntok[j]=t-gg.first[j];
+                        }
+                        gdn_commit_groups(gg,qkv_L_+size_t(gdn_index)*MT*C,int(C),gdn_state_s_u32(g),
+                                          h_L_+size_t(gdn_index)*MT*C,gate_L_+size_t(gdn_index)*MT*HV,
+                                          beta_L_+size_t(gdn_index)*MT*HV,int(g.ssm_k_heads),int(HV),cs_);
+                    }
+                } else
+#endif
                 for (int t = 0; t < S;) {
                     const int first = t;
                     while (t < S && rows[t] == rows[first]) ++t;
                     SessionState& sx = *slots_[(size_t) rows[first]];
                     const int32_t* keep = commitb_ + (size_t) rows[first] * CB;
-                    float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
+                    float* state = private6(sx.gdn_state) + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
                     float* conv = state + gdn_state_s_u32(g);
                     gdn_conv_commit(conv, qkv_L_ + (size_t) gdn_index * MT * C + (size_t) first * C,
                                     (int) C, keep, cs_);
-                    if (g_batch_gdn_groups && one_row) {
-                        gg.state[gg.n] = state;
-                        gg.keep[gg.n] = keep;
-                        gg.first[gg.n] = first;
-                        gg.ntok[gg.n] = 1;
-                        ++gg.n;
-                        continue;
-                    }
                     gdn_step_norm_multi(state, h_L_ + (size_t) gdn_index * MT * C + (size_t) first * C, (int) C,
                                         gate_L_ + (size_t) gdn_index * MT * HV + (size_t) first * HV,
                                         beta_L_ + (size_t) gdn_index * MT * HV + (size_t) first * HV,
@@ -6585,11 +7790,6 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                                         (int) HV, t - first, keep, cs_,
                                         t - first > 1 ? t - first : 0);   // a 1-row group keeps the 0.1.39 kernel
                 }
-                if (gg.n > 0)
-                    gdn_step_norm_groups(gg, h_L_ + (size_t) gdn_index * MT * C, (int) C,
-                                         gate_L_ + (size_t) gdn_index * MT * HV, beta_L_ + (size_t) gdn_index * MT * HV,
-                                         z_, (const float*) wnm->data, EPS, y_dummy_, (int) g.ssm_k_heads, (int) HV, true,
-                                         cs_);
                 ++gdn_index;
             } else {
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
@@ -6599,9 +7799,9 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     while (t < S && rows[t] == rows[first]) ++t;
                     const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qsa_index];
                     if (st.lsa_rank > 0 || st.splat.enabled) continue;
-                    copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS,
+                    copy_from_mapped(private6(st.idx_tail), tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS,
                                      TS, cs_);
-                    const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    const QsaIndexerBuffers ib{private6(st.idx_tail), private6(st.idx_dead), private6(st.idx_pooled), private6(st.idx_block_pos)};
                     const int64_t idx_mc = (st.idx_pooled_rows >= 2 && s.idx_block > 0)
                         ? std::min<int64_t>(st.max_cells, (st.idx_pooled_rows - 1) * s.idx_block)
                         : st.max_cells;
@@ -6618,7 +7818,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
             for (int t = 0; t < S;) {
                 const int first = t;
                 while (t < S && rows[t] == rows[first]) ++t;
-                copy_indexed(slots_[(size_t) rows[first]]->ple_hist, hist_snap_ + (size_t) first * HS,
+                copy_indexed(private6(slots_[(size_t) rows[first]]->ple_hist), hist_snap_ + (size_t) first * HS,
                              HS, commitb_ + (size_t) rows[first] * CB + 1, HS, cs_);
             }
     } catch (const std::exception& e) {
@@ -6644,6 +7844,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
 // ---- HARO_PIPED_MTP: commits after the verdict (see the header)
 
 bool Verifier::init_deferred_commit(int rows, std::string& err) {
+    if (mih5_pending() && !wait_commit(err)) return false;
     const OnDevice on_device(device_);
     if (slots_.empty()) { err = "verify: init_deferred_commit before init_slots"; return false; }
     if (rows < 1) { err = "verify: init_deferred_commit needs at least one row"; return false; }
@@ -6761,7 +7962,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                         while (t < S && rows[t] == rows[first]) ++t;
                         SessionState& sx = *slots_[(size_t) rows[first]];
                         const int32_t* keep = commitd_ + (size_t) rows[first] * CB;
-                        float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
+                        float* state = private6(sx.gdn_state) + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
                         float* conv = state + gdn_state_s_u32(g);
                         const int64_t row = gdn_index * R + hbase + first;
                         gdn_conv_commit(conv, dc_qkv_ + (size_t) row * C, (int) C, keep, cs_);
@@ -6781,8 +7982,8 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                         while (t < S && rows[t] == rows[first]) ++t;
                         const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qsa_index];
                         if (st.lsa_rank > 0 || st.splat.enabled) continue;
-                        copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS, TS, cs_);
-                        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                        copy_from_mapped(private6(st.idx_tail), tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS, TS, cs_);
+                        const QsaIndexerBuffers ib{private6(st.idx_tail), private6(st.idx_dead), private6(st.idx_pooled), private6(st.idx_block_pos)};
                         const int64_t idx_mc = (st.idx_pooled_rows >= 2 && s.idx_block > 0)
                             ? std::min<int64_t>(st.max_cells, (st.idx_pooled_rows - 1) * s.idx_block)
                             : st.max_cells;
@@ -6799,7 +8000,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                 for (int t = 0; t < S;) {
                     const int first = t;
                     while (t < S && rows[t] == rows[first]) ++t;
-                    copy_indexed(slots_[(size_t) rows[first]]->ple_hist, dc_hist_ + (size_t) (hbase + first) * HS, HS,
+                    copy_indexed(private6(slots_[(size_t) rows[first]]->ple_hist), dc_hist_ + (size_t) (hbase + first) * HS, HS,
                                  commitd_ + (size_t) rows[first] * CB + 1, HS, cs_);
                 }
         } catch (const std::exception& e) {
@@ -6816,6 +8017,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
 
 bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                                  std::string& err) {
+    if (splat6_ || ri549_6_ || (mih6_generation_ && !ticket6_) || mih5_batch_request_) { err="verify: this overlay requires synchronous run_slot_rows"; return false; }
     const OnDevice on_device(device_);
     if (dc_rows_ < 1) { err = "verify: batch_launch_rows without init_deferred_commit"; return false; }
     if (b_running_) { err = "verify: batch_launch_rows while this stage is busy"; return false; }
@@ -6826,9 +8028,10 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     staging_deferred_ = false;
     if (!staged || !capture_deferred(rows, S, hbase, err)) return false;
     const auto key = bkey(rows, S, hbase);
-    cudaError_t le = cudaGraphLaunch(exec_bm_[key], cs_);
+    if(ticket6_ && (!reset_plan(S,err,true) || !stage6(S,ri556::Route::deferred,err)))return false;
+    cudaError_t le = launch6(exec_bm_[key]);
     if (le == cudaSuccess) le = cudaGraphLaunch(save_bm_[key], cs_);   // the rows the commit replays, kept for it
-    if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
+    if (le != cudaSuccess) return fault6(err,cudaGetErrorString(le));
     (void) cudaStreamQuery(cs_);
     b_k_ = 0;
     b_steps_ = le_ - lb_;
@@ -6839,7 +8042,25 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
 
 bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
                                  const int64_t* pos, std::string& err) {
+    std::unique_lock<std::recursive_mutex> bank(publication6_,std::defer_lock);
+    if(ticket6_) {
+        bank.lock();
+        if(!ready6(err) || flight6_.phase!=ri556::Phase::valid) {
+            err="RI556 requires a validated successor";return false;
+        }
+    }
+    if (mih5_pending() && !wait_commit(err)) return false;
     const OnDevice on_device(device_);
+    ri554::Journal kept{};
+    if(ticket6_) {
+        const auto& f=flight6_;
+        if(f.route!=ri556::Route::deferred || !rows || !tokens || !pos || f.count!=S || f.base!=hbase ||
+           !std::equal(rows,rows+S,f.slot) || !std::equal(tokens,tokens+S,f.tokens) ||
+           !std::equal(pos,pos+S,f.pos) || !kept.batch(S,rows,keep,int(slots_.size()))) {
+            err="RI556 unverified deferred rows";return false;
+        }
+        if(!begin_commit6(kept,err))return false;
+    }
     const auto it = dcommit_bm_.find(bkey(rows, S, hbase));
     if (it == dcommit_bm_.end() || it->second == nullptr) { err = "verify: a deferred commit without its window"; return false; }
     const int64_t CB = 2 + max_t_;
@@ -6869,8 +8090,13 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
         for (const auto& h : seal_hits)
             flush_deferred_sealkv(*slots_[(size_t) h.slot], commitd_ + (size_t) h.slot * CB + 2, h.n);
     }
-    if (le != cudaSuccess) { err = std::string("verify: deferred commit launch: ") + cudaGetErrorString(le); return false; }
+    if (le != cudaSuccess) return fault6(err,cudaGetErrorString(le));
     (void) cudaStreamQuery(cs_);
+    if(!publish6(err))return false;
+#if defined(HARO_MIH5_CUDA)
+    if(ticket6_ && snapshot6_ && !partial6_->commit(snapshot6_,max_t_,kept))
+        return fault6(err,"RI556 deferred heat failure");
+#endif
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens), the accepted rows only
         for (int t = 0; t < S;) {
             const int first = t;
@@ -6885,6 +8111,7 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
 }
 
 bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err) {
+    if (mih5_pending() && !wait_commit(err)) return false;
     evicted = false;
     auto old = exec_bm_.end();
     uint64_t oldest = UINT64_MAX;
@@ -6918,6 +8145,7 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
 }
 
 bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
+    if (mih5_pending() && !wait_commit(err)) return false;
     dropped = 0;
     if (prelaunched_ != 0) {
         err = "verify: a prelaunched window is pending; its graph cannot be dropped";
@@ -6927,6 +8155,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
         err = "verify: synchronizing before dropping the window graphs failed";
         return false;
     }
+    dropped+=drop_proposals(true);
     for (int s = 0; s < 2; ++s)
         for (int t = 0; t <= haro::kernels::kVerifyLongT; ++t) {
             for (cudaGraphExec_t* e : {&exec_[s][t], &exec_nr_[s][t], &exec_mih_base_[s][t]})
@@ -6941,6 +8170,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
 }
 
 bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
+    if (mih5_pending() && !wait_commit(err)) return false;
     evicted = false;
     if (no_window_eviction_ || keep_t < 1) return true;
     bool have[haro::kernels::kWindowMaxT + 1] = {};
@@ -7112,6 +8342,7 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
 }
 
 bool Verifier::prepare(int T, bool& no_vram, std::string& err) {
+    if (mih5_pending() && !wait_commit(err)) return false;
     no_vram = false;
 #if defined(HARO_GPU_METAL)
     (void) T;
@@ -7132,15 +8363,30 @@ bool Verifier::prepare(int T, bool& no_vram, std::string& err) {
 
 bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tokens, const int64_t* pos,
                            std::string& err) {
+    if(!free6(err))return false;
     using namespace haro::kernels;
-    // the row layout: a slot may own a contiguous group of rows (--batch-mtp), also across the stages of a layer split,
-    // whose hand-off buffers hold kVerifyNarrowT rows, or set_handoff_rows' (a stage that hands rows on or takes them); a
-    // batch window keeps kVerifyMaxT rows (the row tables below) when max_t is longer (--lookup-max-t)
-    if (const char* why = batch_rows_error(rows, S, pos, (int) slots_.size(), std::min(max_t_, kVerifyMaxT), hbase,
+    if (ri549_tile_ || ri549_6_) {
+        if (hbase || !tap_on_ || !tap_batch_ || !tap_dev_ || !commit_done_ ||
+            (ri549_6_ ? (!ticket6_ || partial6_ || !descriptors6_ || !all_resident_ || hits_.blob!=16 ||
+                         !mih6_bound(err) || !mih6_generation_ || mih5_batch_tile_ || staging_deferred_ || next_ ||
+                         lb_ || le_!=40 || dc_rows_ || !nan_guard_on()) :
+                        (mih5_batch_request_!=ri549_tile_ || !haro_sealkv_b64_deferred()))) {
+            err=ri549_6_?"verify: RI549 requires DFlash2 batch taps, resident MIH6 and synchronous private Flight6":
+                "verify: RI549 requires DFlash2 batch taps, synchronous MIH5 and deferred SealKV";
+            return false;
+        }
+        if (const char* why=ri549_window_.bind(rows,S,tokens,pos,int(slots_.size()),
+                                               std::min(max_t_,kVerifyMaxT),n_vocab_)) {
+            err=std::string("verify: RI549 layout: ")+why;
+            return false;
+        }
+    } else if (const char* why = batch_rows_error(rows, S, pos, (int) slots_.size(), std::min(max_t_, kVerifyMaxT), hbase,
                                            next_ != nullptr || lb_ > 0, handoff_rows_ > 0 ? handoff_rows_ : kVerifyNarrowT)) {
         err = why;
         return false;
     }
+    batch_self6_=ticket6_ && !ri549_6_ && !staging_deferred_ && !dc_rows_ && !always_publish_ &&
+                 batch_self_commits(rows,S);
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (!wait_commit(err)) return false;
     const ModelGeometry& g = *g_;
@@ -7150,6 +8396,44 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             return false;
         }
     refresh_ar();
+#if defined(HARO_MIH5_CUDA)
+    mih5_batch_tile_=0;
+    if (mih5_batch_request_) {
+        namespace m5=haro::kernels::mih5;
+        const bool resident=ar_on() && mih_ && mih_->is_mih5() && hits_.blob==8 &&
+            hits_.d_res && mih_->base_vram_ptr()==hits_.cache_base && hits_.cache_base;
+        const bool dense=ss_->k==8 && g.n_expert==256 && g.n_embd==2048 &&
+            !(haro_moe_topp_is_enabled() && haro_moe_topp_get_thresh()<1.f);
+        // --spec-split describes solo verify. record_window keeps G=1 in
+        // batch graphs, including a DFlash2 run with several physical rows.
+        const bool single_device=lb_==0 && le_==40 && g.n_layers==40 && !next_ && (!split_ || ri549_tile_) &&
+            !remote_opt_ && !always_publish_;
+        const bool sync=hbase==0 && !staging_deferred_ && !retain_rec_ && !tree_rec_ &&
+            !b_running_.load() && mih5_flight_state_.load()==1;
+        if (!mih_ || mih_->mih5_pool_epoch()!=mih5_pool_epoch_) {
+            err="verify: stale MIH5 batch pool, reinitialize"; return false;
+        }
+        const bool stable=hit_scratch_ && plan_ && parts_ && hit_out_ && mixed_ && ids_ && w_ &&
+                          m_plan_err_ && h_plan_err_ &&
+            !(uintptr_t(hit_scratch_)&15) && !(uintptr_t(m_plan_err_)&15) && mih5_workers_>0;
+        if (m5::v4::eligible(mih5_batch_request_,S,std::min(max_t_,kVerifyMaxT),resident,sync,dense,single_device,stable))
+            mih5_batch_tile_=mih5_batch_request_;
+        else {
+            if (!mih5_trace_.empty()) {
+                const int why=!resident ? 0 : !sync ? 1 : !dense ? 2 : !single_device ? 3 : !stable ? 4 : 5;
+                const char* reason=ri549::reason(resident,sync,dense,single_device,stable);
+                const auto n=++mih5_trace_[S].fallback[why];
+                std::fprintf(stderr,"[haro-v095-trace] path=mih5_v4_batch_fallback count=%llu rows=%d tile=%d reason=%s reason_count=%llu\n",
+                             (unsigned long long)++mih5_fallbacks_,S,mih5_batch_request_,reason,n);
+            }
+            if (ri549_tile_) {
+                err=std::string("verify: RI549 refused before capture: ")+
+                    ri549::reason(resident,sync,dense,single_device,stable);
+                return false;
+            }
+        }
+    }
+#endif
     haro::kernels::haro_splat_kv_cascade_tick();   // VM r61 b16: between batch steps (gate + async counter report)
     // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
     // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
@@ -7244,7 +8528,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     last_t_ = S;
     for (int t = 0; t < S; ++t) last_rows_[t] = rows[t];
     row_base_ = hbase;   // the graphs' key (and nothing else) reads it until the next stage_batch
-    last_batch_ = true;
+    last_batch_ = !mih6_generation_ && !mih5_batch_tile_;
     for (int t = 0; t < S; ++t) { last_tokens_[t] = tokens[t]; last_pos_b_[t] = pos[t]; }
     ms_host += ms_since(t0);
     return true;
@@ -7259,6 +8543,8 @@ bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolM
 
 bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
                              void* user, int32_t* out, std::string& err) {
+    if (mih5_pending() && !wait_commit(err)) return false;
+    outcome_=haro::kernels::mih5::v42::Result::ok;
 #if defined(HARO_GPU_METAL)
     // each row runs in its slot's state and commits there (a one-token window); nothing is left for commit_slots
     if (S < 1 || S > (int) haro::kernels::kVerifyMaxT) { err = "verify: batch window size out of range"; return false; }
@@ -7296,10 +8582,51 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
     const ModelGeometry& g = *g_;
-    if (pre_launch_ && !pre_launch_(cs_, err)) return false;
-    if (!stage_batch(rows, S, 0, tokens, pos, err)) return false;
-    const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
-    if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
+    if (mih5_batch_request_) {
+        unsigned idle=0;
+        if (!mih5_flight_state_.compare_exchange_strong(idle,1)) {
+            err="verify: MIH5 synchronous flight already outstanding"; return false;
+        }
+    }
+    if ((pre_launch_ && !pre_launch_(cs_, err)) || !stage_batch(rows, S, 0, tokens, pos, err)) {
+        if (mih5_batch_request_) mih5_flight_state_.store(0);
+        return false;
+    }
+    // Unsupported layouts use the existing graph. Keep ownership through
+    // its synchronous launch too, so a second caller cannot change its key.
+    struct FallbackOwner {
+        std::atomic<unsigned>* state;
+        ~FallbackOwner() { if (state) state->store(0); }
+    } fallback_owner{mih5_batch_request_ && !mih5_batch_tile_ ? &mih5_flight_state_ : nullptr};
+    auto abort_flight=[&]() {
+        if (mih5_batch_tile_) {
+            last_batch_=false; last_t_=0;
+            released_.store(true); // private KV, PLE or taps may be dirty. Never reissue this session.
+        }
+        return false;
+    };
+#if defined(HARO_MIH5_CUDA)
+    if (mih5_batch_tile_) {
+        namespace v2=haro::kernels::mih5::v2;
+        if (mih5_nonce_>=v2::max_nonce) {
+            if (!mih5_trace_.empty())
+                std::fprintf(stderr,"[haro-v095-trace] rows=%d tile=%d nonce_errors=%llu exhausted=1\n",
+                             S,mih5_batch_tile_,++mih5_trace_[S].nonce_errors);
+            err="verify: MIH5 flight nonce exhausted"; return abort_flight();
+        }
+        const uint32_t id=++mih5_nonce_;
+        const v2::Flight flight{id,id*41u,0,0,0,0,0,0};
+        std::memset(h_plan_err_,0,sizeof(haro::kernels::mih5::v42::Latch));
+        std::memcpy(h_plan_err_+4,&flight,sizeof flight);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        haro_store_fence();
+        last_batch_=false;
+    }
+#endif
+    if (mih6_generation_ && !reset_plan(S,err,true)) return false;
+    if(!stage6(S,ri556::Route::batch,err))return false;
+    const cudaError_t le = launch6(exec_bm_[bkey(rows, S, 0)]);
+    if (le != cudaSuccess) { if(ticket6_)return fault6(err,cudaGetErrorString(le)); err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return abort_flight(); }
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
@@ -7318,15 +8645,89 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
             haro_store_fence();
             *flag = 1;
         }
-        const cudaError_t se = cudaStreamSynchronize(cs_);
-        if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
-        cudaStreamSynchronize(copy_);
+        const cudaError_t se = ticket6_ ? cudaEventSynchronize(compute6_) : cudaStreamSynchronize(cs_);
+        const auto copied=cudaStreamSynchronize(copy_);
+        if (se!=cudaSuccess || copied!=cudaSuccess) {
+            if(ticket6_)return fault6(err,"RI556 batch drain failure");
+            outcome_=haro::kernels::mih5::v42::Result::device;
+            err=std::string("verify batch: drain: ")+cudaGetErrorString(se!=cudaSuccess ? se : copied);
+            return abort_flight();
+        }
+#if defined(HARO_MIH5_CUDA)
+        if (mih6_generation_ && (ticket6_ ? !join6(S,err) : (!mih6_bound(err) || !plan_complete(err)))) {
+            last_t_=0;last_batch_=false;return false;
+        }
+        if (mih5_batch_tile_) {
+            namespace v2=haro::kernels::mih5::v2;
+            v2::Flight f{};
+            std::memcpy(&f,h_plan_err_+4,sizeof f);
+            const auto bad=*static_cast<volatile uint32_t*>(h_plan_err_);
+            if (copied!=cudaSuccess || mih_->mih5_pool_epoch()!=mih5_pool_epoch_ ||
+                !v2::completed(f,mih5_nonce_,S,mih5_batch_tile_,bad)) {
+                if (!mih5_trace_.empty()) {
+                    auto& a=mih5_trace_[S];
+                    a.nonce_errors+=f.nonce!=mih5_nonce_ || f.next!=41u*mih5_nonce_+40u;
+                    std::fprintf(stderr,"[haro-v095-trace] rows=%d tile=%d nonce_errors=%llu expected=%u nonce=%u next=%u status=%u\n",
+                                 S,mih5_batch_tile_,a.nonce_errors,mih5_nonce_,f.nonce,f.next,bad);
+                }
+                outcome_=haro::kernels::mih5::v42::Result::invalid;
+                err="verify: invalid MIH5 flight, abort all slots and reinitialize, status="+std::to_string(bad);
+                return abort_flight();
+            }
+            if (!plan_complete(err)) {
+                if (!numerical_discard()) return abort_flight();
+                mih5_flight_state_.store(0,std::memory_order_release);
+                return false;
+            }
+            if (!mih5_trace_.empty()) {
+                auto& a=mih5_trace_[S];
+                ++a.replays; a.tc8+=f.tc8; a.tc16+=f.tc16; a.padded+=f.padded;
+                if (ri549_tile_)
+                    std::fprintf(stderr,"[haro-v095-trace] path=ri549_df2_flight nonce=%u rows=%d slots=%d longest=%d tile=%d "
+                                 "tc8=%u tc16=%u hits=%u group_commit=%d taps=%d scale=%d scalar=0\n",
+                                 f.nonce,S,ri549_window_.groups,ri549_window_.longest,mih5_batch_tile_,
+                                 f.tc8,f.tc16,f.hits,int(ri549_group_),int(tap_batch_),int((mih5_sched_>>12)&1u));
+                if (f.tc8) haro::v095::trace("mih5_v4_batch_tc8",S,f.tc8);
+                if (f.tc16) haro::v095::trace("mih5_v4_batch_tc16",S,f.tc16);
+                std::fprintf(stderr,"[haro-v095-trace] flight=%u rows=%d tile=%d pitch=%d hits=%u tc8=%u tc16=%u padded=%u replays=%llu total_tc8=%llu total_tc16=%llu total_padded=%llu nonce_errors=%llu gu_cap=%d down_cap=%d\n",
+                             f.nonce,S,mih5_batch_tile_,8*max_t_,f.hits,f.tc8,f.tc16,f.padded,
+                             a.replays,a.tc8,a.tc16,a.padded,a.nonce_errors,mih5_gu_workers_,4*mih5_workers_);
+            }
+        }
+#else
+        (void)copied;
+#endif
         if (prof_on_) collect_profile();
         ++windows;
         if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
-        if (!sample_rows(S, err)) return false;
+        if (!sample_rows(S, err)) return abort_flight();
         for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-        note_nonfinite(S, last_pos_b_);
+        if(!ticket6_)note_nonfinite(S, last_pos_b_);
+        if (mih6_generation_ && nonfinite_row()>=0) {
+            outcome_=haro::kernels::mih5::v42::Result::discard;
+            last_t_=0;last_batch_=false;err="verify batch: nonfinite MIH6 logits";return false;
+        }
+        if (mih6_generation_) {last_batch_=true;journal6_ready_=snapshot6_!=nullptr;}
+        if(ri549_6_ && haro::v095::tracing())
+            std::fprintf(stderr,"[haro-v095-trace] ri549_6 nonce=%llu rows=%d groups=%d mode=%u\n",
+                        (unsigned long long)replay6_,S,ri549_window_.groups,fusion6_);
+        if (mih5_batch_tile_) {
+            if (nonfinite_row()>=0) {
+                outcome_=haro::kernels::mih5::v42::Result::discard;
+                last_t_=0; last_batch_=false;
+                mih5_flight_state_.store(0,std::memory_order_release);
+                err="verify batch: nonfinite logits";
+                return false;
+            }
+            last_batch_=true;
+            if ((ri549_tile_ || mih5_commit_requested()) && commit_done_) {
+                if (!++mih5_event_gen_ || !mih5_snapshot(mih5_ticket_,false)) {
+                    err="verify: invalid precommit ticket";
+                    return abort_flight();
+                }
+            }
+            mih5_flight_state_.store(2,std::memory_order_release);
+        }
         progress_at("decode");
         progress_beat();
         return true;
@@ -7397,20 +8798,61 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     return true;
 }
 
-bool Verifier::commit_slots(std::string& err) {
+bool Verifier::commit_slots(std::string& err, mih5_commit::Permit permit) {
     std::vector<int> keep(slots_.size(), 0);
     for (int t = 0; t < last_t_; ++t) ++keep[(size_t) last_rows_[t]];
-    return commit_slot_prefixes(keep.data(), err);
+    return commit_slot_prefixes(keep.data(), err, permit);
 }
 
-bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
+bool Verifier::commit_slot_prefixes(const int* keep, std::string& err, mih5_commit::Permit permit) {
+    std::unique_lock<std::recursive_mutex> bank(publication6_,std::defer_lock);
+    if(ticket6_) {
+        bank.lock();
+        if(!ready6(err) || flight6_.phase!=ri556::Phase::valid) {
+            err="RI556 requires a validated successor";return false;
+        }
+    }
 #if defined(HARO_GPU_METAL)
     (void) keep;   // (greedy one-row windows, committed by window_run_slots)
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
     return true;
 #endif
     const OnDevice on_device(device_);
+    if (!mih6_bound(err)) return false;
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
+    haro::ri554::Journal accepted6{};
+    if((snapshot6_ || ticket6_) && ((snapshot6_ && !journal6_ready_) || !accepted6.batch(last_t_,last_rows_,keep,int(slots_.size())))) {
+        err="verify: no verified MIH6 batch prefixes";return false;
+    }
+    if(ri549_6_ && (!ri549_window_.accepts(last_rows_,last_t_,last_tokens_,keep,int(slots_.size())) ||
+       !ticket6_ || !begin_commit6(accepted6,err))) {
+        if(err.empty())err="RI549 MIH6 refused changed prefix";
+        return false;
+    }
+    journal6_ready_=false;
+    const bool requested=mih5_commit_requested();
+    // Even synchronous RI549 commits must recheck the exact verified ticket.
+    const bool ticketed=(ri549_tile_ || requested) && commit_done_;
+    if (mih5_batch_tile_) {
+        if (ticketed && (mih5_flight_state_.load(std::memory_order_acquire)!=mih5_commit::verified ||
+                         mih5_ticket_.owner!=std::this_thread::get_id())) {
+            err="verify: MIH5 verdict belongs to a different thread";
+            return false;
+        }
+        unsigned verified=2;
+        if (!mih5_flight_state_.compare_exchange_strong(verified,3)) {
+            err="verify: stale or duplicate MIH5 batch verdict"; return false;
+        }
+        if (!keep || !mih_ || mih_->mih5_pool_epoch()!=mih5_pool_epoch_ || released_.load())
+            return mih5_commit_failed("invalid keeps or epoch",err);
+        if (ticketed) {
+            mih5_commit::Ticket now;
+            if (!mih5_snapshot(now,false) || !mih5_ticket_.matches(now))
+                return mih5_commit_failed("verified ticket changed",err);
+        }
+        if (ri549_tile_ && (!ticketed || !ri549_window_.accepts(last_rows_,last_t_,last_tokens_,keep,int(slots_.size()))))
+            return mih5_commit_failed("RI549 changed inputs or invalid prefix",err);
+    }
     const int S = last_t_;
     const Clock::time_point t0 = Clock::now();
     const int64_t CB = 2 + max_t_;
@@ -7422,28 +8864,31 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
         while (t < S && last_rows_[t] == last_rows_[first]) ++t;
         const int n = keep[last_rows_[first]];
         if (n < 1 || n > t - first) {
+            if (mih5_batch_tile_) return mih5_commit_failed("invalid accepted prefix",err);
             err = "verify: accepted prefix is outside its slot group";
             return false;
         }
         int32_t* c = h_commitb_ + (size_t) last_rows_[first] * CB;
-        c[0] = n;
-        c[1] = n - 1;
-        bool hit = false;
-        for (int j = 0; j < max_t_; ++j) {
-            const int32_t pj = j < n ? (int32_t) last_pos_b_[first + j] : -1;
-            c[2 + j] = pj;
-            if (pj >= 0 && (pj & 63) == 63) hit = true;
-        }
+        const bool hit=ri549::prefix(c,max_t_,last_pos_b_+first,n);
+        if (ticketed)
+            mih5_ticket_.prefixes.insert(mih5_ticket_.prefixes.end(),c,c+CB);
         if (hit) seal_hits.push_back({last_rows_[first], n});
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (!batch_self_commits(last_rows_, S)) {   // (else the window has kept its rows)
-        const cudaError_t le = cudaGraphLaunch(commit_bm_[bkey(last_rows_, S, row_base_)], cs_);
+    if(!ri549_6_ && !begin_commit6(accepted6,err))return false;
+    if ((!batch_self6_ && (mih6_generation_ || mih5_batch_tile_ || !batch_self_commits(last_rows_, S)))) {   // (else the window has kept its rows)
+        const auto found=commit_bm_.find(bkey(last_rows_, S, row_base_));
+        if (found==commit_bm_.end() || !found->second) {
+            if (mih5_batch_tile_) return mih5_commit_failed("missing graph",err);
+            err="verify: missing batch commit graph"; return false;
+        }
+        const cudaError_t le = cudaGraphLaunch(found->second, cs_);
+        if (mih5_batch_tile_ && le!=cudaSuccess) return mih5_commit_failed(cudaGetErrorString(le),err);
         if (le == cudaSuccess) {
             for (const auto& h : seal_hits)
                 flush_deferred_sealkv(*slots_[(size_t) h.slot], commitb_ + (size_t) h.slot * CB + 2, h.n);
         }
-        if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
+        if (le != cudaSuccess) return fault6(err,cudaGetErrorString(le));
     }
     // Flush newly cold Splat-KV hot-ring pages for every committed batch slot (prevents hot_ring wraparound
     // on long batch generations and enables compact RI-351a hot_cap=1024 with 100% lossless cold paging!).
@@ -7464,7 +8909,7 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
                 for (int64_t l = lb_; l < le_; ++l) {
                     if (!is_qsa_layer(g, l)) continue;
                     QsaState& st = sx.qsa_states[qsa_index++];
-                    if (st.splat.enabled) {
+                    if (st.splat.enabled && !splat6_) {
                         if (haro::kernels::haro_splat_kv_compress_ready_cuda(st.splat, seq_end, cs_) > 0) {
                             splat_flushed = true;
                         }
@@ -7473,17 +8918,8 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
             }
         }
     }
-    if (!batch_self_commits(last_rows_, S) || splat_flushed) {
-        if (!g_commit_async || next_ != nullptr) {
-            const cudaError_t se = cudaStreamSynchronize(cs_);
-            if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
-        } else {
-            const cudaError_t re = cudaEventRecord(commit_done_, cs_);
-            if (re != cudaSuccess) { err = std::string("verify: batch commit event: ") + cudaGetErrorString(re); return false; }
-            (void) cudaStreamQuery(cs_);
-            commit_pending_ = true;
-        }
-    }
+    if(!publish6(err))return false;
+    if(ticket6_)last_batch_=false;
     if (ple_stage())
         for (int t = 0; t < S;) {
             const int first = t;
@@ -7494,14 +8930,76 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
                 sx.ple_prev[1] = last_tokens_[u];
             }
         }
-    if (partb_state_ != nullptr && mih_ != nullptr && mih_->active()) {
-        haro_partb_on_commit_batch(partb_state_, const_cast<haro::core::MihRuntime*>(mih_), last_rows_, S, keep, slot_off_d_, cs_);
+    const bool tier_update=partb_state_ != nullptr && mih_ != nullptr && mih_->active();
+    if (tier_update) {
+        if (!haro_partb_on_commit_batch(partb_state_, const_cast<haro::core::MihRuntime*>(mih_), last_rows_, S, keep, slot_off_d_, cs_)) {
+            released_.store(true);
+            err="verify: failed committed hotpin upload or publication. Discard this session";
+            return false;
+        }
+    }
+    if (requested) {
+        const mih5_commit::Gate gate{
+            requested, mih5_batch_tile_!=0, g_commit_async,
+            !split_ && !remote_opt_ && !always_publish_, next_==nullptr,
+            ar_on() && mih_->base_vram_ptr()==hits_.cache_base && hits_.d_res,
+            mih5_flight_state_.load()==mih5_commit::committing && !b_running_.load(),
+            commit_done_!=nullptr, ticketed, !released_.load(), commit_pending_,
+            ple_stage(), !seal_hits.empty() && haro_sealkv_b64_deferred(), splat_flushed,
+            tier_update, adapt_gate_ || staging_deferred_ || retain_rec_ || tree_rec_, permit};
+        const char* reason=gate.blocked();
+        if (released_.load()) return mih5_commit_failed("cancelled transaction",err);
+        if (!reason) {
+            const auto rc=cudaEventRecord(commit_done_,cs_);
+            if (rc!=cudaSuccess) return mih5_commit_failed(cudaGetErrorString(rc),err);
+            commit_pending_=true;
+            ++mih5_eligible_;
+            mih5_flight_state_.store(mih5_commit::pending,std::memory_order_release);
+        }
+        if (haro::v095::tracing())
+            std::fprintf(stderr,"[haro-v095-trace] path=mih5_v42_commit nonce=%u eligible=%llu mode=%s faults=%llu\n",
+                mih5_nonce_,(unsigned long long)mih5_eligible_,reason ? reason : "pending",
+                (unsigned long long)mih5_faults_);
+        if (!reason) {
+            ms_commit+=ms_since(t0);
+            return true;
+        }
+    }
+    if (!ticket6_ && ((!batch_self6_ && (mih6_generation_ || mih5_batch_tile_ || !batch_self_commits(last_rows_, S))) || splat_flushed || tier_update)) {
+        if (snapshot6_ || mih5_batch_tile_ || !g_commit_async || next_ != nullptr) {
+            const cudaError_t se = cudaStreamSynchronize(cs_);
+            if (se!=cudaSuccess && mih5_batch_tile_) return mih5_commit_failed(cudaGetErrorString(se),err);
+            if (ticketed) {
+                mih5_commit::Ticket live;
+                if (!mih5_snapshot(live,true) || !mih5_ticket_.matches(live))
+                    return mih5_commit_failed("synchronous ticket changed",err);
+            }
+            if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
+        } else {
+            const cudaError_t re = cudaEventRecord(commit_done_, cs_);
+            if (re != cudaSuccess) { err = std::string("verify: batch commit event: ") + cudaGetErrorString(re); return false; }
+            (void) cudaStreamQuery(cs_);
+            commit_pending_ = true;
+        }
     }
     ms_commit += ms_since(t0);
+    if (mih5_batch_tile_) {
+        last_batch_=false;
+        mih5_flight_state_.store(0);
+    }
+#if defined(HARO_MIH5_CUDA)
+    if(snapshot6_) {
+        last_batch_=false;
+        if(!partial6_->commit(snapshot6_,max_t_,accepted6)) {
+            released_.store(true);err="verify: MIH6 batch publication failed, reload required";return false;
+        }
+    }
+#endif
     return next_ == nullptr || next_->commit_slot_prefixes(keep, err);
 }
 
 bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err) {
+    if (mih5_pending() && !wait_commit(err)) return false;
     if (next_ && !next_->set_slot_logit_bias(slot, bias, err)) return false;
     if (le_ >= 0 && le_ < g_->n_layers) return true;
     if (slot < 0 || slot >= (int) slot_bias_dev_.size()) return true;
@@ -7583,11 +9081,12 @@ bool Verifier::sample_rows(int S, std::string& err) {
         any = true;
     }
     if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
-    return true;
+    return check6(S,any,err);
 #endif
 }
 
 bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err) {
+    if (splat6_ || ri549_6_ || (mih6_generation_ && !ticket6_) || mih5_batch_request_) { err="verify: this overlay requires synchronous run_slot_rows"; return false; }
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
     if (b_running_) { err = "verify: batch_launch while this stage is busy"; return false; }
@@ -7595,8 +9094,9 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     for (int t = 0; t < S && t < haro::kernels::kVerifyMaxT; ++t) rows[t] = base + t;
     if (pre_launch_ && !pre_launch_(cs_, err)) return false;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
-    cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, base)], cs_);
-    if (le == cudaSuccess && !batch_self_commits(rows, S)) {   // (else the window has kept its rows itself)
+    if(ticket6_ && (!reset_plan(S,err,true) || !stage6(S,ri556::Route::batch,err)))return false;
+    cudaError_t le = launch6(exec_bm_[bkey(rows, S, base)]);
+    if (!ticket6_ && le == cudaSuccess && !batch_self_commits(rows, S)) {   // (else the window has kept its rows itself)
         le = cudaGraphLaunch(commit_bm_[bkey(rows, S, base)], cs_);   // right behind it: every row is kept
         if (le == cudaSuccess) {
             const int64_t CB = 2 + max_t_;
@@ -7606,9 +9106,9 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
             }
         }
     }
-    if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
+    if (le != cudaSuccess) return fault6(err,cudaGetErrorString(le));
     (void) cudaStreamQuery(cs_);
-    if (ple_stage())   // the host's side of the commit (the hash's last two tokens)
+    if (!ticket6_ && ple_stage())   // the host's side of the commit (the hash's last two tokens)
         for (int t = 0; t < S; ++t) {
             SessionState& sx = *slots_[(size_t) rows[t]];
             sx.ple_prev[0] = sx.ple_prev[1];
@@ -7723,14 +9223,22 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
     }
     const cudaError_t q = cudaStreamQuery(cs_);
     if (q == cudaErrorNotReady) return 0;
-    if (q != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(q); b_running_ = false; return -1; }
+    if (q != cudaSuccess) { if(ticket6_)fault6(err,"RI556 compute failure"); err = std::string("verify batch: ") + cudaGetErrorString(q); b_running_ = false; return -1; }
     const cudaError_t qc = cudaStreamQuery(copy_);   // no host function of this window may raise flag B in the next
     if (qc == cudaErrorNotReady) return 0;
+    if(qc!=cudaSuccess || (ticket6_ && (handoff_failed(err) || haro::kernels::bounded_spin_take()))) {
+        b_running_=false;fault6(err,"verify batch: copy or handoff failed");return -1;
+    }
+    if(ticket6_ && !join6(S,err)){b_running_=false;return -1;}
     if (prof_on_) collect_profile();
     if (last_stage()) {
         if (!sample_rows(S, err)) { b_running_ = false; return -1; }
+        if(ticket6_ && flight6_.route==ri556::Route::batch) {
+            last_batch_=true;journal6_ready_=snapshot6_!=nullptr;
+            if(!commit_slots(err)){b_running_=false;return -1;}
+        }
         for (int t = 0; t < S; ++t) b_out_[t] = ((volatile int32_t*) h_out_)[t];
-        note_nonfinite(S, last_pos_b_);
+        if(!ticket6_)note_nonfinite(S, last_pos_b_);
     }
     ++windows;
     b_running_ = false;
@@ -7900,6 +9408,7 @@ void Verifier::pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_
 }
 
 bool Verifier::prestage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2], std::string& err) {
+    if(!free6(err))return false;
     if (fl_active_) { err = "verify: a window is in flight on this verifier"; return false; }
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     if (pl_ple_rows_.empty()) { err = "verify: pipelined window not prepared (capture_all)"; return false; }
@@ -7911,6 +9420,9 @@ bool Verifier::prestage(int T, const int32_t* tokens, int64_t pos0, const int32_
 }
 
 bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
+    if(!free6(err))return false;
+    if (splat6_ || ri549_6_ || (mih6_generation_ && !ticket6_)) {err="MIH6 requires synchronous launch";return false;}
+    if (mih5_pending() && !wait_commit(err)) return false;
     const OnDevice on_device(device_);
     if (fl_active_) { err = "verify: a window is already in flight on this verifier"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
@@ -7963,7 +9475,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
         staged = pl_prev_[0] == ss.ple_prev[0] && pl_prev_[1] == ss.ple_prev[1];
     pl_prestaged_ = false;
     if (!staged) pl_stage(T, tokens, pos0, ss.ple_prev);
-    const int G = groups_[T] > 0 ? groups_[T] : 1;
+    const int G = haro::v095::plan_groups(groups_[T],tree_rec_);
     fl_T_ = T;
     fl_k_ = 0;
     fl_total_ = (le_ - lb_) * G;
@@ -7985,11 +9497,12 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
             return false;
         }
     }
-    const cudaError_t le = cudaGraphLaunch(exec_[sl][T], cs_);
+    if(ticket6_ && (!reset_plan(T,err) || !stage6(T,ri556::Route::pipeline,err)))return false;
+    const cudaError_t le = launch6(exec_[sl][T]);
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
-    if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+    if (le != cudaSuccess) { if(ticket6_)return fault6(err,cudaGetErrorString(le)); if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     if (fl_prof_) cudaMemcpyAsync(prof_pin_, prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost, cs_);
-    if (cudaEventRecord(ev_done_, cs_) != cudaSuccess) { err = "verify: event record failed"; return false; }
+    if (cudaEventRecord(ev_done_, cs_) != cudaSuccess)return fault6(err,"verify: event record failed");
     (void) cudaStreamQuery(cs_);   // WDDM: submit now
     fl_active_ = true;
     fl_since_ms_ = fl_flush_ms_ = fl_launch_ms_ = now_ms();
@@ -8053,7 +9566,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         progress_tick();
         return 1;
     }
-    const int G = groups_[T] > 0 ? groups_[T] : 1;
+    const int G = haro::v095::plan_groups(groups_[T],tree_rec_);
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
     while (fl_k_ < fl_total_) {
         const int64_t l = lb_ + fl_k_ / G;
@@ -8126,9 +9639,11 @@ bool Verifier::done(std::string& err) {
         }
         return false;
     }
-    if (q != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(q); return false; }
+    if (q != cudaSuccess) return fault6(err,cudaGetErrorString(q));
     if (copy_used_) {   // no host function of this window may raise flag B in the next one
-        if (cudaStreamQuery(copy_) == cudaErrorNotReady) return false;
+        const auto copied=cudaStreamQuery(copy_);
+        if(copied==cudaErrorNotReady)return false;
+        if(copied!=cudaSuccess)return fault6(err,"verify: asynchronous copy failure");
         copy_used_ = false;
     }
     return true;
@@ -8139,11 +9654,15 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     fl_active_ = false;
+    if(ticket6_ && cudaEventSynchronize(ev_done_)!=cudaSuccess)return fault6(err,"RI556 pipeline event");
     if (fl_prof_) accumulate_profile(prof_pin_);
     ++windows;
     trace_ev("DONE (pipelined)", -1, -1, (int64_t) (now_ms() - fl_launch_ms_));
     if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
     const int T = fl_T_;
+    if(ticket6_ && (handoff_failed(err) || haro::kernels::bounded_spin_take()))
+        return fault6(err,"RI556 pipeline handoff failure");
+    if(!join6(T,err))return false;
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     const bool has_sbias = sbias_count_ > 0 && m_sbias_ != nullptr;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr || has_sbias)) {
@@ -8159,14 +9678,17 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
             return false;
         }
     }
+    if(!check6(T,head_sampling_ && (sampled || hist_d_!=nullptr || sampling_.logit_bias!=nullptr || has_sbias),err))return false;
+    if(ticket6_)journal6_ready_=snapshot6_!=nullptr;
     if (out != nullptr)
         for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-    note_nonfinite(T, nullptr);
+    if(!ticket6_)note_nonfinite(T, nullptr);
     progress_beat();
     return true;
 }
 
 bool Verifier::pl_commit_async(int n_keep, std::string& err) {
+    if(ticket6_)return commit(n_keep,err);
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
     if (commit_exec_ == nullptr || ev_commit_ == nullptr) { err = "verify: pipelined commit not prepared"; return false; }
@@ -8205,6 +9727,282 @@ void Verifier::absorb_stats(Verifier& o) {
     o.prof_windows_ = 0;
 }
 
+#if !defined(HARO_GPU_METAL) && !defined(HARO_USE_HIP)
+// A deliberately narrow draft ablation. Reuse disposable buffers in stream order between
+// windows. Never enter record_window, write session positions, or change the target's K.
+bool Verifier::self_propose(int32_t anchor,int start,int end,int32_t& candidate,std::string& err) {
+    const haro::v095::SelfPlan policy{start,end};
+    if (!policy.valid()) return true;
+    return self_rows(&anchor,1,start,end-1,&candidate,err,true);
+}
+
+// Stage A always uses the resident base. Both the retained and router-only
+// paths use the checked MIH5 directory when the overlay has variable records.
+bool Verifier::retained_expert(int l,int n,cudaStream_t stream,std::string& err) {
+    using namespace haro::kernels;
+    if (mih6_generation_) {err="MIH6 requires a full route";return false;}
+    const auto& m=mih_->layer_dispatch_base(l);
+    const bool m5=mih_->is_mih5();
+    const haro::tree::SelfPlanLayout plan(n);
+    self_top1_plan(logits_,m.base_layer_dev,m5 ? 0 : m.base_expert_bytes,
+                   mih_->mih5_clusters(),mih_->mih5_layer_bytes(l),plan_,plan,stream);
+    const auto* ptr=reinterpret_cast<const unsigned long long*>(plan_+plan.ptr);
+    int rc;
+#if defined(HARO_MIH5_CUDA)
+    if (m5) {
+        rc=haro::kernels::mih5::grouped({m.base_layer_dev,mih_->mih5_clusters()},ptr,
+                plan_+plan.starts,plan_,plan_+plan.dst,plan_+plan.tok,n,n,
+                mixed_,hit_scratch_,parts_,stream);
+    } else
+#endif
+    {
+        rc=haro::kernels::mih::mih_expert_grouped_cuda(m,ptr,plan_+plan.starts,plan_,
+                plan_+plan.dst,plan_+plan.tok,n,n,mixed_,hit_scratch_,parts_,stream);
+    }
+    if (rc) { err="retained draft: expert launch failed at layer "+std::to_string(l); return false; }
+    self_combine(parts_,shared_,bo_,plan_+plan.words_used(),n,stream);
+    return true;
+}
+
+// Enter only between windows, with the previous commit drained. Each call
+// starts at the same committed prefix. No draft calls run() or commit().
+bool Verifier::retained_rows(const int32_t* tokens,int rows,int first,int last,int64_t pos,
+                             bool last_only,int32_t* out,std::string& err) {
+    if (mih5_pending() && !wait_commit(err)) return false;
+    using namespace haro::kernels;
+    auto& ss=*ss_;
+    if (g_->n_layers!=40 || !ss.gdn_state || !R_ || tree_rec_ || batch_rec_ ||
+        prelaunched_ || staged_ || pl_prestaged_ || commit_live_ || released_.load() ||
+        retain_rec_ || pos<0 || pos>INT32_MAX-rows ||
+        remote_opt_ || peer_autonomous_ || hflag_out_d_) {
+        err="retained draft requires a ready solo base target"; return false;
+    }
+    if (lora_rt_ && !lora_rt_->base_only()) {
+        err="retained draft requires zero adapter scales and no router bias"; return false;
+    }
+    const auto shape=shapes_of(*g_);
+    int qi=0;
+    for (int l=0;l<40;++l) {
+        const bool kept=l<first || l>last;
+        if (cvec().covers(l)) { err="retained draft cannot apply control vectors"; return false; }
+        if (!is_qsa_layer(*g_,l)) continue;
+        const auto& st=ss.qsa_states[qi++];
+        if (!kept) continue;
+        haro::tree::DraftCache view{};
+        if (!draft_cache_view(st,shape,view) || (view.ring && rows>view.ring) || pos+rows>st.max_cells ||
+            (!view.ring && ((pos+rows)/4>=st.idx_pooled_rows ||
+                            (pos+rows-1)/view.page_size>=st.n_pages))) {
+            err="retained draft requires resident Q4_0 or Splat KV and in-bounds rows";
+            return false;
+        }
+    }
+    if (qi!=10) { err="retained draft requires 30 GDN and 10 attention layers"; return false; }
+    if (pre_launch_ && !pre_launch_(cs_,err)) return false;
+    if (first!=retain_first_ || last!=retain_last_) {
+        drop_proposals(false);
+        retain_first_=first; retain_last_=last;
+    }
+    // Copy only prompt lookup IDs and input embeddings. Never advance ple_prev.
+    if (ss.ple.ready() && ple_stage() && first>1) {
+        uint32_t keys[tree::wave*PLE_N_HEADS];
+        int32_t prev[2]={ss.ple_prev[0],ss.ple_prev[1]};
+        for (int t=0;t<rows;++t) {
+            ngram_rows(tokens+t,prev,1,ss.ple.consts,keys+t*PLE_N_HEADS);
+            prev[0]=prev[1]; prev[1]=tokens[t];
+            ss.ple.table->prefetch_rows(keys+t*PLE_N_HEADS);
+        }
+        if (!ss.ple.table->gather_batch(keys,size_t(rows),h_ple_,err)) return false;
+    }
+    // The proposal executable is keyed independently of target width.
+    // Restore the selector even if recording or the final projection fails.
+    struct Scope {
+        bool& recording; int& selector; int saved;
+        ~Scope() { recording=false; selector=saved; }
+    } scope{retain_rec_,sel_long_,sel_long_};
+    retain_rec_=true;
+    sel_long_=select_long_on() && pos+rows>=select_long_at() ? 1 : 0;
+    if (!capture(rows,err)) return false;
+    stage_inputs(rows,tokens,pos);
+    const auto exec=retain_exec_[sel_long_][rows];
+    auto* bad=first==40 ? wave_bad_ : plan_+haro::tree::SelfPlanLayout(rows).words_used();
+    cudaError_t rc=cudaMemsetAsync(bad,0,sizeof(int32_t),cs_);
+    if (rc==cudaSuccess) rc=cudaGraphLaunch(exec,cs_);
+    if (rc==cudaSuccess) rc=cudaMemcpyAsync(h_plan_err_+1,bad,sizeof(int32_t),cudaMemcpyDeviceToHost,cs_);
+    if (rc!=cudaSuccess) {
+        (void)cudaStreamSynchronize(cs_);
+        err=std::string("retained draft graph: ")+cudaGetErrorString(rc);
+        return false;
+    }
+    if (first==40) {
+        if (cudaStreamSynchronize(cs_)!=cudaSuccess) { err="wave proposal fence failed"; return false; }
+        if (static_cast<volatile uint32_t*>(h_plan_err_)[1]) {
+            std::fill_n(out,rows,-1);
+            return true;
+        }
+    }
+    const int offset=last_only ? rows-1 : 0;
+    if (!project_R_argmax(R_+size_t(offset)*g_->hc*g_->n_embd,rows-offset,out,err)) {
+        (void)cudaStreamSynchronize(cs_);
+        return false;
+    }
+    if (static_cast<volatile uint32_t*>(h_plan_err_)[1]) {
+        std::fill_n(out,rows-offset,-1);
+        haro::v095::trace("self_route_rejected",rows,mih_->is_mih5() ? 5 : 1);
+    } else if (first!=40) {
+        haro::v095::trace(mih_->is_mih5() ? "self_skip_mih5" : "self_skip_mih1",rows,39-last+first);
+        haro::v095::trace("self_retained_trunk",rows,39-last+first);
+    }
+    return true;
+}
+
+bool Verifier::refine510(ri510::Plan& plan,int64_t pos,std::string& err) {
+    const auto& opt=ri510::policy();
+    if (!opt.refine() || plan.n<2) return true;
+    const OnDevice device(device_);
+    if (!wait_commit(err)) return false;
+    if (!wave_bad_ || !native_embed() || !ss_ || !g_ || !wt_ || !mih_ || !mih_->active() ||
+        plan.n>max_t_ || plan.n>kernels::kVerifyMaxT || next_ || lb_ || le_!=40 ||
+        g_->n_embd!=2048 || g_->n_expert!=256 || ss_->k!=8 || !plan_ || !parts_) {
+        err="wave proposal requires resident single-device top-eight verifier";
+        return false;
+    }
+    const int sweeps=opt.coarse==ri510::Mode::p2 ? opt.sweeps : 1;
+    int32_t tape[tree::wave], next[tree::wave];
+    std::copy_n(plan.ids,plan.n,tape);
+    int prev=plan.n,n=plan.n;
+    for(int pass=0;pass<sweeps;++pass) {
+        if(opt.mix) {
+            int32_t ids[tree::wave*8];
+            float prob[tree::wave*8];
+            for(int t=0;t<n;++t) {
+                auto entry=plan.soft[t];
+                if (!t || pass || !entry.weight[0]) entry.hard(tape[t]);
+                std::copy_n(entry.id,opt.mix,ids+t*opt.mix);
+                std::copy_n(entry.weight,opt.mix,prob+t*opt.mix);
+            }
+            const size_t bytes=size_t(n)*opt.mix*4;
+            if(cudaMemcpyAsync(wave_ids_,ids,bytes,cudaMemcpyHostToDevice,cs_)!=cudaSuccess ||
+               cudaMemcpyAsync(wave_prob_,prob,bytes,cudaMemcpyHostToDevice,cs_)!=cudaSuccess ||
+               cudaStreamSynchronize(cs_)!=cudaSuccess) {
+                (void)cudaStreamSynchronize(cs_);
+                err="wave mixture upload failed"; return false;
+            }
+        }
+        if (!retained_rows(tape,n,40,39,pos,false,next,err)) return false;
+        if (!ri510::sweep(tape,next,n,int(n_vocab_),prev)) {
+            v095::trace("ri510_unstable",pass,n); return true;
+        }
+        if(opt.clamp) n=plan.clamp(tape,n,ri510::terminal);
+        if(n==1) break;
+    }
+    plan.n=n;
+    std::copy_n(tape,n,plan.ids);
+    v095::trace(opt.coarse==ri510::Mode::p1 ? "ri510_p1" :
+                 opt.coarse==ri510::Mode::p2 ? "ri510_p2" : "ri510_splat",n,plan.mixed);
+    return true;
+}
+
+// The caller can explicitly request the old router-only ablation.
+// The full target always executes every layer with its normal top-eight plan.
+bool Verifier::self_rows(const int32_t* anchors,int rows,int first,int last,int32_t* candidates,
+                         std::string& err,bool legacy,int64_t retained_pos,bool last_only) {
+    using namespace haro::kernels;
+    const auto decline=[&]() {
+        if (legacy) return true;
+        err="Stage A skip needs a resident MIH1 or MIH5 base, native embedding and 40-layer 2048/512 top-8 target";
+        return false;
+    };
+    const NativeEmbed* table=native_embed();
+    if (mih6_generation_ || !anchors || !candidates || rows<1 || rows>8 || rows>max_t_ || first<1 || last>=39 ||
+        (!legacy && first>last) || !g_ || !ss_ || !wt_ || !table || !mih_ || !mih_->active() ||
+        next_ || lb_!=0 || le_!=40 || g_->n_embd!=2048 || g_->n_expert!=256 || ss_->k!=8 ||
+        !plan_ || !hit_scratch_ || !parts_ || g_->hc<1 || g_->hc>7 ||
+        (legacy && (rows!=1 || !native_router_topk_supported(256,8)))) return decline();
+    for (int t=0;t<rows;++t) if (anchors[t]<0 || anchors[t]>=n_vocab_) return decline();
+    const bool m5=mih_->is_mih5();
+#if !defined(HARO_MIH5_CUDA)
+    if (m5) return decline();
+#endif
+    const haro::tree::SelfPlanLayout plan(rows);
+    if (plan.storage_words()>plan_i32_ || !h_plan_err_) return decline();
+    const unsigned clusters=mih_->mih5_clusters();
+    if (m5 && clusters!=8 && clusters!=16) return decline();
+    const uint16_t* routers[40]{};
+    for (int l=0;l<40;++l) if (l<first || l>last) {
+        const auto& m=mih_->layer_dispatch_base(l);
+        const auto* router=LayerView(*wt_,l).get("ffn_gate_inp.weight");
+        if (!m.base_resident || !m.base_layer_dev || m.d_model!=2048 || m.d_ff!=512 ||
+            m.n_experts!=256 || !m.base_expert_bytes || (m5 && (m.base_expert_bytes!=8 || !mih_->mih5_layer_bytes(l))) ||
+            !router || !router->data) return decline();
+        routers[l]=reinterpret_cast<const uint16_t*>(router->data);
+    }
+    // Reuse only the verifier's disposable workspace between windows.
+    // Drain readers before borrowing scratch. Retained proposals journal and
+    // restore all touched KV rows, including any wrapped hot-ring entries.
+    if (!wait_commit(err)) return false;
+    const OnDevice dev(device_);
+    if (retained_pos>=0 && !legacy)
+        return retained_rows(anchors,rows,first,last,retained_pos,last_only,candidates,err);
+    auto* invalid=plan_+plan.words_used();
+    try {
+        if (cudaMemcpyAsync(tok_,anchors,sizeof(int32_t)*rows,cudaMemcpyHostToDevice,cs_)!=cudaSuccess) {
+            err="self draft anchor upload failed"; return false;
+        }
+        table->gather_dev(tok_,rows,emb_,cs_);
+        self_input(emb_,nullptr,mixed_,rows,invalid,cs_);
+        for (int l=0;l<40;++l) if (routers[l]) {
+            const auto& m=mih_->layer_dispatch_base(l);
+            bf16_gemv_fp32_mmvf_multi(mixed_,2048,routers[l],logits_,256,2048,256,rows,cs_);
+            if (legacy && !m5) {
+                native_router_topk(logits_,ids_,w_,256,8,1,cs_);
+                self_group(ids_,m.base_layer_dev,m.base_expert_bytes,plan_,cs_);
+            } else {
+                self_top1_plan(logits_,m.base_layer_dev,m5 ? 0 : m.base_expert_bytes,
+                               clusters,mih_->mih5_layer_bytes(l),plan_,plan,cs_);
+            }
+            const auto* ptr=reinterpret_cast<const unsigned long long*>(plan_+plan.ptr);
+            int rc;
+#if defined(HARO_MIH5_CUDA)
+            if (m5) {
+                // Layer payload starts with the 256 descriptors. Offsets below
+                // each descriptor are relative to this same payload.
+                rc=haro::kernels::mih5::grouped({m.base_layer_dev,mih_->mih5_clusters()},
+                    ptr,plan_+plan.starts,plan_,plan_+plan.dst,plan_+plan.tok,rows,rows,
+                    mixed_,hit_scratch_,parts_,cs_);
+            } else
+#endif
+            {
+                rc=haro::kernels::mih::mih_expert_grouped_cuda(m,ptr,plan_+plan.starts,plan_,
+                    plan_+plan.dst,plan_+plan.tok,rows,rows,mixed_,hit_scratch_,parts_,cs_);
+            }
+            if (rc) { err="self draft routed expert failed at layer "+std::to_string(l); return false; }
+            self_input(emb_,parts_,mixed_,rows,invalid,cs_);
+        }
+        // The project_R_argmax join covers this copy too. Word zero belongs
+        // to the full verifier. The proposal reads its own adjacent word.
+        if (cudaMemcpyAsync(h_plan_err_+1,invalid,sizeof(int32_t),cudaMemcpyDeviceToHost,cs_)!=cudaSuccess) {
+            err="self draft status readback failed"; return false;
+        }
+        float* scratch=parts_+size_t(rows)*2048;
+        broadcast_streams(emb_,scratch,2048,int(g_->hc),rows,cs_);
+        haro::v095::trace(legacy ? "draft_top1" : m5 ? "self_skip_mih5" : "self_skip_mih1",
+                          legacy ? 39-last+first : rows,legacy ? 1 : 39-last+first);
+        if (!project_R_argmax(scratch,rows,candidates,err)) return false;
+        if (static_cast<volatile uint32_t*>(h_plan_err_)[1]) {
+            std::fill_n(candidates,rows,-1);
+            haro::v095::trace("self_route_rejected",rows,m5 ? 5 : 1);
+            return true; // the caller verifies only the anchor
+        }
+        for (int t=0;t<rows;++t) if (candidates[t]<0 || candidates[t]>=n_vocab_) {
+            err="self draft produced an invalid token"; return false;
+        }
+        return true;
+    } catch (const std::exception& e) {
+        err=std::string("self draft: ")+e.what(); return false;
+    }
+}
+#endif
+
 bool Verifier::project_R_argmax(const float* R_rows, int T, int32_t* out, std::string& err) {
     if (T <= 0) return true;
     if (wt_ == nullptr || g_ == nullptr || ss_ == nullptr || R_rows == nullptr || out == nullptr) {
@@ -8227,6 +10025,7 @@ bool Verifier::project_R_argmax(const float* R_rows, int T, int32_t* out, std::s
     // and sub-batch T cleanly so T=1024 wide verify never OOMs or overflows int32 indexing!
     constexpr int64_t kSafeLogitElems = 4194304;  // 256 * 16384 floats = 16 MiB max
     if (tc_head_on && T >= 16 && head_ != nullptr && head_->loaded() &&
+        head_->ordinary7() == nullptr && head_->fitq2() == nullptr &&
         haro::kernels::dense_i8_tc_supported() &&
         haro::kernels::dense_i8_tc_type_ok(head_->type())) {
         const size_t row_bytes = haro::kernels::dense_i8_tc_row_bytes(head_->type(), N);
@@ -8377,13 +10176,34 @@ bool Verifier::project_R_argmax(const float* R_rows, int T, int32_t* out, std::s
             bb.R = const_cast<float*>(R_rows + (size_t) (h0 + t) * (size_t) (HC * N));
             bb.mixed = head_mixed_ + (size_t) t * (size_t) N;
             if (head_ != nullptr && head_->loaded()) {
+#if defined(HARO_MIH5_CUDA)
+                if (mih_ != nullptr && mih_->is_fitq2() && mih_->ordinary_fitq2() != nullptr &&
+                    (mih_->ordinary_fitq2()->find("output_hc_down.weight") != nullptr ||
+                     mih_->ordinary_fitq2()->find("output_hc_up.weight") != nullptr)) {
+                    if (!mih_->ordinary_fitq2()->final_mix(*wt_, bb.R, bb.mixed, 1.e-6f, cs_, err)) return false;
+                } else
+#endif
                 if (!lm_head_mix(*wt_, *g_, bb, cs_, err)) return false;
             } else {
                 if (!lm_head(*wt_, *g_, bb, head_logits_ + (size_t) t * (size_t) n_vocab_, cs_, err)) return false;
             }
         }
         bool used_bp = false;
-        if (head_ != nullptr && head_->loaded()) {
+        if (head_ != nullptr && head_->fitq2() != nullptr) {
+#if defined(HARO_MIH5_CUDA)
+            if (!head_->fitq2()->run(head_mixed_, head_logits_, (unsigned) HT, cs_)) {
+                err = "verify project_R_argmax: FITQ2 output head failed";
+                return false;
+            }
+#endif
+        } else if (head_ != nullptr && head_->ordinary7() != nullptr) {
+#if defined(HARO_MIH5_CUDA)
+            if (!head_->ordinary7()->run(head_mixed_, head_logits_, (unsigned) HT, m_plan_err_, cs_)) {
+                err = "verify project_R_argmax: MIH7 ordinary output head failed";
+                return false;
+            }
+#endif
+        } else if (head_ != nullptr && head_->loaded()) {
             try {
                 if (head_->fp8_active()) {
                     if (!head_->run_fp8_gemv(head_mixed_, head_logits_, HT, cs_)) {
@@ -9381,74 +11201,130 @@ static void CUDART_CB partb_lookahead_pack_cb(void* user_data) {
         static_cast<uint64_t>(packed) * a->base_expert_bytes);
 }
 
-static void partb_apply_committed_layer(PartBVerifyState* st, haro::core::MihRuntime* mih,
+static bool partb_apply_committed_layer(PartBVerifyState* st, haro::core::MihRuntime* mih,
                                         int32_t layer, const int32_t* ids, size_t n_ids,
-                                        unsigned long long* slot_off_d, cudaStream_t cs) {
+                                        unsigned long long* slot_off_d, cudaStream_t cs,
+                                        ri550::Submission* publication) {
     if (mih && ids != nullptr && n_ids > 0u && (mih->waveguide_active() || mih->waveguide_dump_active())) {
         mih->waveguide_on_committed_layer(layer, ids, n_ids, cs);
     }
-    if (!st || !st->heat_ready || !mih || !mih->expert_heat().active() || ids == nullptr || n_ids == 0u) return;
+    if (!st || !st->heat_ready || !mih || ids == nullptr || n_ids == 0u) return true;
+    if (mih->mih1_hotpin_global()) {
+        haro::core::mih1_hotpin::Mih1HotpinSwap swaps[2];
+        const size_t n_sw = mih->mih1_hotpin().observe_layer_routing(
+            static_cast<uint32_t>(layer), ids, n_ids, swaps, 2u);
+        if (n_sw == 0u) return true;
+        const auto& disp_l = mih->layer_dispatch(layer);
+        const uint32_t E_g = static_cast<uint32_t>(disp_l.n_experts);
+        for (size_t i = 0u; i < n_sw; ++i) {
+            const auto& sw = swaps[i];
+            uint8_t* dst_vram = mih->hotpin_global_slot_dev_ptr(sw.slot);
+            const auto& disp_p = mih->layer_dispatch(static_cast<int64_t>(sw.promote_layer));
+            if (dst_vram == nullptr || disp_p.base_layer_host == nullptr || disp_p.base_expert_bytes == 0u) continue;
+            const uint8_t* src_host =
+                disp_p.base_layer_host + static_cast<uint64_t>(sw.promote_expert) * disp_p.base_expert_bytes;
+            const uint64_t ring_dev = mih->mih1_dma_stage_lookup(sw.promote_layer, sw.promote_expert);
+            if (ring_dev != 0ull) {
+                (void) cudaMemcpyAsync(dst_vram, reinterpret_cast<const void*>(ring_dev),
+                                       static_cast<size_t>(disp_p.base_expert_bytes),
+                                       cudaMemcpyDeviceToDevice, cs);
+            } else {
+                (void) cudaMemcpyAsync(dst_vram, src_host, static_cast<size_t>(disp_p.base_expert_bytes),
+                                       cudaMemcpyHostToDevice, cs);
+            }
+            (void) mih->hotpin_global_update_slot_offset(sw.evict_layer, sw.evict_expert, -1);
+            (void) mih->hotpin_global_update_slot_offset(sw.promote_layer, sw.promote_expert, sw.slot);
+            if (slot_off_d && mih->slot_offsets()) {
+                const size_t ev_row = static_cast<size_t>(sw.evict_layer) * E_g;
+                const size_t pr_row = static_cast<size_t>(sw.promote_layer) * E_g;
+                (void) cudaMemcpyAsync(slot_off_d + pr_row, mih->slot_offsets() + pr_row,
+                                       static_cast<size_t>(E_g) * sizeof(unsigned long long),
+                                       cudaMemcpyHostToDevice, cs);
+                if (ev_row != pr_row) {
+                    (void) cudaMemcpyAsync(slot_off_d + ev_row, mih->slot_offsets() + ev_row,
+                                           static_cast<size_t>(E_g) * sizeof(unsigned long long),
+                                           cudaMemcpyHostToDevice, cs);
+                }
+            }
+        }
+        return true;
+    }
+    if (!mih->expert_heat().active()) return true;
     const bool is_hotpin = mih->hotpin_active();
     haro::core::heat_lru::PromotionAction actions[8];
     const size_t max_act = is_hotpin ? 2u : 8u;
     const size_t n_act = mih->expert_heat().observe_committed_routing(
         static_cast<uint32_t>(layer), ids, n_ids, actions, max_act);
-    if (n_act == 0u) return;
+    if (n_act == 0u) return true;
 
     const auto& disp = mih->layer_dispatch(layer);
-    if (disp.base_layer_host == nullptr || disp.base_expert_bytes == 0u) return;
+    if (disp.base_layer_host == nullptr || disp.base_expert_bytes == 0u) return !publication;
 
     const uint32_t E = static_cast<uint32_t>(disp.n_experts);
     if (is_hotpin) {
         for (size_t i = 0; i < n_act; ++i) {
             const auto& act = actions[i];
             uint8_t* dst_vram = mih->hotpin_slot_dev_ptr(static_cast<uint32_t>(layer), act.vram_slot);
+            if (publication && (!dst_vram || uint32_t(act.promote_expert)>=E ||
+                act.evict_expert < -1 || act.evict_expert>=int(E))) return false;
             if (dst_vram == nullptr) continue;
             const uint8_t* src_host = disp.base_layer_host + static_cast<uint64_t>(act.promote_expert) * disp.base_expert_bytes;
             const uint32_t page_id = static_cast<uint32_t>(layer) * E + static_cast<uint32_t>(act.promote_expert);
 
-            if (mih->umf_dma().active()) {
+            if (mih->umf_dma().active() && (cs || !publication)) {
                 if (act.evict_expert >= 0) {
                     const uint32_t ev_pid = static_cast<uint32_t>(layer) * E + static_cast<uint32_t>(act.evict_expert);
                     mih->umf_dma().clear_page_dirty(ev_pid, haro::core::umf_v2::TierOwner::kHostRam);
                 }
-                (void) mih->umf_dma().mark_page_tier_dirty(page_id, haro::core::umf_v2::TierOwner::kVram);
+                using Status=haro::core::umf_v2::UmfStatus;
+                const auto dirty=mih->umf_dma().mark_page_tier_dirty(page_id, haro::core::umf_v2::TierOwner::kVram);
+                if (publication && dirty!=Status::kOk) return false;
                 const auto tk = mih->umf_dma().submit_h2d_async(
                     page_id, src_host, dst_vram, static_cast<uint32_t>(disp.base_expert_bytes),
                     /*src_already_pinned=*/true, cs, /*simulate_missing_fence=*/false);
                 if (tk.status == haro::core::umf_v2::UmfStatus::kOk) {
-                    (void) mih->umf_dma().consume_and_fence_compute(tk, cs);
+                    const auto fenced=mih->umf_dma().consume_and_fence_compute(tk, cs);
+                    if (publication && fenced!=Status::kOk) {
+                        mih->umf_dma().shutdown();
+                        return false;
+                    }
                     mih->umf_dma().clear_page_dirty(page_id, haro::core::umf_v2::TierOwner::kVram);
                 } else {
+                    if (publication) {
+                        // A failed ready event can still leave an outstanding copy.
+                        mih->umf_dma().shutdown();
+                        return false;
+                    }
                     mih->umf_dma().clear_page_dirty(page_id, haro::core::umf_v2::TierOwner::kHostRam);
                     (void) cudaMemcpyAsync(dst_vram, src_host, static_cast<size_t>(disp.base_expert_bytes),
                                            cudaMemcpyHostToDevice, cs);
                 }
             } else {
-                (void) cudaMemcpyAsync(dst_vram, src_host, static_cast<size_t>(disp.base_expert_bytes),
-                                       cudaMemcpyHostToDevice, cs);
+                const auto copied=cudaMemcpyAsync(dst_vram, src_host, size_t(disp.base_expert_bytes),
+                                                  cudaMemcpyHostToDevice, cs);
+                if (publication && copied!=cudaSuccess) return false;
             }
-            if (act.evict_expert >= 0) {
-                (void) mih->hotpin_update_slot_offset(static_cast<uint32_t>(layer),
-                                                      static_cast<uint32_t>(act.evict_expert), -1);
-            }
-            (void) mih->hotpin_update_slot_offset(static_cast<uint32_t>(layer),
-                                                  static_cast<uint32_t>(act.promote_expert), act.vram_slot);
+            if (act.evict_expert >= 0 &&
+                !mih->hotpin_update_slot_offset(layer,act.evict_expert,-1) && publication) return false;
+            if (!mih->hotpin_update_slot_offset(layer,act.promote_expert,act.vram_slot) && publication)
+                return false;
         }
-        if (slot_off_d != nullptr && mih->slot_offsets() != nullptr) {
-            const size_t row_off = static_cast<size_t>(layer) * static_cast<size_t>(E);
+        const size_t row_off=size_t(layer)*E;
+        if (publication) {
+            if (!mih->slot_offsets() || E!=ri550::experts || row_off+E>mih->offset_count()) return false;
+            return publication->publish(slot_off_d,layer,mih->slot_offsets()+row_off);
+        }
+        if (slot_off_d && mih->slot_offsets())
             (void) cudaMemcpyAsync(slot_off_d + row_off, mih->slot_offsets() + row_off,
-                                   static_cast<size_t>(E) * sizeof(unsigned long long),
-                                   cudaMemcpyHostToDevice, cs);
-        }
-        return;
+                                   size_t(E)*sizeof(unsigned long long),cudaMemcpyHostToDevice,cs);
+        return true;
     }
 
     int32_t* h_ids = mih->heat_layer_ids_host(static_cast<uint32_t>(layer));
     int32_t* h_cnt = mih->heat_layer_cnt_host(static_cast<uint32_t>(layer));
     int32_t* d_ids = mih->heat_layer_ids_dev(static_cast<uint32_t>(layer));
     int32_t* d_cnt = mih->heat_layer_cnt_dev(static_cast<uint32_t>(layer));
-    if (!h_ids || !h_cnt || !d_ids || !d_cnt) return;
+    if (!h_ids || !h_cnt || !d_ids || !d_cnt) return true;
 
     for (size_t i = 0; i < n_act; ++i) {
         const auto& act = actions[i];
@@ -9485,6 +11361,7 @@ static void partb_apply_committed_layer(PartBVerifyState* st, haro::core::MihRun
     const uint32_t slots = mih->heat_slots_per_layer();
     (void) cudaMemcpyAsync(d_ids, h_ids, static_cast<size_t>(slots) * sizeof(int32_t), cudaMemcpyHostToDevice, cs);
     (void) cudaMemcpyAsync(d_cnt, h_cnt, sizeof(int32_t), cudaMemcpyHostToDevice, cs);
+    return true;
 }
 
 static void partb_sync_lookahead_stats(PartBVerifyState* st, haro::core::MihRuntime* mih) {
@@ -9507,7 +11384,7 @@ static void partb_sync_lookahead_stats(PartBVerifyState* st, haro::core::MihRunt
 void Verifier::ensure_partb_state() {
     if (partb_state_ != nullptr) return;
     if (mih_ == nullptr || !mih_->active() || mih_->stats().base_host_layers <= 0) return;
-    const bool want_heat = mih_->expert_heat().active() || mih_->waveguide_active() || mih_->waveguide_dump_active();
+    const bool want_heat = mih_->mih1_hotpin_global() || mih_->expert_heat().active() || mih_->waveguide_active() || mih_->waveguide_dump_active();
     const bool want_la = mih_->lookahead().active();
     if (!want_heat && !want_la) return;
     if (g_ == nullptr || wt_ == nullptr) return;
@@ -9720,19 +11597,69 @@ static void haro_partb_exec_cold_moe(void* partb_ptr, haro::core::MihRuntime* mi
     auto* st = static_cast<PartBVerifyState*>(partb_ptr);
     haro::kernels::mih::MihLayerDispatch disp_run = disp;
     const unsigned long long* cur_gp = gp;
+    const int32_t* cur_gs = gs;
+    const int32_t* cur_gn = gn;
+    const int32_t* cur_p_dst = p_dst;
+    const int32_t* cur_p_tok = p_tok;
+
+    // 0. RI-586/RI-590 Compute-Near-Data Split-MoE: claim cold groups with cnt <= cnd_max_ta
+    // onto P-core CPU workers in parallel with GPU hot-expert execution (zero DMA staging for claimed groups).
+    const bool cnd_on = (mih != nullptr && mih->cnd_active() &&
+                         layer >= 0 &&
+                         n_tok > 0 && n_tok <= static_cast<int>(haro::kernels::mih::kCndMaxToks) &&
+                         cap > 0 && cap <= static_cast<int64_t>(haro::kernels::mih::kCndMaxGpuCap) &&
+                         disp.res_tier == 0 && disp.base_layer_dev != nullptr &&
+                         disp.base_expert_bytes > 0 &&
+                         mih->cnd_layer_base_bytes(static_cast<uint32_t>(layer)) > 0ull);
+    if (cnd_on) {
+        const auto& csc = mih->cnd_scratch();
+        if (haro::kernels::mih::cnd_ring_doorbell_cuda(
+                cur_gp, cur_gs, cur_gn, cur_p_dst, cur_p_tok, d_x_f32,
+                n_tok, static_cast<int>(cap), layer,
+                static_cast<int>(disp.d_model), static_cast<int>(disp.d_ff),
+                static_cast<int>(disp.kv), mih->cnd_max_ta(),
+                mih->mih1_hotpin_vram_slab(), mih->hotpin_vram_bytes(),
+                disp.base_layer_dev, mih->cnd_layer_base_bytes(static_cast<uint32_t>(layer)),
+                disp.base_expert_bytes, static_cast<int>(st != nullptr ? st->n_experts : 256),
+                csc.d_q4_slot,
+                csc.d_seq_ctr, csc.d_active_seq,
+                csc.d_gpu_gp, csc.d_gpu_gs, csc.d_gpu_gn, csc.d_gpu_p_dst, csc.d_gpu_p_tok,
+                mih->cnd_mailbox_dev(), cs) == 0) {
+            cur_gp = csc.d_gpu_gp;
+            cur_gs = csc.d_gpu_gs;
+            cur_gn = csc.d_gpu_gn;
+            cur_p_dst = csc.d_gpu_p_dst;
+            cur_p_tok = csc.d_gpu_p_tok;
+        }
+    }
 
     // 1. RI-366b Shadow-LRU Hot-Expert VRAM Cache remap (0 graph recaptures, 500 GB/s GDDR6X hits)
     // In r97 hot-pin mode, slot_off_d_ ALREADY maps all K_vram (~188/256) experts directly into hotpin_vram_slab_
     // with ZERO remap kernel overhead, and disp_run.base_resident=true selects the fastest XOR-swizzled register kernel!
     if (mih != nullptr && mih->hotpin_active()) {
         disp_run.base_resident = true;
+        // RI-569b: In-graph coalesced uint4 cold-miss staging into mih1_dma_slab_ (reuses unused st->d_ptr_heat).
+        if (mih->mih1_hotpin_global() && mih->mih1_decode_stage_active() && st != nullptr &&
+            st->d_ptr_heat != nullptr && layer >= 0 && layer < st->n_layers &&
+            cap > 0 && cap <= static_cast<int64_t>(st->max_t) * static_cast<int64_t>(st->K)) {
+            uint32_t* ctr = mih->mih1_decode_ring_ctr_layer(static_cast<uint32_t>(layer));
+            if (ctr != nullptr &&
+                haro::kernels::mih::mih1_stage_cold_groups_cuda(
+                    cur_gp, cur_gn,
+                    mih->mih1_hotpin_vram_slab(), mih->hotpin_vram_bytes(),
+                    mih->mih1_dma_slab(), mih->mih1_dma_ring_slots(),
+                    disp.base_expert_bytes, static_cast<int>(cap),
+                    ctr, st->d_ptr_heat, cs) == 0) {
+                cur_gp = st->d_ptr_heat;
+            }
+        }
     } else if (st != nullptr && st->heat_ready && mih != nullptr) {
         uint8_t* h_slab = mih->heat_layer_slab_dev(static_cast<uint32_t>(layer));
         int32_t* h_ids = mih->heat_layer_ids_dev(static_cast<uint32_t>(layer));
         int32_t* h_cnt = mih->heat_layer_cnt_dev(static_cast<uint32_t>(layer));
         if (h_slab != nullptr && h_ids != nullptr && h_cnt != nullptr) {
             (void) haro::kernels::mih::mih_shadow_remap_ptrs_cuda(
-                cur_gp, gn, disp.base_layer_dev, disp.base_expert_bytes,
+                cur_gp, cur_gn, disp.base_layer_dev, disp.base_expert_bytes,
                 h_slab, h_ids, h_cnt, static_cast<int>(cap), st->d_ptr_heat, nullptr, cs);
             cur_gp = st->d_ptr_heat;
             disp_run.platonic_slab_dev = h_slab;
@@ -9750,7 +11677,7 @@ static void haro_partb_exec_cold_moe(void* partb_ptr, haro::core::MihRuntime* mi
         uint8_t* dev_bank = mih->lookahead().bank_dev_ptr(static_cast<uint32_t>(bank));
         cudaStreamWaitEvent(cs, st->ev_ready[bank], 0);
         (void) haro::kernels::mih::mih_shadow_remap_ptrs_cuda(
-            cur_gp, gn, disp.base_layer_dev, disp.base_expert_bytes,
+            cur_gp, cur_gn, disp.base_layer_dev, disp.base_expert_bytes,
             dev_bank, st->d_la_ids[bank], st->d_la_cnt[bank],
             static_cast<int>(cap), st->d_ptr_la, st->d_la_stats, cs);
         cur_gp = st->d_ptr_la;
@@ -9761,12 +11688,18 @@ static void haro_partb_exec_cold_moe(void* partb_ptr, haro::core::MihRuntime* mi
 
     if (grouped_v2) {
         (void) haro::kernels::mih::mih_expert_grouped_v2_cuda(
-            disp_run, cur_gp, gs, gn, p_dst, p_tok, cap, (int64_t) n_tok,
+            disp_run, cur_gp, cur_gs, cur_gn, cur_p_dst, cur_p_tok, cap, (int64_t) n_tok,
             d_x_f32, hit_scratch, dst_buf, cs);
     } else {
         (void) haro::kernels::mih::mih_expert_grouped_cuda(
-            disp_run, cur_gp, gs, gn, p_dst, p_tok, cap, (int64_t) n_tok,
+            disp_run, cur_gp, cur_gs, cur_gn, cur_p_dst, cur_p_tok, cap, (int64_t) n_tok,
             d_x_f32, hit_scratch, dst_buf, cs);
+    }
+
+    if (cnd_on) {
+        (void) haro::kernels::mih::cnd_wait_and_add_cuda(
+            mih->cnd_scratch().d_active_seq, mih->cnd_mailbox_dev(),
+            static_cast<int>(disp.d_model), dst_buf, cs);
     }
 
     if (use_la) {
@@ -9776,19 +11709,22 @@ static void haro_partb_exec_cold_moe(void* partb_ptr, haro::core::MihRuntime* mi
     }
 }
 
-static void haro_partb_on_commit_linear(void* partb_ptr, haro::core::MihRuntime* mih, int n_keep,
+static bool haro_partb_on_commit_linear(void* partb_ptr, haro::core::MihRuntime* mih, int n_keep,
                                         unsigned long long* slot_off_d, cudaStream_t cs) {
     auto* st = static_cast<PartBVerifyState*>(partb_ptr);
-    if (!st || !mih || n_keep <= 0) return;
+    if (!st || !mih || n_keep <= 0) return true;
     partb_sync_lookahead_stats(st, mih);
-    if (!st->heat_ready || (!mih->expert_heat().active() && !mih->waveguide_active() && !mih->waveguide_dump_active())) return;
+    if (!st->heat_ready || (!mih->mih1_hotpin_global() && !mih->expert_heat().active() && !mih->waveguide_active() && !mih->waveguide_dump_active())) return true;
 
     const int eff_keep = std::min(n_keep, st->max_t);
+    ri550::Submission writer;
+    const bool strict=mih->hotpin_fence().enabled;
+    if (strict && !writer.begin(mih->hotpin_fence(),cs,true)) return false;
     const size_t total_n = static_cast<size_t>(st->n_cold) * static_cast<size_t>(st->max_t) * static_cast<size_t>(st->K);
     if (cudaMemcpyAsync(st->h_cold_ids, st->d_cold_ids, total_n * sizeof(int32_t),
                         cudaMemcpyDeviceToHost, st->aux_stream) != cudaSuccess ||
         cudaStreamSynchronize(st->aux_stream) != cudaSuccess) {
-        return;
+        return !strict;
     }
     const size_t n_ids = static_cast<size_t>(eff_keep) * static_cast<size_t>(st->K);
     for (uint32_t c = 0u; c < st->n_cold; ++c) {
@@ -9796,22 +11732,26 @@ static void haro_partb_on_commit_linear(void* partb_ptr, haro::core::MihRuntime*
         if (l < 0) continue;
         const int32_t* row_ids = st->h_cold_ids +
             static_cast<size_t>(c) * static_cast<size_t>(st->max_t) * static_cast<size_t>(st->K);
-        partb_apply_committed_layer(st, mih, l, row_ids, n_ids, slot_off_d, cs);
+        if (!partb_apply_committed_layer(st, mih, l, row_ids, n_ids, slot_off_d, cs, strict ? &writer : nullptr)) return false;
     }
+    return writer.finish();
 }
 
-static void haro_partb_on_commit_batch(void* partb_ptr, haro::core::MihRuntime* mih, const int* last_rows,
+static bool haro_partb_on_commit_batch(void* partb_ptr, haro::core::MihRuntime* mih, const int* last_rows,
                                        int S, const int* keep, unsigned long long* slot_off_d, cudaStream_t cs) {
     auto* st = static_cast<PartBVerifyState*>(partb_ptr);
-    if (!st || !mih || !last_rows || !keep || S <= 0) return;
+    if (!st || !mih || !last_rows || !keep || S <= 0) return true;
     partb_sync_lookahead_stats(st, mih);
-    if (!st->heat_ready || !mih->expert_heat().active()) return;
+    if (!st->heat_ready || (!mih->mih1_hotpin_global() && !mih->expert_heat().active())) return true;
 
+    ri550::Submission writer;
+    const bool strict=mih->hotpin_fence().enabled;
+    if (strict && !writer.begin(mih->hotpin_fence(),cs,true)) return false;
     const size_t total_n = static_cast<size_t>(st->n_cold) * static_cast<size_t>(st->max_t) * static_cast<size_t>(st->K);
     if (cudaMemcpyAsync(st->h_cold_ids, st->d_cold_ids, total_n * sizeof(int32_t),
                         cudaMemcpyDeviceToHost, st->aux_stream) != cudaSuccess ||
         cudaStreamSynchronize(st->aux_stream) != cudaSuccess) {
-        return;
+        return !strict;
     }
     int32_t buf[256];
     for (uint32_t c = 0u; c < st->n_cold; ++c) {
@@ -9831,9 +11771,14 @@ static void haro_partb_on_commit_batch(void* partb_ptr, haro::core::MihRuntime* 
             }
         }
         if (n_out > 0u) {
-            partb_apply_committed_layer(st, mih, l, buf, n_out, slot_off_d, cs);
+            if (!partb_apply_committed_layer(st, mih, l, buf, n_out, slot_off_d, cs, strict ? &writer : nullptr)) return false;
         }
     }
+    return writer.finish();
 }
 
 }  // namespace haro::core
+
+#if defined(HARO_MIH5_CUDA)
+#include "verify_wave2.inl"
+#endif

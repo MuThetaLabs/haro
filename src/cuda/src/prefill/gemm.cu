@@ -82,6 +82,9 @@
 #include <hip/hip_fp16.h>
 #endif
 
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+#include "haro/kernels/v095_imma.cuh"
+#endif
 namespace haro::prefill {
 namespace {
 #if defined(__HIPCC__)
@@ -1486,8 +1489,33 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 #endif
 }
 
+bool Gemm::q8_direct(const uint16_t* X, const void* W, float* Y, int64_t T, int64_t N,
+                      int64_t K, int64_t ldy, int64_t ldx, bool bf16) {
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    if (!haro::kernels::v095::dense_on() || !X || !W || !Y || !scratch_ || T<4 ||
+        K<=0 || K%32 || N<=0 || (N&1) || N>=248320) return false;
+    const int64_t cap=std::min<int64_t>(65535*16, scratch_elems_ / (18*(K/32)));
+    if (cap<4 || (T>cap && cap<8)) return false;
+    if (ldx<=0) ldx=K;
+    if (ldy<=0) ldy=N;
+    for (int64_t t=0;t<T;) {
+        int64_t m=std::min(T-t,cap);
+        if (T-t>m && T-t-m<4) m-=4;
+        if (!haro::kernels::v095::project(W,scratch_,Y+t*ldy,int(m),int(N),int(K),stream_,int(ldy),
+                                          X+t*ldx,int(ldx),size_t(scratch_elems_)*2,bf16)) return false;
+        t+=m;
+    }
+    if (side_scratch_) (void)cudaEventRecord((cudaEvent_t)side_free_[0],(cudaStream_t)stream_);
+    return true;
+#else
+    (void)X; (void)W; (void)Y; (void)T; (void)N; (void)K; (void)ldy; (void)ldx; (void)bf16;
+    return false;
+#endif
+}
+
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx) {
+    if (ggml_type==8 && beta==0.f && q8_direct(X,W_blocks,Y,T,N,K,ldy,ldx,false)) return;
 #ifdef HARO_USE_HIP
     // S23 (opt-in HARO_PF_PAD=1, with HARO_PF_GEMM=1 on chunks of HARO_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory

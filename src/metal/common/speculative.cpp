@@ -1167,7 +1167,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     haro_copy_engram_engine    r20_ce;
     bool                       r20_ce_active = false;
 
-    // Vortex-D Turbo (opt-in HARO_VORTEXD_V21=1)
+    // Adaptive speculative drafting (opt-in HARO_SPEC_TURBO=1)
     bool                       v21_enabled        = false;
     float                      v21_cum_prob_min   = 0.12f;
     std::vector<int32_t>       v21_neural_win;
@@ -1236,7 +1236,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (const char * e = std::getenv("HARO_SUFFIX_SELF_MATCH_MAX_T")) {
             ce_cfg.self_match_max_t = std::max(-1, std::atoi(e));
         }
-        if (const char * e = std::getenv("HARO_VORTEXD_V21")) {
+        if (const char * e = std::getenv("HARO_SPEC_TURBO")) {
             v21_enabled = (std::atoi(e) != 0);
         }
         if (const char * e = std::getenv("HARO_VORTEXD_CUM_PROB_MIN")) {

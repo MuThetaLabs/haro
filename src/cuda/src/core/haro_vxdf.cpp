@@ -296,7 +296,7 @@ VxdfTreeSpec build_vxdf_tree(TreeMode mode, int32_t anchor_tok, int n_drafts,
             tr.depth[idx] = (uint8_t) idx;
             tr.ancestor_mask[idx] = (uint16_t) (tr.ancestor_mask[idx - 1] | (1u << idx));
             tr.cum_prob[idx] = tr.cum_prob[idx - 1] * std::clamp(prob1[i], 1e-6f, 1.0f);
-            tr.origin[idx] = NodeOrigin::VortexD;
+            tr.origin[idx] = NodeOrigin::NeuralDraft;
         }
         return tr;
     }
@@ -328,7 +328,7 @@ VxdfTreeSpec build_vxdf_tree(TreeMode mode, int32_t anchor_tok, int n_drafts,
             tr.depth[idx] = (uint8_t) idx;
             tr.ancestor_mask[idx] = (uint16_t) (tr.ancestor_mask[idx - 1] | (1u << idx));
             tr.cum_prob[idx] = tr.cum_prob[idx - 1] * eff_p1[i];
-            tr.origin[idx] = NodeOrigin::VortexD;
+            tr.origin[idx] = NodeOrigin::NeuralDraft;
         }
         if (do_branch && tr.n_nodes < cap) {
             const int idx = tr.n_nodes++;
@@ -337,7 +337,7 @@ VxdfTreeSpec build_vxdf_tree(TreeMode mode, int32_t anchor_tok, int n_drafts,
             tr.depth[idx] = 1;
             tr.ancestor_mask[idx] = (uint16_t) (1u | (1u << idx));
             tr.cum_prob[idx] = eff_p2[0];
-            tr.origin[idx] = NodeOrigin::VortexD;
+            tr.origin[idx] = NodeOrigin::NeuralDraft;
         }
         return tr;
     }
@@ -446,7 +446,7 @@ VxdfTreeSpec build_vxdf_tree(TreeMode mode, int32_t anchor_tok, int n_drafts,
         tr.depth[idx] = (uint8_t) idx;
         tr.ancestor_mask[idx] = (uint16_t) (tr.ancestor_mask[idx - 1] | (1u << idx));
         tr.cum_prob[idx] = surv[i + 1];
-        tr.origin[idx] = NodeOrigin::VortexD;
+        tr.origin[idx] = NodeOrigin::NeuralDraft;
     }
     std::sort(best_leaves.begin(), best_leaves.end());
     for (int pk : best_leaves) {
@@ -457,7 +457,7 @@ VxdfTreeSpec build_vxdf_tree(TreeMode mode, int32_t anchor_tok, int n_drafts,
         tr.depth[idx] = (uint8_t) (pk + 1);
         tr.ancestor_mask[idx] = (uint16_t) (tr.ancestor_mask[pk] | (1u << idx));
         tr.cum_prob[idx] = surv[pk] * eff_p2[pk];
-        tr.origin[idx] = NodeOrigin::VortexD;
+        tr.origin[idx] = NodeOrigin::NeuralDraft;
     }
     return tr;
 }

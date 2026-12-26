@@ -1449,6 +1449,43 @@ __device__ __forceinline__ void lop3_load_q4_8(const uint8_t* page_ptr, int blk,
     }
 }
 
+// RI-582 v2_i4 Clamped Quadrupole query bonus (D=256, packed signed INT4 bias-8, 0 spills).
+// Matches leaf scorer lane layout: blk=lane>>2, sub=lane&3, d0=(blk<<5)+(sub<<2), d1=d0+16.
+// Caller supplies already L2-normalized q_reg[8]; returns clamped q_term <= 6.0f on lane 0 (0.0f on other lanes).
+__device__ __forceinline__ float splat_v2_i4_quad_bonus(
+    const uint8_t* __restrict__ u_page,
+    const uint16_t* __restrict__ meta_page,
+    const float* q_reg,
+    int blk, int sub, int lane)
+{
+    const int off0 = (blk << 4) + (sub << 1);
+    const uint16_t b0 = *reinterpret_cast<const uint16_t*>(u_page + off0);
+    const uint16_t b1 = *reinterpret_cast<const uint16_t*>(u_page + off0 + 8);
+    float qu = 0.0f;
+    qu = fmaf(q_reg[0], float((int)(b0 & 0xFu) - 8), qu);
+    qu = fmaf(q_reg[1], float((int)((b0 >> 4) & 0xFu) - 8), qu);
+    qu = fmaf(q_reg[2], float((int)((b0 >> 8) & 0xFu) - 8), qu);
+    qu = fmaf(q_reg[3], float((int)((b0 >> 12) & 0xFu) - 8), qu);
+    qu = fmaf(q_reg[4], float((int)(b1 & 0xFu) - 8), qu);
+    qu = fmaf(q_reg[5], float((int)((b1 >> 4) & 0xFu) - 8), qu);
+    qu = fmaf(q_reg[6], float((int)((b1 >> 8) & 0xFu) - 8), qu);
+    qu = fmaf(q_reg[7], float((int)((b1 >> 12) & 0xFu) - 8), qu);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        qu += __shfl_xor_sync(0xffffffffu, qu, off);
+    }
+    if (lane == 0) {
+        const uint2 m = *reinterpret_cast<const uint2*>(meta_page);
+        const float u_sc   = __half2float(__ushort_as_half(static_cast<uint16_t>(m.x & 0xFFFFu)));
+        const float r_para = fminf(6.0f, __half2float(__ushort_as_half(static_cast<uint16_t>(m.x >> 16))));
+        const float r_perp = fminf(6.0f, __half2float(__ushort_as_half(static_cast<uint16_t>(m.y & 0xFFFFu))));
+        const float qu_abs = fabsf(qu * u_sc);
+        return fminf(6.0f, fmaf(r_para, qu_abs, r_perp * sqrtf(fmaxf(0.0f, 1.0f - qu_abs * qu_abs))));
+    }
+    return 0.0f;
+}
+
+template <bool UseV2 = false>
 __global__ void __launch_bounds__(256, 2) haro_lop3_kv_rescore_q4_kernel(
     const float* __restrict__ q_f32,
     const uint8_t* __restrict__ pr_mu_k,
@@ -1465,7 +1502,9 @@ __global__ void __launch_bounds__(256, 2) haro_lop3_kv_rescore_q4_kernel(
     float router_alpha, float gdn_weight, float recency_bias, bool cold_nope, bool pr_fair_head,
     float coda_sticky_margin,
     float* __restrict__ cand_val,
-    const int32_t* __restrict__ cand_id)
+    const int32_t* __restrict__ cand_id,
+    const uint8_t* __restrict__ pr_quad_u_i4 = nullptr,
+    const uint16_t* __restrict__ pr_quad_meta = nullptr)
 {
     const int split = (int) blockIdx.x;
     const int rh = (int) blockIdx.y;
@@ -1521,6 +1560,8 @@ __global__ void __launch_bounds__(256, 2) haro_lop3_kv_rescore_q4_kernel(
     const int32_t* pid_row = (coda_sticky_margin > 0.0f && coda_tags != nullptr && pid_dev != nullptr)
         ? (pid_dev + (size_t) h_kv * (size_t) pr_max_pages)
         : nullptr;
+    const uint8_t* qu_base = UseV2 ? (pr_quad_u_i4 + (size_t) h_kv * (size_t) pr_max_pages * 128ull) : nullptr;
+    const uint16_t* qm_base = UseV2 ? (pr_quad_meta + (size_t) h_kv * (size_t) pr_max_pages * 4ull) : nullptr;
 
     for (int rank = 0; rank < 4; ++rank) {
         const int32_t p = cand_id[out_base + rank];
@@ -1574,8 +1615,15 @@ __global__ void __launch_bounds__(256, 2) haro_lop3_kv_rescore_q4_kernel(
             }
             sc_base = one_m_a * mu_dot + alpha * u_box;
         }
+        float q_bonus = 0.0f;
+        if constexpr (UseV2) {
+            q_bonus = splat_v2_i4_quad_bonus(
+                qu_base + (size_t) p * 128ull,
+                qm_base + (size_t) p * 4ull,
+                q_reg, blk, sub, lane);
+        }
         if (lane == 0) {
-            float sc = sc_base;
+            float sc = sc_base + q_bonus;
             if (pr_page_surp != nullptr && pr_surp_stats != nullptr && gdn_weight > 0.0f) {
                 const float cnt_s = fmaxf(1.0f, pr_surp_stats[2]);
                 const float mu_s = pr_surp_stats[0] / cnt_s;

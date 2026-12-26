@@ -69,7 +69,7 @@ struct QsaIndexerAppendGroups {
 static_assert(sizeof(QsaIndexerAppendGroups) + 256 < 4096);
 void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int pos_stride,
                                       const float* gamma, float epsilon, const QsaIndexerAppendGroups& groups,
-                                      const QsaShapes& shapes, const RopeScaling& scaling, void* stream);
+                                      const QsaShapes& shapes, const RopeScaling& scaling, void* stream, bool pair=false);
 
 // engine-latency: the commit's append of the same window rows into several QSA layers in one launch.  Layer i reads
 // raw0 + i * raw_stride and its own gamma/buffers; with tail_src[i] set its tail is first restored from there (the

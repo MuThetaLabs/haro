@@ -619,12 +619,14 @@ struct PleRun {
     /// Allocate ple_run_scratch_bytes(), not merely the lower-level ple_block_scratch_bytes().
     float* scratch = nullptr;
     haro::kernels::PleConsts consts;
+    bool key_external = false;
+    bool value_external = false;
     bool ready() const {
         return table != nullptr && table->is_open() && hist != nullptr && emb_dev != nullptr &&
                emb_host != nullptr && scratch != nullptr && token != nullptr && prev != nullptr &&
                ((w.key_codes != nullptr && w.key_scales != nullptr) || w.key_bf16 != nullptr ||
-                w.key_native_data != nullptr) &&
-               w.value_bf16 != nullptr &&
+                w.key_native_data != nullptr || key_external) &&
+               (w.value_bf16 != nullptr || value_external) &&
                w.norm_key != nullptr && w.norm_query != nullptr && w.norm_conv != nullptr &&
                w.conv1d_f16 != nullptr;
     }

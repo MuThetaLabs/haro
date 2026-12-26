@@ -11,6 +11,7 @@
 #pragma once
 
 #include <array>
+#include "haro/kernels/mih5_v42.hpp"
 
 #include "haro/core/expert_cache.hpp"
 #include "haro/core/expert_source.hpp"
@@ -228,6 +229,10 @@ public:
                            int64_t next_checkpoint, int64_t checkpoint_interval, int64_t prompt_end,
                            int64_t short_read, bool save_tail);
 
+    void begin_prompt_result() { projection_=haro::kernels::mih5::v42::Result::ok; }
+    bool numerical_discard() const {
+        return next_==nullptr && projection_==haro::kernels::mih5::v42::Result::discard;
+    }
     const PrefillStats& stats() const { return stats_; }
 
     /// multi-GPU: the experts the peer GPU holds are computed THERE for every prompt chunk (up to `cap_rows` routed
@@ -426,6 +431,7 @@ private:
     void release();                          // the destructor's cleanup (also `reset`'s)
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    haro::kernels::mih5::v42::Result projection_=haro::kernels::mih5::v42::Result::ok;
     PrefillStats stats_;
 };
 

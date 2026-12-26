@@ -1,4 +1,4 @@
-// src/kernels/cuda/haro_vxdf.cu - Clean-room CUDA kernels for native Vortex-D v0.5 (VXDF v5) inside Dflash2Drafter.
+// src/kernels/cuda/haro_vxdf.cu - Clean-room CUDA kernels for native VXDF v5 drafter inside Dflash2Drafter.
 #include "haro/kernels/dflash2.hpp"
 
 #include <cuda_runtime.h>

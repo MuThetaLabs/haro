@@ -1,3 +1,5 @@
+#include "haro/core/v095_policy.hpp"
+#include "haro/core/v096_policy.hpp"
 // include/haro/core/dflash2.hpp - the DFlash2 drafter for Qwen3.8-Flash-Next on the GPU (CUDA and HIP).
 //
 // incoai/Qwen3.8-Flash-Next-DFlash2 (Apache-2.0) is a block drafter: 5 transformer layers of hidden 2560 that read the target's hidden
@@ -90,7 +92,7 @@ public:
     uint64_t vxdf_file_bytes() const noexcept { return vxdf_file_bytes_; }
     int64_t vxdf_nonfinite() const noexcept { return vxdf_nonfinite_; }
     int vxdf_n_tensors() const noexcept { return (int) tensors_.size(); }
-    int vxdf_shortlist_n() const noexcept { return vxdf_shortlist_n_; }
+    int vxdf_shortlist_n() const noexcept { return hot_dev_ ? hot_.cap : vxdf_shortlist_n_; }
     int64_t vxdf_shortlist_steps() const noexcept { return vxdf_shortlist_steps_; }
     int64_t vxdf_fallback_steps() const noexcept { return vxdf_fallback_steps_; }
     /// Laptop r104 (RI-457): Vortex-D T=2 confidence-gated parallel remasking (default-OFF).
@@ -114,7 +116,7 @@ public:
     int vortex_tree2_max_nodes() const noexcept { return vortex_tree2_max_nodes_; }
     float vortex_tree2_pfork() const noexcept { return vortex_tree2_pfork_; }
     int last_vxdf_tree2_budget_trims() const noexcept {
-        return (h_tree2_meta_ != nullptr) ? (int) ((const volatile int32_t*) h_tree2_meta_)[4] : 0;
+        return (!haro::v095::tree_limit() && h_tree2_meta_ != nullptr) ? (int) ((const volatile int32_t*) h_tree2_meta_)[4] : 0;
     }
     bool df2_fp8_24_active() const noexcept { return df2_fp8_24_active_; }
     /// Builds a valid spine-plus-leaves VxdfTreeSpec from the last GPU haro_vortex_tree2_select_lop3 output.
@@ -141,6 +143,34 @@ public:
 
     /// A new request: the ring is empty again.
     void reset();
+    // This prediction owns no KV, no target taps and no continuation handle.
+    int proposal_rows() const { return ndraft_; }
+    bool side_launch(int64_t prefix,int64_t position,int anchor,int rows,int64_t limit,
+                     bool& running,std::string& err,const int32_t* branch=nullptr,int parents=0);
+    bool side_collect(int64_t prefix,int64_t pos,int anchor,v096::SideRows& out,bool& hit,std::string& err,
+                      bool* deferred=nullptr,double slack_ms=0.);
+    // A batch shares the sealed context read-only. Each lane owns every
+    // transient buffer, graph, parent tape and output, including the head.
+    struct BranchTip {
+        int32_t path[48]{};
+        int n=0;
+        bool valid=false;
+        v096::SideRows result{};
+    };
+    bool hop15(int64_t prefix,int64_t limit,BranchTip* tips,int count,std::string& err);
+    bool side_drain(std::string& err);
+    void side_abort();
+    bool guess_launch(int64_t prefix, int64_t position, int anchor, bool& running, std::string& err);
+    bool guess_collect(int64_t position, int anchor, int32_t* ids, float* probs, bool& hit, std::string& err);
+    template<class Id>
+    bool prompt_shortlist(const Id* ids, size_t n, std::string& err) {
+        auto guard=lease_.lock();
+        if (!lease_.idle(err)) return false;
+        if (!hot_.cap) return true;
+        hot_.refresh(ids,n,true);
+        hot_updates_=0;
+        return hot_upload(err);
+    }
     /// Serve: a request starts with prompt `ids` (n tokens) and the session continues at `resume`.  The drafter keeps the token history of the rows its ring
     /// was filled for, and (RING LOG, below) the activation rows those K/V rows were made from.  The window the first draft will read is the n - 2047 ... n - 1
     /// positions; the part of it below `resume` is not read again by the prompt, so it must already be in the ring:
@@ -166,9 +196,6 @@ public:
     /// Allocates the log's pinned staging and turns the log on (HARO_DF2_RING_LOG=0 keeps it off). alloc() calls it; a clone that skips alloc() calls it after its
     /// own allocation, on its device. Without it the log stays off and begin_request uses the pre-log rule.
     void init_ring_log();
-    /// A request moves between two drafters whose rings were copied on the device (solo <-> a --parallel slot): the host side goes with it. The lineage's log is
-    /// shared copy-on-write, the tag shadow and the epoch are copied (the caller copies kring_/vring_/tag_ on the device).
-    void copy_log_state_from(const Dflash2Drafter& src);
     uint64_t ring_log_bytes() const;     ///< host bytes of the live lineage's log
     uint64_t ring_stash_bytes() const;   ///< host bytes of the parked lineages
     uint64_t ring_scratch_bytes() const { return rb_bytes_; }   ///< VRAM of the rebuild scratch (0 until the first rebuild)
@@ -241,10 +268,31 @@ public:
     size_t vv_ring_kv_bytes() const { return (size_t) kRing * (size_t) NKV_ * (size_t) HD_ * (kv_ring_fp16_ ? sizeof(uint16_t) : sizeof(float)); }
     size_t vv_ring_tag_bytes() const { return (size_t) kRing * sizeof(int64_t); }
     int32_t vv_epoch() const { return epoch_; }
-    void vv_set_epoch(int32_t ep) { epoch_ = ep; }
+    v096::SideLease::Guard lock_for_restore() const { return lease_.lock(); }
+    void vv_fail_restore() { lease_.poisoned=true; }
+    bool vv_publish_restore(int32_t ep,cudaStream_t copy,std::string& err) {
+        // The caller holds the restore guard across the entire DMA. Only
+        // side-capable configurations need an extra join on the copy stream.
+        if ((v096::policy().pipe || v096::policy().hops) &&
+            cudaStreamSynchronize(copy)!=cudaSuccess) {
+            vv_fail_restore();
+            err="DFlash2 restore fence failed";
+            return false;
+        }
+        epoch_=ep;
+        return true;
+    }
     bool vv_idle(std::string& err) {
+        auto guard=lease_.lock();
+        if (!lease_.idle(err) || !context_wait(err)) return false;
+        if (launched_ || guess_.pos>=0) { err="DFlash2 primary bank busy"; return false; }
         if (!cs_) return true;
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 sync: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+        const auto rc=cudaStreamSynchronize(cs_);
+        if (rc!=cudaSuccess) {
+            lease_.poisoned=true;
+            err=std::string("DFlash2 sync: ")+cudaGetErrorString(rc);
+            return false;
+        }
         return true;
     }
     /// Diagnostics (HARO_DF2_DUMP): the final normalized block rows of the last draft(), host copy.
@@ -267,7 +315,7 @@ private:
     void gemm_f32(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const float* x_f32);
     void gemm_f16(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const void* x_f16);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true);
-    bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
+    bool record_block(cudaStream_t cs, std::string& err, bool rope = true, int side_rows = 0);
     bool capture(int n, const float* taps, std::string& err);
     bool alloc(std::string& err);
     bool alloc_clone_private(const Dflash2Drafter& parent, std::string& err);
@@ -343,6 +391,25 @@ private:
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
     // Vortex-D v0.6 Two-Stage Shortlist + Full-248K Shared Fallback + Exact Full-Logit LSE
+    // Stable private row map per slot, including batched graph replays.
+    haro::v095::Shortlist hot_;
+    int32_t* hot_dev_ = nullptr;
+    haro::v095::Guess guess_;
+    Dflash2Drafter* tip_source_=nullptr;
+    std::unique_ptr<Dflash2Drafter> tip_workers_[2];
+    cudaStream_t side_stream_{};
+    cudaEvent_t side_ready_{}, side_done_{};
+    cudaGraphExec_t side_graph_[kRows]{};
+    int32_t *side_host_=nullptr, *side_map_=nullptr, *side_meta_=nullptr;
+    /// A request moves between two drafters whose rings were copied on the device (solo <-> a --parallel slot): the host side goes with it. The lineage's log is
+    /// shared copy-on-write, the tag shadow and the epoch are copied (the caller copies kring_/vring_/tag_ on the device).
+    void copy_log_state_from(const Dflash2Drafter& src);
+    v096::SideLease lease_;
+    int side_rows_=0;
+    bool note_anchor(int32_t anchor, std::string& err);
+    int hot_updates_ = 0;
+    int32_t hot_recent_[32]{};
+    bool hot_upload(std::string& err);
     int32_t* d_vxdf_shortlist_ = nullptr;
     int vxdf_shortlist_n_ = 0;
     float vxdf_fallback_prob_ = 0.15f;

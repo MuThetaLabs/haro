@@ -517,7 +517,7 @@ inline VxdfTreeSpec augment_vxdf_tree_with_copy_engram(
                 out.ancestor_mask[idx] = static_cast<uint16_t>(out.ancestor_mask[idx - 1] | (1u << idx));
                 const bool from_vx = (i < agree_len);
                 out.cum_prob[idx] = from_vx ? base_tree.cum_prob[idx] : (out.cum_prob[idx - 1] * 0.92f);
-                out.origin[idx] = from_vx ? NodeOrigin::VortexD : NodeOrigin::CopyPtr;
+                out.origin[idx] = from_vx ? NodeOrigin::NeuralDraft : NodeOrigin::CopyPtr;
                 out.engram_bucket[idx] = -1;
             }
             modified_spine = true;
@@ -551,7 +551,7 @@ inline VxdfTreeSpec augment_vxdf_tree_with_copy_engram(
             out.engram_bucket[idx] = -1;
         }
         if (add_vx_leaf) {
-            try_add_leaf(out, 0, vx0, NodeOrigin::VortexD, -1, p0);
+            try_add_leaf(out, 0, vx0, NodeOrigin::NeuralDraft, -1, p0);
         }
         modified_spine = true;
     }

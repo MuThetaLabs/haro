@@ -1,4 +1,5 @@
 // src/prefill/kernels.cu - see include/haro/prefill/kernels.hpp.
+#include "haro/core/v095_policy.hpp"
 #include "haro/prefill/kernels.hpp"
 #include "haro/prefill/gdn_chunk.hpp"
 #include "haro/prefill/gdn_probe.hpp"
@@ -24,6 +25,7 @@
 #include "haro/core/gdn_state_mode.hpp"
 
 namespace haro::prefill {
+__global__ void gdn_surp_reduce_kernel(const float*, int, int64_t, float*);
 namespace {
 
 constexpr int N = haro::core::kCompiledGeometry.n_embd, HC = haro::core::kCompiledGeometry.hc, D = N * HC, LR = haro::core::kCompiledGeometry.hc_lr;
@@ -884,6 +886,9 @@ __device__ __forceinline__ void gdn_cp_wait_prev() {   // every group but the ne
 #endif
 }
 constexpr int GDN_TB = 8, VPK = HV / HK;   // tokens per staged block, value heads per key head
+// Delay output publication to the next token's first barrier. Double
+// buffer both reductions. State updates and surprise sums keep their order.
+template<bool Delayed>
 __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                                const float* __restrict__ gate,
                                                                const float* __restrict__ beta,
@@ -894,7 +899,9 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
     __shared__ __align__(16) float sq[2][TB][S];
     __shared__ __align__(16) float sk[2][TB][S];
     __shared__ __align__(16) float sv[2][TB][VPK][CB];
-    __shared__ float sg[2][TB][VPK], sb[2][TB][VPK], rkv[VPK][RG][CB], ro[VPK][RG][CB];
+    __shared__ float sg[2][TB][VPK], sb[2][TB][VPK];
+    constexpr int banks = Delayed ? 2 : 1;
+    __shared__ float kv_buf[banks][VPK][RG][CB], out_buf[banks][VPK][RG][CB];
     const int qh = blockIdx.x / NCB, cb = blockIdx.x % NCB;
     const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
     float s[VPK][RPG];
@@ -940,6 +947,8 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
             float kc[RPG];
 #pragma unroll
             for (int r = 0; r < RPG; ++r) kc[r] = sk[bb][i][rg * RPG + r];
+            auto& rkv = kv_buf[Delayed ? (i & 1) : 0];
+            auto& ro = out_buf[Delayed ? (i & 1) : 0];
             float g[VPK], kv[VPK], delta[VPK], o[VPK];
 #pragma unroll
             for (int j = 0; j < VPK; ++j) { g[j] = __expf(sg[bb][i][j]); kv[j] = 0.0f; o[j] = 0.0f; }
@@ -950,6 +959,13 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
 #pragma unroll
             for (int j = 0; j < VPK; ++j) rkv[j][rg][c] = kv[j];
             __syncthreads();
+            if constexpr (Delayed) {
+                if (i > 0 && rg < VPK) {
+                    const auto& prev = out_buf[(i - 1) & 1][rg];
+                    oc_out[(t - 1) * HV * S + (qh + rg * HK) * S + col] =
+                        (prev[0][c] + prev[1][c] + prev[2][c] + prev[3][c]) * rsqrtf((float) S);
+                }
+            }
 #pragma unroll
             for (int j = 0; j < VPK; ++j) {
                 const float kv_col = rkv[j][0][c] + rkv[j][1][c] + rkv[j][2][c] + rkv[j][3][c];
@@ -976,10 +992,13 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
             }
 #pragma unroll
             for (int j = 0; j < VPK; ++j) ro[j][rg][c] = o[j];
-            __syncthreads();
-            if (rg < VPK)   // row group j writes head j's output
-                oc_out[t * HV * S + (qh + rg * HK) * S + col] =
-                    (ro[rg][0][c] + ro[rg][1][c] + ro[rg][2][c] + ro[rg][3][c]) * rsqrtf((float) S);
+            // Uniform drain, including the last partial tile, before buffer reuse.
+            if (!Delayed || i + 1 == n) {
+                __syncthreads();
+                if (rg < VPK)
+                    oc_out[t * HV * S + (qh + rg * HK) * S + col] =
+                        (ro[rg][0][c] + ro[rg][1][c] + ro[rg][2][c] + ro[rg][3][c]) * rsqrtf((float) S);
+            }
         }
     }
 #pragma unroll
@@ -996,6 +1015,7 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
 // 64 SMs and more, 1.02-1.04x / 1.03-1.06x at 48 to 63 (two blocks against four: a draw, slower on neither),
 // 1.28-1.31x / 1.28-1.30x at 39 to 47, 1.53-1.57x / 1.54-1.55x at 32 to 38.  Per call, from the current device (a
 // layer split can mix cards).
+template<bool Delayed = false>
 bool gdn_keyhead_ok() {
     static const bool off = [] { const char* v = std::getenv("HARO_GDN_KEYHEAD"); return v != nullptr && std::atoi(v) == 0; }();
     if (off) return false;
@@ -1006,7 +1026,7 @@ bool gdn_keyhead_ok() {
         int major = 0, sms = 0, per_sm = 0;
         const bool yes = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                          cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && major >= 8 &&
-                         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, gdn_rec_kh_kernel, CB * RG, 0) ==
+                         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, gdn_rec_kh_kernel<Delayed>, CB * RG, 0) ==
                              cudaSuccess &&
                          (int64_t) per_sm * sms >= (int64_t) HK * NCB;
         if (!yes) cudaGetLastError();
@@ -1041,10 +1061,11 @@ constexpr size_t kChunkPrepSmem = sizeof(float) * (2 * GCH * (S + 1) + 2 * GCH *
 static_assert(VPK * GCH * GTP <= 2 * GCH * (S + 1), "gdn_chunk_prep_kernel: A fits where k and q were");
 constexpr size_t kChunkScanSmem = sizeof(float) * (3 * GCH * GKP + VPK * (S * GDV + 3 * GCH * GDV));
 
+template<bool Scored>
 __global__ void __launch_bounds__(256) gdn_chunk_prep_kernel(const float* __restrict__ h, const float* __restrict__ gate,
                                                              const float* __restrict__ beta, float* __restrict__ tm,
                                                              float* __restrict__ pm, float* __restrict__ gm, int64_t t0,
-                                                             int64_t T) {
+                                                             int64_t T, float* __restrict__ extra) {
     extern __shared__ __align__(16) float gsm[];
     float* sk = gsm;                       // [GCH][S + 1]
     float* sq = sk + GCH * (S + 1);        // [GCH][S + 1]
@@ -1098,14 +1119,22 @@ __global__ void __launch_bounds__(256) gdn_chunk_prep_kernel(const float* __rest
     float* a = sa + warp * GCH * GTP;
     const float b = i < n ? beta[(tb + i) * HV + vh] : 0.0f;
     float gam = i < n ? gate[(tb + i) * HV + vh] : 0.0f;   // past the end: gate 0, beta 0 (no effect on S)
-#pragma unroll
+    // Split the prefix at a hard reset. Never form -inf minus -inf.
+    unsigned resets = 0;
+    if constexpr (Scored) {
+        const bool reset = __expf(gam) == 0.0f;
+        resets = __ballot_sync(0xffffffffu, reset);
+        if (reset) gam = 0.0f;
+    }
+    const unsigned after = (resets & ~(0xffffffffu >> (31 - i)));
+    #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
         const float u = __shfl_up_sync(0xffffffffu, gam, o);
         if (lane >= o) gam += u;
     }
     for (int t = 0; t < GCH; ++t) {
         const float gt = __shfl_sync(0xffffffffu, gam, t), bt = __shfl_sync(0xffffffffu, b, t);
-        a[t * GTP + i] = i < t ? bt * expf(gt - gam) * skk[t * GTP + i] : (i == t ? 1.0f : 0.0f);
+        a[t * GTP + i] = i < t && !(after & (0xffffffffu >> (31 - t))) ? bt * expf(gt - gam) * skk[t * GTP + i] : (i == t ? 1.0f : 0.0f);
     }
     __syncwarp();
     // T = (I + A)^-1 by forward substitution, row by row in place: T[t][i] = -sum_{k < t} A[t][k] T[k][i] over the
@@ -1124,7 +1153,12 @@ __global__ void __launch_bounds__(256) gdn_chunk_prep_kernel(const float* __rest
     for (int t = 0; t < GCH; ++t) {
         const float gt = __shfl_sync(0xffffffffu, gam, t);
         T_[t * GCH + i] = a[t * GTP + i];
-        P_[t * GCH + i] = i <= t ? expf(gt - gam) * sqk[t * GTP + i] : 0.0f;
+        P_[t * GCH + i] = i <= t && !(after & (0xffffffffu >> (31 - t))) ? expf(gt - gam) * sqk[t * GTP + i] : 0.0f;
+    }
+    if constexpr (Scored) {
+        const float end = __shfl_sync(0xffffffffu, gam, 31);
+        if (i < n) extra[(tb + i) * HV + vh] = after ? 0.f : expf(end - gam);
+        if (resets & (0xffffffffu >> (31 - i))) gam = __int_as_float(0xff800000u);
     }
     gm[((int64_t) ch * HV + vh) * GCH + i] = gam;
 }
@@ -1140,10 +1174,11 @@ __device__ __forceinline__ void gdn_cp_wait_all() {
 // time).  A thread owns one token's row of the products (4 columns) and holds that token's T and P rows in registers,
 // loaded at the chunk's start so they land during the first product; the next chunk's k (a second buffer), q (after
 // this chunk's last read of q), v, gamma and beta load while this chunk computes.  Three barriers a chunk.
+template<bool Scored>
 __global__ void __launch_bounds__(128 * VPK) gdn_chunk_scan_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                                    const float* __restrict__ beta, const float* __restrict__ tm,
                                                                    const float* __restrict__ pm, const float* __restrict__ gm,
-                                                                   float* __restrict__ oc_out, int64_t t0, int nch, int64_t T) {
+                                                                   float* __restrict__ oc_out, int64_t t0, int nch, int64_t T, float* __restrict__ extra) {
     extern __shared__ __align__(16) float gsm[];
     constexpr int NT = 128 * VPK, HEAD = S * GDV + 3 * GCH * GDV;   // threads; a head's shared floats
     float* kbuf = gsm;                     // [2][GCH][GKP]  k, double-buffered
@@ -1256,7 +1291,20 @@ __global__ void __launch_bounds__(128 * VPK) gdn_chunk_scan_kernel(float* __rest
             d[0] = fmaf(tr[i], y4.x, d[0]); d[1] = fmaf(tr[i], y4.y, d[1]);
             d[2] = fmaf(tr[i], y4.z, d[2]); d[3] = fmaf(tr[i], y4.w, d[3]);
         }
-        const float f = expf(glast - gam);
+        // D is the innovation, before decay to chunk end. Four lanes own one token.
+        float f;
+        if constexpr (Scored) {
+            constexpr int parts = HV * (S / GDV);
+            float d2 = 0.f;
+            #pragma unroll
+            for (int z = 0; z < 4; ++z) d2 = fmaf(d[z], d[z], d2);
+            d2 += __shfl_xor_sync(0xffffffffu, d2, 2, 4);
+            d2 += __shfl_xor_sync(0xffffffffu, d2, 1, 4);
+            float* score = extra + T * HV;
+            if (tt < n && vq == 0)
+                score[(c_t0 + tt) * parts + vh * (S / GDV) + c0 / GDV] = d2;
+            f = tt < n ? extra[(c_t0 + tt) * HV + vh] : 0.f;
+        } else f = expf(glast - gam);
         *reinterpret_cast<float4*>(&sd[tt * GDV + vv]) = make_float4(d[0], d[1], d[2], d[3]);
         *reinterpret_cast<float4*>(&sdd[tt * GDV + vv]) = make_float4(f * d[0], f * d[1], f * d[2], f * d[3]);
         __syncthreads();   // (B) D complete
@@ -1326,8 +1374,9 @@ float* gdn_chunk_scratch() {
 // y: the [T][HV][S] output.  An error return means nothing was launched (the caller takes another kernel): the scratch
 // could not be had, or the card has fewer than 128 SMs (a second wave of the scan would double it) or too little
 // shared memory for it (Turing).
+template<bool Scored = false>
 cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
-                            cudaStream_t s) {
+                            cudaStream_t s, float* extra = nullptr, float* scores = nullptr) {
     if (T <= 0) return cudaSuccess;
     {   // sm_80+ (cp.async), the scan's 128 blocks one an SM in one wave, and its 93.7 KB of shared memory (else:
         // another kernel)
@@ -1344,11 +1393,12 @@ cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, con
         // tests stay)
         static const bool any_sms_env = [] { const char* v = std::getenv("HARO_GDN_CHUNKED"); return v != nullptr && std::atoi(v) >= 2; }();
         const GdnProbe* pr = gdn_probe_get();   // tests only: the same as =2, per call
-        const bool any_sms = any_sms_env || (pr != nullptr && pr->any_sms);
+        const bool any_sms = Scored || any_sms_env || (pr != nullptr && pr->any_sms);
         if (haro::cc_major_of(major) < 8 || (!any_sms && sms < HK * (S / GDV)) || (size_t) haro::smem_optin_of(smem) < kChunkScanSmem)
             return cudaErrorNotSupported;
     }
-    float* scratch = gdn_chunk_scratch();
+    if (Scored && (!extra || !scores)) return cudaErrorInvalidValue;
+    float* scratch = Scored ? extra + size_t(std::min<int64_t>(T, GSB))*HV*(1+S/GDV) : gdn_chunk_scratch();
     if (scratch == nullptr) return cudaErrorMemoryAllocation;
     // the scratch segment: a test may ask for a smaller one than GSB (a multiple of GCH); production always GSB
     int64_t gsb = GSB;
@@ -1362,15 +1412,25 @@ cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, con
         int dev = 0;
         cudaGetDevice(&dev);
         if (dev >= 0 && dev < 64 && !attrs[dev]) {
-            cudaFuncSetAttribute(gdn_chunk_prep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkPrepSmem);
-            cudaFuncSetAttribute(gdn_chunk_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkScanSmem);
+            cudaFuncSetAttribute(gdn_chunk_prep_kernel<Scored>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkPrepSmem);
+            cudaFuncSetAttribute(gdn_chunk_scan_kernel<Scored>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkScanSmem);
             attrs[dev] = true;
         }
     }
     for (int64_t t0 = 0; t0 < T; t0 += gsb) {
         const int nch = (int) ((std::min<int64_t>(gsb, T - t0) + GCH - 1) / GCH);
-        gdn_chunk_prep_kernel<<<dim3((unsigned) nch, HK), 256, kChunkPrepSmem, s>>>(h, gate, beta, tm, pm, gm, t0, T);
-        gdn_chunk_scan_kernel<<<dim3(HK, S / GDV), 128 * VPK, kChunkScanSmem, s>>>(state, h, beta, tm, pm, gm, y, t0, nch, T);
+        // Rebase the scored tile to zero. The reduction consumes every partial
+        // on this stream before the next tile reuses the bounded scratch.
+        const int64_t base = Scored ? t0 : 0;
+        const int64_t end = Scored ? std::min<int64_t>(gsb, T - t0) : T;
+        gdn_chunk_prep_kernel<Scored><<<dim3((unsigned) nch, HK), 256, kChunkPrepSmem, s>>>(
+            h + base*C, gate + base*HV, beta + base*HV, tm, pm, gm, t0-base, end, extra);
+        gdn_chunk_scan_kernel<Scored><<<dim3(HK, S / GDV), 128 * VPK, kChunkScanSmem, s>>>(
+            state, h + base*C, beta + base*HV, tm, pm, gm, y + base*HV*S, t0-base, nch, end, extra);
+        if constexpr (Scored) {
+            gdn_surp_reduce_kernel<<<(unsigned)((end+255)/256), 256, 0, s>>>(
+                extra + end*HV, HV*(S/GDV), end, scores + base);
+        }
     }
     return cudaSuccess;   // launch errors surface at the caller's check; an error above means nothing ran
 }
@@ -3441,7 +3501,7 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                 else why = T < kGdnChunkedMin ? "T below the chunked minimum (128)" : gdn_chunk_why(false, e, pr->any_sms);
             } else if (force == kGdnKeyHead) {
                 if (gdn_keyhead_ok()) {
-                    gdn_rec_kh_kernel<<<HK * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
+                    gdn_rec_kh_kernel<false><<<HK * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T);
                     sel = kGdnKeyHead;
                 } else why = "keyhead kernel not eligible here (needs sm_80+ with all 64 blocks resident, or HARO_GDN_KEYHEAD=0 is set)";
             } else if (force == kGdnPipe) {
@@ -3452,6 +3512,24 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                 sel = kGdnCols;
             } else why = "unknown path";
         } else {
+            static const bool wy_score = haro::v095::enabled("HARO_PREFILL_WY_SCORE");
+            static const bool reassoc = haro::v095::enabled("HARO_PREFILL_WY_REASSOC");
+            const bool requested = wy_score && delta_sq_out && T >= kGdnChunkedMin;
+            // Triangular solves and 16-column score groups reassociate FP32.
+            // Reserve them for explicit drift tests, including two-wave GPUs.
+            if (requested && reassoc) {
+                constexpr int parts = HV * (S / GDV);
+                float* tmp = nullptr;
+                const size_t seg = size_t(std::min<int64_t>(GSB, T));
+                const size_t words = seg*(HV+parts) + ((seg+GCH-1)/GCH)*HV*(2*GCH*GCH+GCH);
+                if (cudaMallocAsync(reinterpret_cast<void**>(&tmp), sizeof(float)*words, cs) == cudaSuccess) {
+                    if (gdn_rec_chunked<true>(state, h, gate, beta, y, T, cs, tmp, delta_sq_out) == cudaSuccess) {
+                        haro::v095::trace("wy_score_chunked", T, parts);
+                        sel = wanted = kGdnChunked;
+                    }
+                    cudaFreeAsync(tmp, cs);
+                } else (void) cudaGetLastError();
+            }
             if (tc && delta_sq_out == nullptr && T >= kGdnTcMin) {
                 wanted = kGdnTc;
                 cudaError_t e = gdn_rec_tc(state, h, gate, beta, y, T, cs);
@@ -3478,7 +3556,13 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                 const int dp = part != nullptr ? 1 : 0;
                 int nblk = 0;
                 if (pipe && gdn_keyhead_ok()) {   // the value heads of a key head in one thread (same bits)
-                    gdn_rec_kh_kernel<<<HK * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T, dsq, dp);
+                    if (requested && dp && gdn_keyhead_ok<true>()) {
+                        gdn_rec_kh_kernel<true><<<HK * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T, dsq, dp);
+                        haro::v095::trace("wy_score_ordered_kh", T, HK * NCB);
+                    } else {
+                        gdn_rec_kh_kernel<false><<<HK * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T, dsq, dp);
+                        if (requested) haro::v095::trace("wy_score_fallback_kh", T, dp);
+                    }
                     sel = kGdnKeyHead;
                     nblk = HK * NCB;
                 } else if (pipe) {   // the software-pipelined loads (same bits)
@@ -3490,6 +3574,7 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                     sel = kGdnCols;
                     nblk = HV * NCB;
                 }
+                if (requested && sel != kGdnKeyHead) haro::v095::trace("wy_score_fallback_cols", T, nblk);
                 if (part != nullptr && T > 0) {
                     const unsigned nb = (unsigned) std::min<int64_t>((T + 255) / 256, 1024);
                     gdn_surp_reduce_kernel<<<nb, 256, 0, cs>>>(part, nblk, T, delta_sq_out);

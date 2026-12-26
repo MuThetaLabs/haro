@@ -1,4 +1,5 @@
 // src/kernels/cuda/fused_gr.cu - see include/haro/kernels/fused_gr.hpp.
+#include "haro/core/v095_policy.hpp"
 #include "haro/core/emulate.hpp"
 #include "haro/core/sm75_series.hpp"
 #include "haro/core/sm120_series.hpp"
@@ -4303,7 +4304,8 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
                                   int stamp_i0) {
     // High-wave coalesced INT8 TC path (default on sm_80+ CUDA; HARO_HC_Q8_TC=0 disables, =1 uses fast down + TC up,
     // =2 uses TC down (336 CTAs, uint2 coalesced) + TC up (320 CTAs, uint4 coalesced)).
-    const int tc_mode = hc_q8_tc_mode();
+    const int tc_default = hc_q8_tc_mode();
+    const int tc_mode = (T>=4 && tc_default>0 && haro::v095::q8_on()) ? 2 : tc_default;
     if (tc_mode >= 1 && (LR % 32 == 0) && ((Q8_KC / 32) % 2 == 0) && ((LR / 32) % 2 == 0)) {
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
         if (tc_mode >= 2) {

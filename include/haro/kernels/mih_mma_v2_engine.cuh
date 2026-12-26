@@ -24,13 +24,6 @@ namespace haro::kernels::mih::mma_v2 {
 static_assert(!haro::mih_mma_v2::default_scaleshift_for_arch(89),
               "Mih-MMA v2 MUST keep ScaleShift=OFF on sm_89 (R78 empirical fix)");
 
-struct alignas(16) MihMmaMTile {
-    int32_t expert_idx;
-    int32_t row_off;
-    int32_t row_cnt;
-    int32_t pad;
-};
-
 __device__ __forceinline__ float silu_mul_f32(float gv, float uv) {
     return (gv / (1.0f + expf(-gv))) * uv;
 }
@@ -138,13 +131,40 @@ mih_mma_v2_swiglu_wht128_f16_kernel(const float* __restrict__ gu_f32,
 }
 
 // ---------------------------------------------------------------------------
+
+// Limit each shape to the original flat-tile register budget. A coarser
+// launch bound alone can let the new 64-bit operand cross an occupancy step.
+// Other toolkits and targets keep their existing launch bounds.
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ >= 13 || \
+    (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 9)) && \
+    (__CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 1200)
+constexpr int prefill_register_limit(int engine,int kv,int m,int n) {
+    const bool sm12=__CUDA_ARCH__==1200;
+    // Per M tile, columns correspond to kv=4,5,6. Minima across the
+    // original indexed GU, contiguous GU and down specializations.
+    if (engine==2) {
+        if (m==16) return sm12 ? (kv==4 ? 74 : kv==5 ? 94 : 96) : (kv==4 ? 91 : kv==5 ? 124 : 93);
+        if (m==32) return sm12 ? (kv==4 ? 90 : kv==5 ? 106 : 111) : (kv==4 ? 87 : 120);
+        return sm12 ? (kv==4 ? 112 : kv==5 ? 126 : 133) : (kv==4 ? 118 : kv==5 ? 140 : 149);
+    }
+    if (n==64) return sm12 ? (kv==4 ? 206 : kv==5 ? 229 : 167) : (kv==4 ? 149 : kv==5 ? 168 : 163);
+    if (m==32) return sm12 ? (kv==4 ? 103 : kv==5 ? 117 : 123) : 115;
+    if (m==64) return sm12 ? (kv==4 ? (__CUDACC_VER_MAJOR__==12 ? 121 : 119) :
+                               kv==5 ? 140 : 147) : 134;
+    return sm12 ? (kv==4 ? 120 : kv==5 ? 144 : 148) : (kv==4 ? 108 : kv==5 ? 116 : 111);
+}
+#define HARO_MMA_PREFILL_BOUNDS(E,T,C) __maxnreg__(prefill_register_limit(E,KV,CTA_M,CTA_N))
+#else
+#define HARO_MMA_PREFILL_BOUNDS(E,T,C) __launch_bounds__(T,C)
+#endif
+
 // Kernel 3: Layer-Wide Grouped Zero-Materialization Mih-MMA v2 Prefill Kernel
 //   - 1 launch covers ALL active experts in the layer (IS_GU=true covers Gate+Up;
 //     IS_GU=false covers Down).
 //   - ScaleShift=OFF on sm_89; post-K-block FP32 scaling; 0-spill sm_89 SASS.
 // ---------------------------------------------------------------------------
 template <int KV, int CTA_M, int CTA_N, int STAGES, bool IS_GU>
-__global__ void __launch_bounds__(128, 2)
+__global__ void HARO_MMA_PREFILL_BOUNDS(2,128, 2)
 mih_mma_v2_grouped_prefill_kernel(const MihLayerDispatch disp,
                                   const MihMmaMTile* __restrict__ tiles,
                                   int n_m_tiles,
@@ -158,10 +178,10 @@ mih_mma_v2_grouped_prefill_kernel(const MihLayerDispatch disp,
     const int tile_id = static_cast<int>(blockIdx.y);
     if (tile_id >= n_m_tiles) return;
 
-    const int4 t4 = __ldg(reinterpret_cast<const int4*>(tiles) + tile_id);
-    const int expert_idx = t4.x;
-    const int row_off = t4.y;
-    const int row_cnt = t4.z;
+    const uint4 t4 = __ldg(reinterpret_cast<const uint4*>(tiles) + tile_id);
+    const uint64_t addr = uint64_t(t4.x) | (uint64_t(t4.y) << 32);
+    const int row_off = int(t4.z);
+    const int row_cnt = int(t4.w);
     if (row_cnt <= 0) return;
 
     const int n_tile = static_cast<int>(blockIdx.x);
@@ -186,7 +206,7 @@ mih_mma_v2_grouped_prefill_kernel(const MihLayerDispatch disp,
         K = disp.d_ff;
     }
 
-    const uint8_t* exp_base = disp.base_layer_dev + static_cast<uint64_t>(expert_idx) * disp.base_expert_bytes;
+    const uint8_t* exp_base = reinterpret_cast<const uint8_t*>(addr);
     const uint8_t* codes = exp_base + disp.base_codes_off[role];
     const uint16_t* scales = reinterpret_cast<const uint16_t*>(exp_base + disp.base_scales_off[role]);
     const int n_blks = K >> 7;
@@ -372,7 +392,7 @@ mih_mma_v2_grouped_prefill_kernel(const MihLayerDispatch disp,
 //   and 128 MiB/layer of m.Xs HBM gather traffic (0-ULP bit-exact vs gather+rotate).
 // ---------------------------------------------------------------------------
 template <int KV, int CTA_M, int CTA_N, int STAGES>
-__global__ void __launch_bounds__(128, 2)
+__global__ void HARO_MMA_PREFILL_BOUNDS(2,128, 2)
 mih_mma_v2_grouped_prefill_indexed_gu_kernel(const MihLayerDispatch disp,
                                              const MihMmaMTile* __restrict__ tiles,
                                              int n_m_tiles,
@@ -387,10 +407,10 @@ mih_mma_v2_grouped_prefill_indexed_gu_kernel(const MihLayerDispatch disp,
     const int tile_id = static_cast<int>(blockIdx.y);
     if (tile_id >= n_m_tiles) return;
 
-    const int4 t4 = __ldg(reinterpret_cast<const int4*>(tiles) + tile_id);
-    const int expert_idx = t4.x;
-    const int row_off = t4.y;
-    const int row_cnt = t4.z;
+    const uint4 t4 = __ldg(reinterpret_cast<const uint4*>(tiles) + tile_id);
+    const uint64_t addr = uint64_t(t4.x) | (uint64_t(t4.y) << 32);
+    const int row_off = int(t4.z);
+    const int row_cnt = int(t4.w);
     if (row_cnt <= 0) return;
 
     const int n_tile = static_cast<int>(blockIdx.x);
@@ -402,7 +422,7 @@ mih_mma_v2_grouped_prefill_indexed_gu_kernel(const MihLayerDispatch disp,
     const int out_ld = 2 * disp.d_ff;
     const int K = disp.d_model;
 
-    const uint8_t* exp_base = disp.base_layer_dev + static_cast<uint64_t>(expert_idx) * disp.base_expert_bytes;
+    const uint8_t* exp_base = reinterpret_cast<const uint8_t*>(addr);
     const uint8_t* codes = exp_base + disp.base_codes_off[role];
     const uint16_t* scales = reinterpret_cast<const uint16_t*>(exp_base + disp.base_scales_off[role]);
     const int n_blks = K >> 7;
@@ -1108,7 +1128,7 @@ constexpr size_t v3_grouped_smem_bytes() noexcept {
 }
 
 template <int KV, int CTA_M, int CTA_N, int WARPS_M, int WARPS_N, int STAGES, bool IS_GU, int MIN_BLOCKS>
-__global__ void __launch_bounds__((WARPS_M * WARPS_N) * 32, MIN_BLOCKS)
+__global__ void HARO_MMA_PREFILL_BOUNDS(3,(WARPS_M * WARPS_N) * 32, MIN_BLOCKS)
 mih_mma_v3_grouped_prefill_kernel(const MihLayerDispatch disp,
                                   const MihMmaMTile* __restrict__ tiles,
                                   int n_m_tiles,
@@ -1135,10 +1155,10 @@ mih_mma_v3_grouped_prefill_kernel(const MihLayerDispatch disp,
     const int tile_id = static_cast<int>(blockIdx.y);
     if (tile_id >= n_m_tiles) return;
 
-    const int4 t4 = __ldg(reinterpret_cast<const int4*>(tiles) + tile_id);
-    const int expert_idx = t4.x;
-    const int row_off = t4.y;
-    const int row_cnt = t4.z;
+    const uint4 t4 = __ldg(reinterpret_cast<const uint4*>(tiles) + tile_id);
+    const uint64_t addr = uint64_t(t4.x) | (uint64_t(t4.y) << 32);
+    const int row_off = int(t4.z);
+    const int row_cnt = int(t4.w);
     if (row_cnt <= 0) return;
 
     const int n_tile = static_cast<int>(blockIdx.x);
@@ -1163,7 +1183,7 @@ mih_mma_v3_grouped_prefill_kernel(const MihLayerDispatch disp,
         K = disp.d_ff;
     }
 
-    const uint8_t* exp_base = disp.base_layer_dev + static_cast<uint64_t>(expert_idx) * disp.base_expert_bytes;
+    const uint8_t* exp_base = reinterpret_cast<const uint8_t*>(addr);
     const uint8_t* codes = exp_base + disp.base_codes_off[role];
     const uint16_t* scales = reinterpret_cast<const uint16_t*>(exp_base + disp.base_scales_off[role]);
     const int n_blks = K >> 7;
@@ -1300,7 +1320,13 @@ mih_mma_v3_grouped_prefill_kernel(const MihLayerDispatch disp,
                 d_blk[mt][0] = 0.0f; d_blk[mt][1] = 0.0f; d_blk[mt][2] = 0.0f; d_blk[mt][3] = 0.0f;
             }
 
+// Keep the ordered eight MMAs. Two groups of four avoid spilling
+            // address temporaries at the original 128x32 register ceiling.
+#if __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890
+#pragma unroll (CTA_M == 128 && CTA_N == 32 && KV >= 5 ? 4 : 8)
+#else
 #pragma unroll
+#endif
             for (int kk = 0; kk < 8; ++kk) {
                 uint32_t b0, b1;
                 if constexpr (KV == 4) {
@@ -1358,7 +1384,7 @@ mih_mma_v3_grouped_prefill_kernel(const MihLayerDispatch disp,
 }
 
 template <int KV, int CTA_M, int CTA_N, int WARPS_M, int WARPS_N, int STAGES, int MIN_BLOCKS>
-__global__ void __launch_bounds__((WARPS_M * WARPS_N) * 32, MIN_BLOCKS)
+__global__ void HARO_MMA_PREFILL_BOUNDS(3,(WARPS_M * WARPS_N) * 32, MIN_BLOCKS)
 mih_mma_v3_grouped_prefill_indexed_gu_kernel(const MihLayerDispatch disp,
                                              const MihMmaMTile* __restrict__ tiles,
                                              int n_m_tiles,
@@ -1386,10 +1412,10 @@ mih_mma_v3_grouped_prefill_indexed_gu_kernel(const MihLayerDispatch disp,
     const int tile_id = static_cast<int>(blockIdx.y);
     if (tile_id >= n_m_tiles) return;
 
-    const int4 t4 = __ldg(reinterpret_cast<const int4*>(tiles) + tile_id);
-    const int expert_idx = t4.x;
-    const int row_off = t4.y;
-    const int row_cnt = t4.z;
+    const uint4 t4 = __ldg(reinterpret_cast<const uint4*>(tiles) + tile_id);
+    const uint64_t addr = uint64_t(t4.x) | (uint64_t(t4.y) << 32);
+    const int row_off = int(t4.z);
+    const int row_cnt = int(t4.w);
     if (row_cnt <= 0) return;
 
     const int n_tile = static_cast<int>(blockIdx.x);
@@ -1401,7 +1427,7 @@ mih_mma_v3_grouped_prefill_indexed_gu_kernel(const MihLayerDispatch disp,
     const int out_ld = 2 * disp.d_ff;
     const int K = disp.d_model;
 
-    const uint8_t* exp_base = disp.base_layer_dev + static_cast<uint64_t>(expert_idx) * disp.base_expert_bytes;
+    const uint8_t* exp_base = reinterpret_cast<const uint8_t*>(addr);
     const uint8_t* codes = exp_base + disp.base_codes_off[role];
     const uint16_t* scales = reinterpret_cast<const uint16_t*>(exp_base + disp.base_scales_off[role]);
     const int n_blks = K >> 7;
@@ -1602,3 +1628,5 @@ mih_mma_v3_grouped_prefill_indexed_gu_kernel(const MihLayerDispatch disp,
 }
 
 }  // namespace haro::kernels::mih::mma_v2
+
+#undef HARO_MMA_PREFILL_BOUNDS

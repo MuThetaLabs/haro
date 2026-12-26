@@ -1,7 +1,11 @@
+#include <type_traits>
 // src/kernels/cuda/verify_kernels.cu - see include/haro/kernels/verify_kernels.hpp.
 //
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
+#include "haro/core/tree_layout.hpp"
+#include "haro/artifact/mih5.hpp"
+#include "haro/core/v095_policy.hpp"
 #include "haro/core/continuation_contract.hpp"
 #include "haro/kernels/verify_kernels.hpp"
 #include "haro/core/bw_dense_defaults.hpp"
@@ -161,6 +165,34 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_groups_kernel(GdnConvGroups gro
     if (t >= groups.ntok[g]) return;
     const size_t off = (size_t) groups.first[g] * C;
     gdn_conv_l2_body(blockIdx.x, t, groups.conv[g], qkv + off, w, h + off, C, qk_heads, eps, 0, commit);
+}
+
+// Only one input per group. Keep zero leaves that slot entirely untouched.
+__global__ void gdn_conv_commit_strip(GdnGroups g,const float* qkv,int channels,uint64_t offset) {
+    const int i=blockIdx.y,c=blockIdx.x*blockDim.x+threadIdx.x;
+    if(c>=channels || *g.keep[i]!=1) return;
+    auto* taps=g.state[i]+offset+3*c;
+    taps[0]=taps[1];
+    taps[1]=taps[2];
+    taps[2]=qkv[size_t(g.first[i])*channels+c];
+}
+
+// Keep the old one-row graph. Mixed strips can include singleton runs.
+// All three sources must be read before overwriting any history entry.
+__global__ void gdn_conv_prefix_strip(GdnGroups g,const float* qkv,int channels,uint64_t offset) {
+    const int i=blockIdx.y,c=blockIdx.x*blockDim.x+threadIdx.x;
+    if(c>=channels) return;
+    const int n=*g.keep[i];
+    if(n<1 || n>g.ntok[i]) return;
+    auto* taps=g.state[i]+offset+3*c;
+    float next[3];
+#pragma unroll
+    for(int j=0;j<3;++j) {
+        const int src=gdn_prefix_source(n,j);
+        next[j]=src<0 ? taps[src+3] : qkv[size_t(g.first[i]+src)*channels+c];
+    }
+#pragma unroll
+    for(int j=0;j<3;++j) taps[j]=next[j];
 }
 
 __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
@@ -445,6 +477,94 @@ __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, 
     }
 }
 
+// A validated one-row strip has no output consumers. Use the state-only
+// recurrence instead of evaluating the output norm into shared dummy rows.
+// Stage the 32 values per lane across the reduction to bound register use.
+template<int Fmt>
+__global__ void __launch_bounds__(128,8) gdn_state_commit_strip(GdnGroups groups,const float* h,
+    int channels,const float* gate,const float* beta,int hk,int hv) {
+    const int i=blockIdx.z;
+    if (*groups.keep[i]!=1) return;
+    const int t=groups.first[i],head=blockIdx.x,lc=threadIdx.x,rg=threadIdx.y;
+    const int col=blockIdx.y*32+lc,tid=rg*32+lc,row=rg*RPG;
+    const int stride=hv*S,base=row*stride+head*S+col;
+    const float* in=h+size_t(t)*channels;
+    float* st=groups.state[i];
+    __shared__ float key[S],red[RG][32],tile[RPG][128];
+    key[tid]=in[hk*S+(head%hk)*S+tid];
+    const float sc=Fmt==2 ? gdn_q8_load_scale(st,hv,head,col) : 0.f;
+    const float decay=__expf(gate[t*hv+head]);
+    __syncthreads();
+    float dot=0.f;
+#pragma unroll 4
+    for(int r=0;r<RPG;++r) {
+        const float a=gdn_state_load<Fmt,false>(st,base+r*stride,sc);
+        tile[r][tid]=a;
+        dot=fmaf(a,key[row+r],dot);
+    }
+    red[rg][lc]=dot;
+    __syncthreads();
+    const float sum=red[0][lc]+red[1][lc]+red[2][lc]+red[3][lc];
+    const float u=(in[2*hk*S+head*S+col]-decay*sum)*beta[t*hv+head];
+#pragma unroll 4
+    for(int r=0;r<RPG;++r) {
+        const float val=fmaf(decay,tile[r][tid],key[row+r]*u);
+        if constexpr(Fmt==2) tile[r][tid]=val;
+        else gdn_state_store<Fmt>(st,base+r*stride,val);
+    }
+    if constexpr(Fmt==2) {
+        float updated[RPG];
+#pragma unroll
+        for(int r=0;r<RPG;++r) updated[r]=tile[r][tid];
+        gdn_state_store_q8_col<32>(st,hv,head,col,rg,lc,base,stride,red,updated);
+    }
+}
+
+// The acceptance decision is a device scalar per slot. Recur in FP32 over
+// that prefix only. Narrow the persistent state once, after the last step.
+// The four row groups reduce in the same order as gdn_step_commit_body.
+template<int Fmt>
+__global__ void __launch_bounds__(128,8) gdn_state_prefix_strip(GdnGroups groups,const float* h,
+    int channels,const float* gate,const float* beta,int hk,int hv) {
+    const int i=blockIdx.z,n=*groups.keep[i];
+    if(n<1 || n>groups.ntok[i]) return;
+    const int head=blockIdx.x,lc=threadIdx.x,rg=threadIdx.y;
+    const int col=blockIdx.y*32+lc,tid=rg*32+lc,row=rg*RPG;
+    const int stride=hv*S,base=row*stride+head*S+col;
+    float* st=groups.state[i];
+    __shared__ float key[S],red[RG][32],tile[RPG][128];
+    const float sc=Fmt==2 ? gdn_q8_load_scale(st,hv,head,col) : 0.f;
+#pragma unroll 4
+    for(int r=0;r<RPG;++r) tile[r][tid]=gdn_state_load<Fmt,false>(st,base+r*stride,sc);
+#pragma unroll 1
+    for(int j=0;j<n;++j) {
+        const int t=groups.first[i]+j;
+        const float* in=h+size_t(t)*channels;
+        __syncthreads();
+        key[tid]=in[hk*S+(head%hk)*S+tid];
+        const float decay=__expf(gate[t*hv+head]);
+        __syncthreads();
+        float dot=0.f;
+#pragma unroll 4
+        for(int r=0;r<RPG;++r) dot=fmaf(tile[r][tid],key[row+r],dot);
+        red[rg][lc]=dot;
+        __syncthreads();
+        const float sum=red[0][lc]+red[1][lc]+red[2][lc]+red[3][lc];
+        const float u=(in[2*hk*S+head*S+col]-decay*sum)*beta[t*hv+head];
+#pragma unroll 4
+        for(int r=0;r<RPG;++r) tile[r][tid]=fmaf(decay,tile[r][tid],key[row+r]*u);
+    }
+    if constexpr(Fmt==2) {
+        float updated[RPG];
+#pragma unroll
+        for(int r=0;r<RPG;++r) updated[r]=tile[r][tid];
+        gdn_state_store_q8_col<32>(st,hv,head,col,rg,lc,base,stride,red,updated);
+    } else {
+#pragma unroll 4
+        for(int r=0;r<RPG;++r) gdn_state_store<Fmt>(st,base+r*stride,tile[r][tid]);
+    }
+}
+
 // S26 (HARO_QFUSE=1): the q8_1 image of a 32-column block, written by the warp that holds those columns with
 // native_quantize_q8_1_kernel's quantizer (the same XOR-tree max and sum, d = amax / 127, roundf(x / d), ds = (d, sum)).
 struct GdnQ81 { half2 ds; int8_t qs[32]; };
@@ -466,7 +586,12 @@ __device__ __forceinline__ void gdn_q8_1_store(GdnQ81* __restrict__ xq, size_t i
 }
 
 template <bool ALL_OUT, bool Q, int STATE_FMT = 0>
-__global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __restrict__ state,
+#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && !defined(__HIPCC__)
+__global__ void __launch_bounds__(S * RG, 2)
+#else
+__global__ void __launch_bounds__(S * RG)
+#endif
+gdn_step_norm_multi_kernel(float* __restrict__ state,
                                                                      const float* __restrict__ hbuf, int C,
                                                                      const float* __restrict__ gate,
                                                                      const float* __restrict__ beta,
@@ -487,7 +612,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         n_keep = grp.keep[gi];
     }
 #if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    using Beam = std::conditional_t<!ALL_OUT && Q, volatile float, float>;
+    using Beam = volatile float;
     __shared__ Beam sk[2][S], sq[2][S];
 #else
     __shared__ float sk[2][S], sq[2][S];
@@ -507,9 +632,11 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         else if (rg == 1 && (ALL_OUT || 0 >= t_out_begin)) sq[0][col] = hbuf[qh * S + col];
     }
     const float gam = (rg == 0) ? gamma[col] : 0.0f;
-#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__)
     // One private word per lane and row. No data cross a lane boundary.
-    constexpr int Saved = 12;
+    // Bound register pressure on Blackwell and during Q8 writeback.
+    // The largest block uses 47,120 bytes, below the static 48 KiB limit.
+    constexpr int Saved = __CUDA_ARCH__ >= 1200 || (!ALL_OUT && STATE_FMT==2) ? 20 : 12;
     __shared__ volatile float stash[Saved][RG * S];
     float s[RPG] = {};
     const int owner = rg * S + col;
@@ -525,7 +652,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     const size_t row_stride = (size_t) h_v * S;
     const float q8_sc = (STATE_FMT == 2) ? gdn_q8_load_scale(state, h_v, head, col) : 0.0f;
 #pragma unroll
-#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__)
     for (int r = 0; r < RPG; ++r) set_s(r, gdn_state_load<STATE_FMT, ALL_OUT>(state, base_idx + r * row_stride, q8_sc));
 #else
     for (int r = 0; r < RPG; ++r) s[r] = gdn_state_load<STATE_FMT, ALL_OUT>(state, base_idx + r * row_stride, q8_sc);
@@ -544,7 +671,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         const float g = __expf(gate[(size_t) t * h_v + head]);
         float kv = 0.0f;
 #pragma unroll
-#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__)
         for (int r = 0; r < RPG; ++r) kv = fmaf(get_s(r), sk[cur][rg * RPG + r], kv);
 #else
         for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[cur][rg * RPG + r], kv);
@@ -555,7 +682,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
         if (!need_out) {
 #pragma unroll
-#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__)
             for (int r = 0; r < RPG; ++r) set_s(r, fmaf(g, get_s(r), sk[cur][rg * RPG + r] * delta));
 #else
             for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
@@ -565,12 +692,12 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         float o = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPG; ++r) {
-#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__)
             set_s(r, fmaf(g, get_s(r), sk[cur][rg * RPG + r] * delta));
 #else
             s[r] = fmaf(g, s[r], sk[cur][rg * RPG + r] * delta);
 #endif
-#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__)
             o = fmaf(get_s(r), sq[cur][rg * RPG + r], o);
 #else
             o = fmaf(s[r], sq[cur][rg * RPG + r], o);
@@ -602,7 +729,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
             float mx = 0.0f;
 #pragma unroll
             for (int r = 0; r < RPG; ++r) {
-#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__)
                 mx = fmaxf(mx, fabsf(get_s(r)));
 #else
                 mx = fmaxf(mx, fabsf(s[r]));
@@ -623,7 +750,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
             int8_t* qp = reinterpret_cast<int8_t*>(state);
 #pragma unroll
             for (int r = 0; r < RPG; ++r) {
-#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__)
                 const float sv = get_s(r);
 #else
                 const float sv = s[r];
@@ -631,10 +758,20 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
                 qp[base_idx + r * row_stride] = (int8_t) __float2int_rn(fmaxf(-127.0f, fminf(127.0f, sv * inv)));
             }
         } else {
+#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__)
+#if __CUDA_ARCH__ >= 1200
+            // Blackwell expands the BF16 conversion into integer temporaries.
+            // Retire the register tail first, then stream the shared prefix.
 #pragma unroll
-#if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
-            for (int r = 0; r < RPG; ++r) gdn_state_store<STATE_FMT>(state, base_idx + r * row_stride, get_s(r));
+            for (int r = Saved; r < RPG; ++r) gdn_state_store<STATE_FMT>(state, base_idx + r * row_stride, s[r]);
+#pragma unroll 1
+            for (int r = 0; r < Saved; ++r) gdn_state_store<STATE_FMT>(state, base_idx + r * row_stride, stash[r][owner]);
 #else
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) gdn_state_store<STATE_FMT>(state, base_idx + r * row_stride, get_s(r));
+#endif
+#else
+#pragma unroll
             for (int r = 0; r < RPG; ++r) gdn_state_store<STATE_FMT>(state, base_idx + r * row_stride, s[r]);
 #endif
         }
@@ -1465,14 +1602,14 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
 
 void gdn_conv_l2_groups(const GdnConvGroups& groups, const float* qkv, const float* conv_w, float* h,
                         int channels, int qk_heads, float eps, bool commit, void* stream) {
-    if (groups.n < 1 || groups.n > kVerifyMaxT || !qkv || !conv_w || !h || channels <= 0 || channels % S != 0) {
+    if (groups.n < 1 || groups.n > kGdnStrip || !qkv || !conv_w || !h || channels <= 0 || channels % S != 0) {
         std::fprintf(stderr, "gdn_conv_l2_groups: invalid arguments\n");
         std::exit(1);
     }
     int max_tok = 0;
     for (int i = 0; i < groups.n; ++i) {
         if (!groups.conv[i] || groups.first[i] < 0 || groups.ntok[i] < 1 ||
-            groups.first[i] + groups.ntok[i] > kVerifyMaxT || (commit && groups.ntok[i] != 1)) {
+            groups.ntok[i] > kVerifyMaxT - groups.first[i] || (commit && groups.ntok[i] != 1)) {
             std::fprintf(stderr, "gdn_conv_l2_groups: invalid group %d\n", i);
             std::exit(1);
         }
@@ -1607,15 +1744,53 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     check("gdn_ab_multi");
 }
 
+void gdn_commit_groups(const GdnGroups& g,const float* qkv,int channels,uint64_t offset,
+                       const float* h,const float* gate,const float* beta,int hk,int hv,void* stream) {
+    if(g.n<1 || g.n>kGdnStrip || !qkv || !offset || !h || !gate || !beta ||
+       hk<1 || hv<1 || hv%hk || hv>4096 || channels<(2*hk+hv)*S) {
+        std::fprintf(stderr,"gdn_commit_groups: invalid strip\n");
+        std::exit(1);
+    }
+    bool multi=false;
+    for(int j=0;j<g.n;++j) {
+        if(!g.state[j] || !g.keep[j] || g.ntok[j]<1 || g.ntok[j]>kVerifyMaxT ||
+           g.first[j]<0 || g.first[j]>kVerifyMaxT-g.ntok[j] ||
+           (j && g.first[j]<g.first[j-1]+g.ntok[j-1])) {
+            std::fprintf(stderr,"gdn_commit_groups: invalid group\n");
+            std::exit(1);
+        }
+        multi |= g.ntok[j]>1;
+    }
+    if(multi) {
+        const dim3 grid(hv,4,g.n),block(32,RG);
+        const int fmt=gdn_state_fmt();
+        gdn_conv_prefix_strip<<<dim3((channels+255)/256,g.n),256,0,(cudaStream_t)stream>>>(g,qkv,channels,offset);
+        check("gdn_conv_prefix_strip");
+        if(fmt==2) gdn_state_prefix_strip<2><<<grid,block,0,(cudaStream_t)stream>>>(g,h,channels,gate,beta,hk,hv);
+        else if(fmt==1) gdn_state_prefix_strip<1><<<grid,block,0,(cudaStream_t)stream>>>(g,h,channels,gate,beta,hk,hv);
+        else gdn_state_prefix_strip<0><<<grid,block,0,(cudaStream_t)stream>>>(g,h,channels,gate,beta,hk,hv);
+        check("gdn_state_prefix_strip");
+        return;
+    }
+    gdn_conv_commit_strip<<<dim3((channels+255)/256,g.n),256,0,(cudaStream_t)stream>>>(g,qkv,channels,offset);
+    check("gdn_conv_commit_strip");
+    const dim3 grid(hv,4,g.n),block(32,RG);
+    const int fmt=gdn_state_fmt();
+    if(fmt==2) gdn_state_commit_strip<2><<<grid,block,0,(cudaStream_t)stream>>>(g,h,channels,gate,beta,hk,hv);
+    else if(fmt==1) gdn_state_commit_strip<1><<<grid,block,0,(cudaStream_t)stream>>>(g,h,channels,gate,beta,hk,hv);
+    else gdn_state_commit_strip<0><<<grid,block,0,(cudaStream_t)stream>>>(g,h,channels,gate,beta,hk,hv);
+    check("gdn_state_commit_strip");
+}
+
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
                           void* stream) {
-    if (groups.n < 1 || groups.n > kVerifyMaxT || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
+    if (groups.n < 1 || groups.n > kGdnStrip || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
         std::fprintf(stderr, "gdn_step_norm_groups: invalid arguments\n");
         std::exit(1);
     }
     for (int i = 0; i < groups.n; ++i)
-        if (!groups.state[i] || groups.ntok[i] < 1 || groups.ntok[i] > kVerifyMaxT || (commit && !groups.keep[i])) {
+        if (!groups.state[i] || groups.ntok[i] < 1 || groups.first[i] < 0 || groups.ntok[i] > kVerifyMaxT - groups.first[i] || (commit && !groups.keep[i])) {
             std::fprintf(stderr, "gdn_step_norm_groups: invalid group %d\n", i);
             std::exit(1);
         }
@@ -3777,12 +3952,12 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_tree_kernel(const float* __rest
     __shared__ float part[S / 32];
     const int t = (int) blockIdx.y;
     const int c = (int) blockIdx.x * S + (int) threadIdx.x;
-    const int p = tree_meta[t];  // -1 for root, t-1 for spine, 0..spine_len-2 for leaves
+    int source=tree_meta[t];
     float win[3];
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const int src = p + 1 + j;
-        win[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
+    for(int j=2;j>=0;--j) {
+        win[j]=source<0 ? hist[c*3+source+3] : qkv[size_t(source)*C+c];
+        source=source<0 ? source-1 : tree_meta[source];
     }
     const float x = qkv[(size_t) t * C + c];
     const float sum = win[0] * w[c * 4] + win[1] * w[c * 4 + 1] + win[2] * w[c * 4 + 2] + x * w[c * 4 + 3];
@@ -3818,7 +3993,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_tree_kernel(const float*
     const int qh = head % h_k;
     const int qk = S * h_k;
     const int value_dim = S * h_v;
-    const int spine_len = tree_meta[16];
+    const int spine_len = tree_meta[haro::tree::spine];
     const float gam = (rg == 0) ? gamma[col] : 0.0f;
 
 #if defined(HARO_WAVE5_FIXED_LIVE_RANGES) && HARO_WAVE5_FIXED_LIVE_RANGES && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
@@ -3961,10 +4136,9 @@ __global__ void qsa_tree_sel_fixup_kernel(int32_t* __restrict__ sel,
     for (int k = 0; k < step_stride; ++k) {
         step_out[t * step_stride + k] = step_in[t * step_stride + k];
     }
-    const int spine_len = tree_meta[16];
+    const int spine_len = tree_meta[haro::tree::spine];
     if (t < spine_len) return;
-    const int parent = tree_meta[t];
-    const int pos0 = tree_meta[17];
+    const int pos0 = tree_meta[haro::tree::position];
     const int orig_w = step_in[t * step_stride + width_idx];
     int32_t* row = sel + (size_t) t * cap;
     int out_w = 0;
@@ -3972,12 +4146,8 @@ __global__ void qsa_tree_sel_fixup_kernel(int32_t* __restrict__ sel,
         const int32_t c = row[i];
         if (c < pos0) row[out_w++] = c;
     }
-    for (int k = 0; k <= parent && out_w < cap; ++k) {
-        row[out_w++] = pos0 + k;
-    }
-    if (out_w < cap) {
-        row[out_w++] = pos0 + t;
-    }
+    for (int k=0;k<=t && out_w<cap;++k)
+        if (haro::tree::visible(tree_meta,t,k)) row[out_w++]=pos0+k;
     step_out[t * step_stride + width_idx] = out_w;
 }
 
@@ -4080,7 +4250,7 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_tree_split_kernel(
     const int qh = head % h_k;
     const int qk = S * h_k;
     const int value_dim = S * h_v;
-    const int spine_len = tree_meta[16];
+    const int spine_len = tree_meta[haro::tree::spine];
 
     float s[RPG];
     const size_t base_idx = ((size_t) (rg * RPG) * h_v + head) * S + col;
@@ -4180,7 +4350,7 @@ __global__ void __launch_bounds__(GS_COLS * RG, 8) gdn_step_tree_split_kernel<0>
     const int qh = head % h_k;
     const int qk = S * h_k;
     const int value_dim = S * h_v;
-    const int spine_len = tree_meta[16];
+    const int spine_len = tree_meta[haro::tree::spine];
 
     // Transposed state stripe. Only its owning thread accesses each word.
     constexpr int Keep = 16;
@@ -4269,17 +4439,285 @@ __global__ void __launch_bounds__(GS_COLS * RG, 8) gdn_step_tree_split_kernel<0>
     }
 }
 
+#if !defined(HARO_USE_HIP) && !defined(HARO_GPU_METAL)
+// Each row of the scratch residual is disjoint from every KV, conv and GDN tape.
+__global__ void self_input_kernel(float* x, const float* expert, float* y, int32_t* invalid) {
+    if (!expert) {
+        if (!blockIdx.x && !threadIdx.x) *invalid=0;
+    } else if (*invalid) return; // a rejected plan never consumes stale partials
+    const int offset=blockIdx.x*2048;
+    x+=offset;
+    if (expert) expert+=offset;
+    y+=offset;
+    __shared__ float ss[128];
+    const int tx=threadIdx.x;
+    float s=0;
+    for (int j=tx;j<2048;j+=128) {
+        const float a=x[j]+(expert ? expert[j] : 0.f);
+        x[j]=a;
+        s=fmaf(a,a,s);
+    }
+    ss[tx]=s;
+    __syncthreads();
+    for (int step=64;step;step/=2) {
+        if (tx<step) ss[tx]+=ss[tx+step];
+        __syncthreads();
+    }
+    const float inv=rsqrtf(ss[0]/2048.f+1.e-6f);
+    for (int j=tx;j<2048;j+=128) y[j]=x[j]*inv;
+}
+// The legacy single-row MIH1 shortcut is the only fixed-size ranked plan.
+__global__ void self_group_kernel(const int32_t* ids,const uint8_t* base,uint64_t stride,
+                                  int32_t* pl,int32_t* invalid) {
+    const unsigned id=unsigned(ids[0]);
+    if (*invalid || id>=256) { pl[0]=0; *invalid=1; return; }
+    pl[0]=1; pl[1]=0; pl[2]=1; pl[3]=0; pl[4]=0;
+    *reinterpret_cast<unsigned long long*>(pl+6)=reinterpret_cast<unsigned long long>(base+stride*id);
+}
+
+// One block for the entire proposal. Each warp selects an expert for one
+// independent input. A single invalid route suppresses every hit in the
+// pass, including later layers. Never substitute expert zero.
+__global__ void self_top1_plan_kernel(const float* logits,const uint8_t* base,uint64_t stride,
+                                      unsigned clusters,uint64_t bytes,int32_t* dst,
+                                      haro::tree::SelfPlanLayout plan,int32_t* invalid) {
+    if (*invalid) return;
+    const int t=threadIdx.x/32, lane=threadIdx.x%32;
+    int id=lane;
+    float best=-3.402823466e+38f;
+    bool bad=false;
+    #pragma unroll
+    for (int j=lane;j<256;j+=32) {
+        const float x=logits[t*256+j];
+        bad|=(__float_as_uint(x)&0x7f800000u)==0x7f800000u;
+        if (x>best) { best=x; id=j; }
+    }
+    #pragma unroll
+    for (int off=16;off;off/=2) {
+        const float score=__shfl_down_sync(0xffffffffu,best,off);
+        const int other=__shfl_down_sync(0xffffffffu,id,off);
+        if (score>best || (score==best && other<id)) { best=score; id=other; }
+    }
+    const void* selected=nullptr;
+    if (!lane) {
+        if (clusters) {
+            selected=haro::mih5::directory_entry(base,unsigned(id),clusters,bytes);
+        } else if (unsigned(id)<256 && stride) {
+            selected=base+stride*unsigned(id);
+        }
+        bad|=selected==nullptr;
+    }
+    if (__syncthreads_or(bad)) {
+        if (!threadIdx.x) { dst[0]=0; *invalid=1; }
+        return;
+    }
+    if (!lane) {
+        if (!t) { dst[0]=plan.rows; dst[plan.starts+plan.rows]=plan.rows; }
+        dst[plan.starts+t]=dst[plan.dst+t]=dst[plan.tok+t]=t;
+        reinterpret_cast<unsigned long long*>(dst+plan.ptr)[t]=reinterpret_cast<unsigned long long>(selected);
+    }
+}
+template<bool Restore>
+__global__ void self_cache_kernel(haro::tree::DraftCache view, uint32_t* journal,
+                                  const int32_t* pos, int rows) {
+    view.transfer<Restore>(journal,*pos,rows,int(blockIdx.x),int(threadIdx.x),int(blockDim.x));
+}
+void self_cache(haro::tree::DraftCache view, float* storage, const int32_t* pos,
+                int rows,bool restore,cudaStream_t s) {
+    auto* journal=reinterpret_cast<uint32_t*>(storage);
+    const int blocks=rows+int(!view.ring);
+    if (restore) self_cache_kernel<true><<<blocks,128,0,s>>>(view,journal,pos,rows);
+    else self_cache_kernel<false><<<blocks,128,0,s>>>(view,journal,pos,rows);
+    check("self_cache");
+}
+// Proposal scratch only. The committed anchor always uses its hard embedding.
+__global__ void wave_mix_kernel(const float* table,const float* prob,float* out,
+                                int m,int width,int32_t* bad) {
+    const int t=blockIdx.x;
+    for(int d=threadIdx.x;d<width;d+=blockDim.x) {
+        float a=0;
+        for(int j=0;j<m;++j) a=fmaf(prob[t*m+j],table[(t*m+j)*width+d],a);
+        if (!isfinite(a)) { atomicExch(bad,1); a=0; }
+        out[t*width+d]=a;
+    }
+}
+void wave_mix(const float* table,const float* prob,float* out,int n,int m,int width,int32_t* bad,cudaStream_t cs) {
+    wave_mix_kernel<<<n,256,0,cs>>>(table,prob,out,m,width,bad);
+    check("wave_mix");
+}
+
+// C(x,z) = x + (F(z)-z). Reapply the frozen entering residual, never the
+// previous iteration's FFN write. A rising infinity norm rejects the tape.
+__global__ void wave_relax_kernel(const float* x,const float* z,float* next,float* prev,
+                                  int stride,float lambda,int iter,bool local,int32_t* bad) {
+    __shared__ float maxima[8];
+    const int row=blockIdx.x;
+    float norm=0;
+    for(int d=threadIdx.x;d<stride;d+=blockDim.x) {
+        const int i=row*stride+d;
+        const float delta=haro::tree::wave_delta(x[i],z[i],next[i],local && iter);
+        const float value=local ? fmaf(lambda,delta,z[i]) : next[i];
+        if (!isfinite(value) || !isfinite(delta)) {
+            atomicExch(bad,1);
+            next[i]=x[i];
+        } else {
+            next[i]=value;
+            norm=fmaxf(norm,fabsf(delta));
+        }
+    }
+    for(int k=16;k;k>>=1) norm=fmaxf(norm,__shfl_xor_sync(0xffffffffu,norm,k));
+    if (!(threadIdx.x&31)) maxima[threadIdx.x>>5]=norm;
+    __syncthreads();
+    if (!threadIdx.x) {
+        for(int j=0;j<8;++j) norm=fmaxf(norm,maxima[j]);
+        if(local && iter && haro::tree::wave_grew(norm,prev[row])) atomicExch(bad,1);
+        prev[row]=norm;
+    }
+}
+void wave_relax(const float* x,const float* z,float* next,float* prev,int rows,int stride,
+                float lambda,int iter,bool local,int32_t* bad,cudaStream_t cs) {
+    wave_relax_kernel<<<rows,256,0,cs>>>(x,z,next,prev,stride,lambda,iter,local,bad);
+    check("wave_relax");
+}
+// The top-one softmax is one. shared_expert_multi already applied the
+// independent sigmoid gate. Do not read partials from a rejected plan.
+__global__ void self_combine_kernel(const float* expert,const float* shared,float* bo,
+                                    const int32_t* invalid) {
+    const unsigned j=blockIdx.x*blockDim.x+threadIdx.x;
+    bo[j]=shared[j]+(*invalid ? 0.f : expert[j]);
+}
+void self_combine(const float* expert,const float* shared,float* bo,const int32_t* invalid,
+                  int rows,cudaStream_t s) {
+    self_combine_kernel<<<rows*8,256,0,s>>>(expert,shared,bo,invalid);
+    check("self_combine");
+}
+void self_top1_plan(const float* logits,const uint8_t* base,uint64_t stride,
+                    unsigned clusters,uint64_t bytes,int32_t* dst,
+                    haro::tree::SelfPlanLayout plan,cudaStream_t s) {
+    self_top1_plan_kernel<<<1,32*plan.rows,0,s>>>(logits,base,stride,clusters,bytes,dst,plan,dst+plan.words_used());
+    check("self_top1_plan");
+}
+void self_input(float* x,const float* expert,float* y,int rows,int32_t* invalid,cudaStream_t s) {
+    self_input_kernel<<<rows,128,0,s>>>(x,expert,y,invalid);
+    check("self_input");
+}
+void self_group(const int32_t* ids,const uint8_t* base,uint64_t stride,int32_t* plan,cudaStream_t s) {
+    self_group_kernel<<<1,1,0,s>>>(ids,base,stride,plan,plan+haro::tree::SelfPlanLayout(1).words_used());
+    check("self_group");
+}
+#endif
+
+// Apply each rank-one innovation once. Direct leaves read their parent's
+// live register stripe. No sibling writes it and no speculative row owns
+// persistent state. The commit kernel still consumes the promoted tape.
+template<int Fmt,bool Snapshot=false>
+__global__ void __launch_bounds__(GS_COLS*RG, Snapshot ? 8 : 1) gdn_tree_log_kernel(
+    const float* __restrict__ state, const float* __restrict__ h, int C,
+    const float* __restrict__ gate, const float* __restrict__ beta, float* __restrict__ y,
+    int hk, int hv, int T, const int32_t* __restrict__ meta,float* __restrict__ saved) {
+    static_assert(GS_COLS*RG==S && RG==4);
+    __shared__ float key[S], query[S], red[RG][GS_COLS];
+    const int head=blockIdx.x, lc=threadIdx.x, rg=threadIdx.y, tid=rg*GS_COLS+lc;
+    const int col=blockIdx.y*GS_COLS+lc, q0=(head%hk)*S, row=rg*RPG;
+    const size_t pitch=size_t(hv)*S, base=(size_t(row)*hv+head)*S+col;
+    const float sc=Fmt==2 ? gdn_q8_load_scale(state,hv,head,col) : 0.f;
+    // A snapshot CTA maps neighboring lanes to separate shared banks. Only
+    // the owning lane touches its column. The ordinary path stays register-only.
+    __shared__ volatile float stripe[Snapshot ? RPG*S : 1];
+    float local[Snapshot ? 1 : RPG];
+    auto cell=[&](int r) -> decltype(auto) {
+        if constexpr (Snapshot) return (stripe[r*S+tid]);
+        else return (local[r]);
+    };
+    #pragma unroll (Snapshot ? 4 : 32)
+    for(int r=0;r<RPG;++r) cell(r)=gdn_state_load<Fmt,true>(state,base+r*pitch,sc);
+    #pragma unroll 1
+    for(int j=0;j<T;++j) {
+        // A contiguous child reuses the live stripe. On a fork replay only
+        // its marked ancestors from the immutable entry. No inverse decay.
+        const bool deep=meta[haro::tree::general]!=0;
+        const int dest=deep ? j : int((uint32_t(meta[haro::tree::order+j/4])>>(8*(j&3)))&255u);
+        const int cached=Snapshot ? (meta[haro::tree::general]>>8)-1 : -1;
+        const bool jump=deep && meta[dest]!=dest-1;
+        const bool hit=Snapshot && jump && cached>=0 && meta[dest]==cached;
+        if(hit) {
+            #pragma unroll (Snapshot ? 4 : 32)
+            for(int r=0;r<RPG;++r) cell(r)=saved[base+r*pitch];
+        }
+        const bool rewind=jump && !hit;
+        if (rewind) {
+#pragma unroll (Snapshot ? 4 : 32)
+            for(int r=0;r<RPG;++r) cell(r)=gdn_state_load<Fmt,true>(state,base+r*pitch,sc);
+        }
+        uint64_t path=rewind ? haro::tree::ancestors(meta,dest) : uint64_t{1}<<dest;
+#pragma unroll 1
+        while (path) {
+        const int t=__ffsll((long long)path)-1;
+        path &= path-1;
+        const float* in=h+size_t(t)*C;
+        key[tid]=in[hk*S+q0+tid];
+        query[tid]=in[q0+tid];
+        const float decay=__expf(gate[t*hv+head]);
+        __syncthreads();
+        float z=0.f;
+        #pragma unroll (Snapshot ? 4 : 32)
+        for(int r=0;r<RPG;++r) z=fmaf(cell(r),key[row+r],z);
+        red[rg][lc]=z;
+        __syncthreads();
+        const float kv=red[0][lc]+red[1][lc]+red[2][lc]+red[3][lc];
+        const float u=(in[2*hk*S+head*S+col]-decay*kv)*beta[t*hv+head];
+        float out=0.f;
+        #pragma unroll (Snapshot ? 4 : 32)
+        for(int r=0;r<RPG;++r) {
+            const float next=fmaf(decay,cell(r),key[row+r]*u);
+            if(deep || t<meta[haro::tree::spine]) cell(r)=next;
+            out=fmaf(next,query[row+r],out);
+        }
+        __syncthreads();
+        red[rg][lc]=out;
+        __syncthreads();
+        if(!rg && t==dest) y[size_t(t)*pitch+head*S+col]=
+            (red[0][lc]+red[1][lc]+red[2][lc]+red[3][lc])*rsqrtf(float(S));
+        }
+        // Each thread reads only its own FP32 stripe. Layers are stream ordered.
+        if(Snapshot && dest==cached) {
+            #pragma unroll (Snapshot ? 4 : 32)
+            for(int r=0;r<RPG;++r) saved[base+r*pitch]=cell(r);
+        }
+    }
+}
+
 void gdn_step_norm_tree(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                         const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                        const int32_t* tree_meta, void* stream, void* xq_out) {
+                        const int32_t* tree_meta, void* stream, void* xq_out,float* fork_snapshot) {
     static const bool flash_gdn2 = [] {
         if (const char* e = std::getenv("HARO_FLASH_GDN2"); e && e[0]) return e[0] != '0';
         return true;
     }();
     const int fmt = gdn_state_fmt();
-    if (flash_gdn2) {
+    static const bool rank_log=[] {
+        const char* e=std::getenv("HARO_DF2_RANK1_LOG");
+        return e && e[0]=='1' && !e[1];
+    }();
+    static const bool fused_tree=haro::v095::enabled("HARO_V096_FUSED_TREE_MK");
+    const bool use_log=(rank_log || fused_tree || haro::v095::enabled("HARO_RI510_W11") || n_tok>16 || haro::v095::enabled("HARO_RI510_CONT_FORK")) && n_tok>0 && n_tok<=haro::tree::wave;
+    if (flash_gdn2 || use_log) {
         const dim3 grid((unsigned) h_v, S / GS_COLS), block(GS_COLS, RG);
-        if (fmt == 2) gdn_step_tree_split_kernel<2><<<grid, block, 0, (cudaStream_t) stream>>>(
+        if (use_log) {
+            haro::v095::trace("rank1",n_tok,fmt);
+            auto launch=[&](auto format) {
+                constexpr int f=decltype(format)::value;
+                if(fork_snapshot && h_v==32)
+                    gdn_tree_log_kernel<f,true><<<grid,block,0,(cudaStream_t)stream>>>(
+                        state,h,conv_channels,gate,beta,y,h_k,h_v,n_tok,tree_meta,fork_snapshot);
+                else
+                    gdn_tree_log_kernel<f,false><<<grid,block,0,(cudaStream_t)stream>>>(
+                        state,h,conv_channels,gate,beta,y,h_k,h_v,n_tok,tree_meta,nullptr);
+            };
+            if(fmt==2) launch(std::integral_constant<int,2>{});
+            else if(fmt==1) launch(std::integral_constant<int,1>{});
+            else launch(std::integral_constant<int,0>{});
+        } else if (fmt == 2) gdn_step_tree_split_kernel<2><<<grid, block, 0, (cudaStream_t) stream>>>(
             state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, tree_meta);
         else if (fmt == 1) gdn_step_tree_split_kernel<1><<<grid, block, 0, (cudaStream_t) stream>>>(
             state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, tree_meta);
@@ -4361,3 +4799,7 @@ void tree_copy_kv_bytes_cell(uint8_t* k_buf, uint8_t* v_buf, const int32_t* page
 }
 
 }  // namespace haro::kernels
+
+#if !defined(HARO_USE_HIP) && !defined(HARO_GPU_METAL)
+#include "wave2_state.cuh"
+#endif

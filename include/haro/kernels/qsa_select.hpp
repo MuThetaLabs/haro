@@ -32,6 +32,12 @@ struct QsaScoreRows {
 };
 /// qsa_block_scores for up to 8 queries of DIFFERENT sequences in one launch (the multi kernel, per query its own
 /// keys; the same arithmetic in the same order: bit-identical scores).
+struct QsaAppendPair {
+    const float* pair[8]{};
+    unsigned first[8]{};
+};
+void qsa_block_scores_pair(const QsaScoreRows&, const QsaAppendPair&, const float*, const int32_t*, int64_t,
+                           int64_t, const QsaShapes&, float*, void*);
 void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,

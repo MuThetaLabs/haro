@@ -1,3 +1,5 @@
+#include "haro/core/mih7_ordinary.hpp"
+#include "haro/core/fitq2_ordinary.hpp"
 #include "haro/core/native_head.hpp"
 #include "haro/core/spill_gate.hpp"
 #include "haro/core/run_manifest.hpp"
@@ -42,7 +44,18 @@ NativeHead::~NativeHead() {
     unload();
 }
 
+void NativeHead::bind7(const Projection7* p,uint64_t bytes){
+    borrowed7_=p;bytes_=bytes;n_in_=2048;n_out_=248320;
+}
+void NativeHead::bind_fitq2(const ProjectionFitq2* p, uint64_t bytes) {
+    borrowed_fitq2_ = p;
+    bytes_ = bytes;
+    n_in_ = 2048;
+    n_out_ = 248320;
+}
 void NativeHead::unload() {
+    borrowed7_=nullptr;
+    borrowed_fitq2_ = nullptr;
     if (bitplane_) { haro::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
     if (peer_device_ >= 0) {
         ScopedDev on1(peer_device_);
@@ -376,6 +389,8 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 }
 
 bool NativeHead::to_host(std::string& err) {
+    if(borrowed7_){err="MIH7 immutable head";return false;}
+    if (borrowed_fitq2_) { err = "FITQ2 immutable head"; return false; }
     if (is_split() || fp8_active() || weights_ == nullptr || host_ != nullptr || (type_ == 14 && haro::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && std::getenv("HARO_Q8_SM60") != nullptr)) return false;   // (repacked/split/fp8 stays in VRAM)
     if (bitplane_) { haro::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; }
     { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) != cudaSuccess || cudaGetDeviceProperties(&pr, d) != cudaSuccess || !haro::spill_allowed(haro::kSpillMetalBuild, pr.integrated != 0)) { (void) cudaGetLastError(); return false; } }   // (Q6_K / Q8_0 may be repacked in place: those stay)
@@ -404,6 +419,20 @@ bool NativeHead::run_fp8_gemv(const float* x, float* logits, int ncols, void* st
 }
 
 bool NativeHead::run(const float* mixed, float* logits, void* stream, std::string& err) const {
+#if defined(HARO_MIH5_CUDA)
+    if (borrowed_fitq2_) {
+        if (!borrowed_fitq2_->run(mixed, logits, 1u, stream)) {
+            err = "FITQ2 head projection failed";
+            return false;
+        }
+        return true;
+    }
+    if(borrowed7_){
+        auto* owner=borrowed7_->owner;
+        if(!borrowed7_->run(mixed,logits,1,owner->fault,stream)){err="MIH7 head projection";return false;}
+        return owner->finish(stream,err);
+    }
+#endif
     if (!loaded() || !mixed || !logits || !stream) {
         err = "native head requires loaded weights, device buffers and an explicit stream";
         return false;
@@ -720,10 +749,38 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
 }
 
 void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const {
+#if defined(HARO_MIH5_CUDA)
+    if (borrowed_fitq2_) {
+        if (n_tok < 1 || n_tok > INT32_MAX || !tokens ||
+            !borrowed_fitq2_->lookup(tokens, -1, unsigned(n_tok), out, stream))
+            throw std::runtime_error("FITQ2 embedding gather failed");
+        return;
+    }
+    if(borrowed7_){
+        if(n_tok<1 || n_tok>INT32_MAX || !tokens ||
+           kernels::mih7::lookup(borrowed7_->op,tokens,-1,unsigned(n_tok),out,borrowed7_->owner->fault,(cudaStream_t)stream))
+            throw std::runtime_error("MIH7 embedding gather");
+        return;
+    }
+#endif
     haro::kernels::iq_embed_rows(type_, dev_, row_, tokens, n_tok, n_embd_, out, stream);
 }
 
 void NativeEmbed::gather_one(int64_t token, float* out, void* stream) const {
+#if defined(HARO_MIH5_CUDA)
+    if (borrowed_fitq2_) {
+        if (token < 0 || token >= 248320 ||
+            !borrowed_fitq2_->lookup(nullptr, int32_t(token), 1u, out, stream))
+            throw std::runtime_error("FITQ2 embedding gather failed");
+        return;
+    }
+    if(borrowed7_){
+        if(token<0 || token>=248320 ||
+           kernels::mih7::lookup(borrowed7_->op,nullptr,int(token),1,out,borrowed7_->owner->fault,(cudaStream_t)stream))
+            throw std::runtime_error("MIH7 embedding gather");
+        return;
+    }
+#endif
     haro::kernels::iq_dequant_f32(type_, (const uint8_t*) dev_ + (size_t) token * row_, n_embd_, out, stream);
 }
 

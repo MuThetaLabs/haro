@@ -2995,6 +2995,30 @@ class NonFiniteLogits(unittest.TestCase):
         text = "".join(ev.text or "" for ev in events if ev.kind == "content")
         return eng, svc, ids, done, error, text, out.getvalue()
 
+    @mock.patch.dict(os.environ, {"HARO_MIH5_V3_APPROX": "1"})
+    def test_mih5_rejects_four_requests_and_recovers(self):
+        tok = ByteTokenizer()
+        engine = NonFiniteEngine(tok, "hello", max_context=CTX, plan=[0, 3, 0, 3, None])
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        ids = tok.encode("hi")
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            for index in range(4):
+                events = []
+                with self.assertRaises(EngineNonFinite):
+                    for kind, value in svc.run(ids, False, None, 100, {}, threading.Event()):
+                        self.assertNotEqual(kind, "done")
+                        if kind == "event" and value.kind == "content":
+                            events.append(value.text)
+                self.assertEqual("".join(events), "hel" if index % 2 else "")
+                self.assertEqual(len(engine.calls), index + 1)
+                self.assertEqual(svc.metrics()["requests"][0]["finish"], "error")
+            done = [x for kind, x in svc.run(ids, False, None, 100, {}, threading.Event()) if kind == "done"]
+        self.assertEqual(len(done), 1)
+        self.assertEqual(done[0]["finish"], "stop")
+        self.assertEqual(len(engine.calls), 5)
+        self.assertEqual(engine.last["reused"], 0)
+        self.assertEqual(log.getvalue().count(f"retry=none server_pid={os.getpid()}"), 4)
+
     def test_nothing_emitted_is_retried_once(self):
         eng, svc, ids, done, error, text, log = self.run_reply([0])
         self.assertIsNone(error)

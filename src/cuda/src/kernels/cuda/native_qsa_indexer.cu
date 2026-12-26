@@ -18,6 +18,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "haro/core/tree_layout.hpp"
 #include "haro/kernels/native_qsa_indexer.hpp"
 #include "haro/core/geometry.hpp"
 #include "haro/kernels/mrope.hpp"
@@ -46,7 +47,7 @@ __device__ float warp_sum(float x) {
 // TAB (#280, HARO_ROPE_TABLE=1): the angles from the session's float64 table.  The host launches <false> whenever
 // no table applies - the default - so the default kernel is 0.1.31's code exactly (the table read is not in it;
 // with it merely skipped at run time, the compiled default path changed its results).
-template <bool TAB, bool PRIVATE_ROW = false>
+template <bool TAB, bool PRIVATE_ROW = false, bool PAIR = false>
 __device__ __forceinline__ void append_body(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
                         int pos_stride, int n_steps,
                         int pos_base, const float* __restrict__ gamma, float epsilon,
@@ -101,19 +102,28 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                         float c, s;
                         const int rpos = pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair);
                         if (!(TAB && rope_tab_cs(rt, rpos, pair, c, s))) {
-                            rope_analytical_cs(rpos, pair, ROT, ap, c, s);
+                            // Host admission covers every legal position. Never compute a
+                            // different angle or dereference the table on a corrupt binding.
+                            if constexpr(PAIR) {
+#if defined(__CUDA_ARCH__)
+                                asm volatile("trap;");
+#endif
+                                c=s=0;
+                            } else rope_analytical_cs(rpos, pair, ROT, ap, c, s);
                         }
                         const float a = values[pair], z = values[pair + ROT / 2];
                         y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
                     }
                     if (PRIVATE_ROW) {
-                    pooled[d] = y;
-                } else {
-                pooled[std::size_t(b) * D + d] = y;
-                    if (pos == 0) dead[d] = y;
-                    else pooled[std::size_t(b + 1) * D + d] = dead[d];
-                    if (d == 0 && pos != 0) *block_pos = rope_pos;
-                }
+                        pooled[d] = y;
+                    } else {
+                        // A singleton receives exactly two copied rows at floor(pos/4).
+                        const size_t dst = PAIR ? 0 : std::size_t(b);
+                        pooled[dst * D + d] = y;
+                        if (pos == 0) dead[d] = y;
+                        else pooled[(dst + 1) * D + d] = dead[d];
+                        if (d == 0 && pos != 0) *block_pos = rope_pos;
+                    }
                 }
             }
         }
@@ -127,8 +137,8 @@ __global__ void leaf_pool(const float* raw, const float* entry, const float* gam
                           float eps, float* scratch, const int32_t* meta, int max_cells,
                           RopeAnalyticParams ap, const int32_t* mtab, RopeTab rt) {
     const int t = blockIdx.x;
-    if (t < meta[16] || t >= meta[18]) return;
-    const int q = meta[17] + meta[t] + 1;
+    if (t < meta[haro::tree::spine] || t >= meta[haro::tree::count]) return;
+    const int q = meta[haro::tree::position] + meta[haro::tree::depths+t];
     if (q >= max_cells || q % R != R - 1) return;
     __shared__ int32_t pos;
     __shared__ float tail[(R - 1) * D];
@@ -136,9 +146,9 @@ __global__ void leaf_pool(const float* raw, const float* entry, const float* gam
     if (d == 0) pos = q;
     if (d < D) {
         for (int j = 0; j < R - 1; ++j) {
-            const int rel = q - (R - 1) + j - meta[17];
+            const int rel = q - (R - 1) + j - meta[haro::tree::position];
             tail[j*D + d] = rel < 0 ? entry[j*D + d]
-                                      : __half2float(__float2half_rn(raw[rel*D + d]));
+                                      : __half2float(__float2half_rn(raw[haro::tree::physical(meta,t,rel)*D + d]));
         }
     }
     __syncthreads();
@@ -158,11 +168,11 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
                      ap, mtab, rt);
 }
 #if !defined(__HIPCC__)
-template <bool TAB>
+template <bool TAB, bool PAIR=false>
 __global__ void append_groups(const float* raw, const int32_t* pos, int pos_stride, const float* gamma, float epsilon,
                               QsaIndexerAppendGroups groups, RopeAnalyticParams ap, const int32_t* mtab, RopeTab rt) {
     const auto& g = groups.group[blockIdx.x];
-    append_body<TAB>(raw + (size_t) g.first * D, pos + (size_t) g.first * pos_stride, pos_stride, g.ntok,
+    append_body<TAB,false,PAIR>(raw + (size_t) g.first * D, pos + (size_t) g.first * pos_stride, pos_stride, g.ntok,
                      0, gamma, epsilon, g.buffers.tail, g.buffers.dead, g.buffers.pooled, g.buffers.block_pos,
                      (int) g.max_cells, ap, mtab, rt);
 }
@@ -340,19 +350,19 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
 #if !defined(__HIPCC__)
 void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int pos_stride,
                                       const float* gamma, float epsilon, const QsaIndexerAppendGroups& groups,
-                                      const QsaShapes& s, const RopeScaling& scaling, void* stream) {
+                                      const QsaShapes& s, const RopeScaling& scaling, void* stream, bool pair) {
     if (groups.ng < 1) return;
     if (!stream || groups.ng > QsaIndexerAppendGroups::kMax || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT ||
         !std::isfinite(epsilon) || epsilon <= 0.0f || rope_scaling_invalid(scaling) != nullptr)
         throw std::invalid_argument("native QSA indexer (groups): bad geometry, group count or parameters");
     for (int i = 0; i < groups.ng; ++i) {
         const auto& g = groups.group[i];
-        if (g.first < 0 || g.ntok < 1 || g.max_cells < 1 || g.max_cells > INT32_MAX)
+        if (g.first < 0 || g.ntok < 1 || (pair && g.ntok!=1) || g.max_cells < 1 || g.max_cells > INT32_MAX)
             throw std::invalid_argument("native QSA indexer (groups): bad row range or capacity");
         const Span spans[] = {{raw + (size_t) g.first * D, (size_t) g.ntok * D * 4},
             {pos + (size_t) g.first * pos_stride, (size_t(g.ntok - 1) * pos_stride + 1) * 4},
             {gamma, D * 4}, {g.buffers.tail, (R - 1) * D * 4}, {g.buffers.dead, D * 4},
-            {g.buffers.pooled, size_t(g.max_cells / R + 1) * D * 4}, {g.buffers.block_pos, 4}};
+            {g.buffers.pooled, size_t(pair ? 2 : g.max_cells / R + 1) * D * 4}, {g.buffers.block_pos, 4}};
         for (const auto& span : spans) validate(span);
         for (int a = 0; a < 7; ++a) for (int b = a + 1; b < 7; ++b)
             if (overlaps(spans[a], spans[b])) throw std::invalid_argument("native QSA indexer buffers overlap");
@@ -360,7 +370,12 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int 
     const RopeAnalyticParams ap = scaling.analytic_params(ROT);
     const RopeTab rt = rope_table_for(scaling);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (rt.cos != nullptr)
+    if(pair) {
+        if(!rt.cos || !rt.sin)throw std::invalid_argument("RI556 singleton RoPE table unavailable");
+        for(int i=0;i<groups.ng;++i)if(groups.group[i].max_cells>rt.max_pos)
+            throw std::invalid_argument("RI556 singleton RoPE table too short");
+        append_groups<true,true><<<groups.ng, THREADS, 0, st>>>(raw,pos,pos_stride,gamma,epsilon,groups,ap,mrope_table(),rt);
+    } else if (rt.cos != nullptr)
         append_groups<true><<<groups.ng, THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, ap, mrope_table(), rt);
     else
         append_groups<false><<<groups.ng, THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, ap, mrope_table(), rt);

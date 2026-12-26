@@ -1,5 +1,8 @@
+#include "haro/core/v095_draft_pack.hpp"
 // src/core/dflash2.cpp - see include/haro/core/dflash2.hpp.
 #include "haro/core/dflash2.hpp"
+#include "haro/core/wave2_layout.hpp"
+#include "haro/core/ri510.hpp"
 #include "haro/core/haro_vxdf.hpp"
 
 #include "haro/core/native_head.hpp"
@@ -14,6 +17,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -39,6 +43,8 @@ int64_t Dflash2Drafter::reserve_mib(const std::string& path, int64_t fallback) n
 namespace {
 
 using Clock = std::chrono::steady_clock;
+using DraftMap = haro::v095::DraftMap;
+static_assert(DraftMap::rows == Dflash2Drafter::kDrafts && DraftMap::topk == kernels::kDf2TopK);
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 bool mapped(size_t bytes, void** h, void** d) {
@@ -57,6 +63,14 @@ Dflash2Drafter::~Dflash2Drafter() {
     prof_free();
     const OnDevice on_device(device_);
     if (cs_) cudaStreamSynchronize(cs_);
+    side_abort();
+    for(auto& worker : tip_workers_) worker.reset();
+    for (auto graph : side_graph_) if (graph) cudaGraphExecDestroy(graph);
+    if (side_stream_) cudaStreamDestroy(side_stream_);
+    if (side_ready_) cudaEventDestroy(side_ready_);
+    if (side_done_) cudaEventDestroy(side_done_);
+    if (side_meta_) cudaFree(side_meta_);
+    if (side_host_) cudaFreeHost(side_host_);
     for (cudaGraphExec_t& e : exec_)
         if (e) cudaGraphExecDestroy(e);
     if (vxdf_fb_exec_) cudaGraphExecDestroy(vxdf_fb_exec_);
@@ -64,6 +78,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     auto fr = [](void* p) { if (p) cudaFree(p); };
     if (h_logq_) cudaFreeHost(h_logq_);
     if (h_logd_) cudaFreeHost(h_logd_);
+    fr(hot_dev_);
     fr(rb_q_); fr(rb_d_); fr(rb_pos_);
     if (!blob_shared_) {
         fr(blob_);
@@ -462,7 +477,16 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
                 t.bytes = te.nbytes;
             }
             const bool cvt = use_fp8_24 && (te.ndim == 2) && is_df2_fp8_24_target(te.name, t.rows, t.cols, te.dtype);
-            if (cvt) {
+            if (!cvt && haro::v095::enabled("HARO_DF2_MLP_PACKED") && t.dtype=="q8_0" &&
+            t.name.find(".mlp.")!=std::string::npos && te.ndim==2 &&
+            t.rows%8==0 && t.cols%512==0 && nblk*32==t.rows*t.cols) {
+            max_gpu_bytes=std::max<uint64_t>(max_gpu_bytes,t.bytes);
+            t.dtype="q4_0";
+            t.bytes=uint64_t(nblk)*18u;
+                haro::v095::trace("draft_mlp_q4_pack",t.rows,int64_t(t.bytes));
+            q4_=true;
+        }
+        if (cvt) {
                 t.off = UINT64_MAX;
                 t.dtype = "fp8_24";
             } else {
@@ -525,7 +549,21 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
                 vram_ += pw.packed_bytes;
                 fp8_24_mats_[t.name] = pw;
                 ++fp8_cnt;
-            } else if (pl.src_dt == haro::vxdf::DType::Q8_0) {
+            } else if (t.dtype=="q4_0" && pl.src_dt!=haro::vxdf::DType::Q4_0) {
+            if (pl.src_dt==haro::vxdf::DType::Q6_0)
+                haro::vxdf::convert_q6_0_to_q8_0_exact(stage.data(),q8_conv.data(),pl.n_blocks);
+            const uint8_t* src=pl.src_dt==haro::vxdf::DType::Q6_0 ? q8_conv.data() : stage.data();
+            for (int64_t b=0;b<pl.n_blocks;++b) {
+                if (!haro::v095::mlp_block(src+b*34,q8_conv.data()+b*18)) {
+                    err="nonfinite draft MLP tile"; return false;
+                }
+            }
+            if (cudaMemcpy(tmp,q8_conv.data(),size_t(t.bytes),cudaMemcpyHostToDevice)!=cudaSuccess) {
+                err="draft MLP tile upload failed"; return false;
+            }
+            kernels::df2_q4_tile(tmp,blob_+t.off,blob_+t.off+uint64_t(t.rows)*t.cols/2,int(t.cols),pl.n_blocks,nullptr);
+            if (cudaDeviceSynchronize()!=cudaSuccess) { err="draft MLP tile sync failed"; return false; }
+        } else if (pl.src_dt == haro::vxdf::DType::Q8_0) {
                 if (cudaMemcpy(tmp, stage.data(), (size_t) pl.src_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                     err = "vxdf v5: H2D failed (Q8_0)"; return false;
                 }
@@ -713,17 +751,17 @@ bool Dflash2Drafter::alloc(std::string& err) {
     ok = ok && dev(&landing_, (size_t) kRows * std::max<size_t>(taps_.size(), 1) * (size_t) N_);
     kv_ring_fp16_ = kv_ring_fp16_env();
     const size_t ring_u32 = kv_ring_fp16_ ? ((size_t) kRing * NKV_ * HD_ / 2) : ((size_t) kRing * NKV_ * HD_);
-    for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], ring_u32) && dev(&vring_[l], ring_u32);
+    for (int l = 0; !tip_source_ && ok && l < L_; ++l) ok = dev(&kring_[l], ring_u32) && dev(&vring_[l], ring_u32);
     if (!ok) { err = "vortex-d: the drafter's buffers do not fit in VRAM"; return false; }
     void* hd = nullptr;
     void* dd = nullptr;
     if (!mapped(64 * 4, (void**) &hd, &dd)) { err = "vortex-d: mapped staging"; return false; }
     h_meta_ = (int32_t*) hd;
     m_meta_ = (int32_t*) dd;
-    if (!mapped(512 * 4, &hd, &dd)) { err = "vortex-d: mapped output"; return false; }
+    if (!mapped(DraftMap::words * sizeof(int32_t), &hd, &dd)) { err = "vortex-d: mapped output"; return false; }
     h_out_ = (int32_t*) hd;
     out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
-    out_prob_ = (float*) dd + 16;        // ... and their probabilities at +16 ints
+    out_prob_ = (float*) dd + DraftMap::prob;        // ... and their probabilities at +16 ints
     if (!mapped(64 * 4, &hd, &dd)) { err = "vortex-d: mapped t2 meta"; return false; }
     h_t2_meta_ = (int32_t*) hd;
     d_t2_meta_ = (int32_t*) dd;
@@ -737,13 +775,13 @@ bool Dflash2Drafter::alloc(std::string& err) {
     vram_ += (uint64_t) kRing * 8;
     cudaMemset(tag_, 0xff, (size_t) kRing * 8);   // -1: no slot holds a context row yet
     for (int64_t& t : slot_pos_) t = -1;
-    init_ring_log();
+    if(!tip_source_) init_ring_log();
     cudaMemset(xqp_, 0, (size_t) 5 * N_ * kRows + 4096);
     cudaMemset(xdp_, 0, ((size_t) 5 * N_ / 32 * kRows + 64) * 4);
     cudaMemset(xqc_, 0, (size_t) 5 * N_ * kRows + 4096);
     cudaMemset(xdc_, 0, ((size_t) 5 * N_ / 32 * kRows + 64) * 4);
     const size_t ring_bytes = vv_ring_kv_bytes();
-    for (int l = 0; l < L_; ++l) { cudaMemset(kring_[l], 0, ring_bytes); cudaMemset(vring_[l], 0, ring_bytes); }
+    for (int l = 0; !tip_source_ && l < L_; ++l) { cudaMemset(kring_[l], 0, ring_bytes); cudaMemset(vring_[l], 0, ring_bytes); }
     return cudaDeviceSynchronize() == cudaSuccess;
 }
 
@@ -803,6 +841,19 @@ bool Dflash2Drafter::init_vxdf_shortlist(const std::string& vocab_file, int64_t 
         }
     }
     if (sl_ids.empty()) return true;
+    const int cap = haro::v095::integer("HARO_DF2_SHORTLIST_K", 16, int(head_rows), 0);
+    if (cap && cap < int(sl_ids.size()) && head_type_==14) {
+        hot_.cap=cap;
+        hot_.base=sl_ids; // retain frequency order before sorting rows for the indexed multiply
+        hot_.used.resize(size_t(head_rows));
+        hot_.refresh<int32_t>(nullptr,0,true);
+        const size_t bytes=cap*sizeof(int32_t);
+        if (cudaMalloc((void**)&hot_dev_,bytes)!=cudaSuccess ||
+            cudaMemcpy(hot_dev_,hot_.rows.data(),bytes,cudaMemcpyHostToDevice)!=cudaSuccess) {
+            err="draft shortlist allocation/upload failed"; return false;
+        }
+        vram_+=bytes;
+    }
     std::sort(sl_ids.begin(), sl_ids.end());
     const size_t bytes = sl_ids.size() * sizeof(int32_t);
     if (cudaMalloc((void**) &d_vxdf_shortlist_, bytes) != cudaSuccess) {
@@ -813,8 +864,8 @@ bool Dflash2Drafter::init_vxdf_shortlist(const std::string& vocab_file, int64_t 
     vram_ += bytes;
     vxdf_shortlist_n_ = (int) sl_ids.size();
     std::fprintf(stderr,
-                 "haro vxdf: two-stage shortlist active (K=%d / %lld, sorted=1, fallback_prob=%.2f, +%.2f MiB idx, 0 B extra lm_head, src=%s)\n",
-                 vxdf_shortlist_n_, (long long) head_rows, vxdf_fallback_prob_,
+                 "haro vxdf: two-stage shortlist active (K=%d / %lld, base=%d, sorted=1, fallback_prob=%.2f, +%.2f MiB idx, 0 B extra lm_head, src=%s)\n",
+                 vxdf_shortlist_n(), (long long) head_rows, vxdf_shortlist_n_, vxdf_fallback_prob_,
                  (double) bytes / 1048576.0, vf_path.empty() ? "bpe_prefix" : vf_path.c_str());
     return true;
 }
@@ -988,6 +1039,8 @@ void Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initial
             throw std::runtime_error("vortex-d: unmapped fp8_24 tensor " + t.name);
         }
         const bool is_q4 = (t.dtype == "q4_0");
+        if (is_q4 && haro::v095::tracing() && t.name.find(".mlp.") != std::string::npos)
+            haro::v095::trace("draft_mlp_q4", ncols, t.rows);
         mats[n] = kernels::Df2Mat{blob_ + t.off, out_p, (int) t.rows, is_q4};
         if (n == 0) n_in = (int) t.cols;
         any_q4 = any_q4 || is_q4;
@@ -1085,6 +1138,8 @@ void Dflash2Drafter::gemm_f32(std::initializer_list<const char*> names, std::ini
             throw std::runtime_error("vortex-d: unmapped fp8_24 tensor " + t.name);
         }
         const bool is_q4 = (t.dtype == "q4_0");
+        if (is_q4 && haro::v095::tracing() && t.name.find(".mlp.") != std::string::npos)
+            haro::v095::trace("draft_mlp_q4", ncols, t.rows);
         mats[n] = kernels::Df2Mat{blob_ + t.off, out_p, (int) t.rows, is_q4};
         if (n == 0) n_in = (int) t.cols;
         any_q4 = any_q4 || is_q4;
@@ -1171,6 +1226,8 @@ void Dflash2Drafter::gemm_f16(std::initializer_list<const char*> names, std::ini
             throw std::runtime_error("vortex-d: unmapped fp8_24 tensor " + t.name);
         }
         const bool is_q4 = (t.dtype == "q4_0");
+        if (is_q4 && haro::v095::tracing() && t.name.find(".mlp.") != std::string::npos)
+            haro::v095::trace("draft_mlp_q4", ncols, t.rows);
         mats[n] = kernels::Df2Mat{blob_ + t.off, out_p, (int) t.rows, is_q4};
         if (n == 0) n_in = (int) t.cols;
         any_q4 = any_q4 || is_q4;
@@ -1286,16 +1343,22 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
     return true;
 }
 
-bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) {
+bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, int side_rows) {
     using namespace kernels;
     try {
-        const int B = block_rows();
+        const int rows_out = side_rows ? side_rows : ndraft_;
+        const auto& sealed=tip_source_ ? *tip_source_ : *this;
+        const int B = rows_out<=7 ? 8 : kRows;
+        const auto* block_meta = side_rows ? side_meta_ : d_meta_;
+        auto* result_ids = side_rows ? side_map_+64 : out_tok_;
+        auto* result_p = side_rows ? reinterpret_cast<float*>(result_ids+DraftMap::prob) : out_prob_;
+        const bool use_fork = !side_rows && fork_;
         const int dyn_stride = 4 * (N_ / group_);
         const int dyn_half = 2 * (N_ / group_);
         const bool fp16_tc = use_vxdf_fp16_tc();
-        if (rope) df2_rope_table_inv(d_meta_ + 16, B, rope_inv_, rt_blk_, cs);
+        if (rope) df2_rope_table_inv(block_meta + 16, B, rope_inv_, rt_blk_, cs);
         stamp("df2_rope_table");
-        embed_(d_meta_ + 40, B, h_, cs);
+        embed_(block_meta + 40, B, h_, cs);
         if (vxdf_) df2_add_slot_embed(h_, f32("slot_embed"), B, vxdf_block_sz_, N_, cs);
         stamp("embed_");
         if (fp16_tc) {
@@ -1318,10 +1381,10 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                 stamp("gemm_f16:qp");
                 if (!skip_part("small")) df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B, NH_, NKV_, eps_, cs);
                 stamp("df2_norm_rope_qk");
-                if (fork_) cudaStreamWaitEvent(cs, ev_ctx_[l], 0);
+                if (use_fork) cudaStreamWaitEvent(cs, ev_ctx_[l], 0);
                 static const int causal_env = [] { const char* e = std::getenv("HARO_DF2_CAUSAL"); return (e && e[0]) ? std::atoi(e) : -1; }();
                 const bool use_causal = (causal_env >= 0) ? (causal_env != 0) : causal_;
-                if (!skip_part("attn")) df2_attention_f16(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 33, kRing, window_, part_, xqp_, cs, tag_, d_meta_ + 34, NH_, NKV_, use_causal, B, kv_ring_fp16_);
+                if (!skip_part("attn")) df2_attention_f16(qn_, sealed.kring_[l], sealed.vring_[l], kblk_, v_, block_meta + 33, kRing, window_, part_, xqp_, cs, sealed.tag_, block_meta + 34, NH_, NKV_, use_causal, B, kv_ring_fp16_);
                 stamp("df2_attention_f16");
                 if (!skip_part("qkvo")) gemm_f16({op.c_str()}, {o_}, B, cs, xqp_);
                 stamp("gemm_f16:o_proj");
@@ -1360,10 +1423,10 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             stamp("gemm:qp");
             if (!skip_part("small")) df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B, NH_, NKV_, eps_, cs);
             stamp("df2_norm_rope_qk");
-            if (fork_) cudaStreamWaitEvent(cs, ev_ctx_[l], 0);   // the context update has written this layer's ring
+            if (use_fork) cudaStreamWaitEvent(cs, ev_ctx_[l], 0);   // the context update has written this layer's ring
             static const int causal_env = [] { const char* e = std::getenv("HARO_DF2_CAUSAL"); return (e && e[0]) ? std::atoi(e) : -1; }();
             const bool use_causal = (causal_env >= 0) ? (causal_env != 0) : causal_;
-            if (!skip_part("attn")) df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 33, kRing, window_, part_, xqp_, xdp_, cs, tag_, d_meta_ + 34, NH_, NKV_, use_causal, B, kv_ring_fp16_);
+            if (!skip_part("attn")) df2_attention(qn_, sealed.kring_[l], sealed.vring_[l], kblk_, v_, block_meta + 33, kRing, window_, part_, xqp_, xdp_, cs, sealed.tag_, block_meta + 34, NH_, NKV_, use_causal, B, kv_ring_fp16_);
             stamp("df2_attention");
             if (!skip_part("qkvo")) gemm({op.c_str()}, {o_}, B, cs, xqp_, xdp_);
             stamp("gemm:o_proj");
@@ -1385,65 +1448,66 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             stamp("df2_conv_rms_quant");
         }
         }
-        native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
+        native_quantize_q8_1(fn_ + N_, xq_, N_, rows_out, cs);   // rows 1..7, the head's format
         if (vxdf_) {
             const bool use_sl = (vxdf_shortlist_n_ > 0 && d_vxdf_shortlist_ != nullptr);
-            const int head_n = use_sl ? vxdf_shortlist_n_ : (int) n_dvocab_;
-            const int32_t* head_map = use_sl ? d_vxdf_shortlist_ : dvocab_;
+            const int head_n = haro::v095::head_width(sealed.hot_dev_ ? sealed.hot_.cap : 0, use_sl ? vxdf_shortlist_n_ : 0, int(n_dvocab_));
+            const int32_t* head_map = sealed.hot_dev_ ? sealed.hot_dev_ : (use_sl ? d_vxdf_shortlist_ : dvocab_);
             if (!skip_part("head")) {
                 if (use_sl) {
-                    if (head_type_ == 14 && ndraft_ > 1) native_q8_1_interleave(xq_, xil_, N_, ndraft_, cs);
-                    native_mmvq_indexed(head_type_, head_w_, xq_, xil_, d_vxdf_shortlist_, logits_, N_, head_n, ndraft_, cs);
+                    if (haro::v095::interleave_head(head_type_, rows_out)) native_q8_1_interleave(xq_, xil_, N_, rows_out, cs);
+                    native_mmvq_indexed(head_type_, head_w_, xq_, xil_, head_map, logits_, N_, head_n, rows_out, cs);
+                if (sealed.hot_dev_) haro::v095::trace("df2_shortlist_q6",head_n,rows_out);
                 } else {
                     static const bool il_on = [] { const char* e = std::getenv("HARO_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
-                    if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
-                        native_q8_1_interleave(xq_, xil_, N_, ndraft_, cs);
-                        native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
+                    if (il_on && native_mmvq_il_supported(head_type_, rows_out, (int) n_dvocab_)) {
+                        native_q8_1_interleave(xq_, xil_, N_, rows_out, cs);
+                        native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, rows_out, cs);
                     } else {
-                        native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
+                        native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, rows_out, cs);
                     }
                 }
             }
             stamp(use_sl ? "native_mmvq_shortlist" : "native_mmvq");
-            df2_topk(logits_, head_n, head_map, ndraft_, topscratch_, topval_, toptok_, cs);
+            df2_topk(logits_, head_n, head_map, rows_out, topscratch_, topval_, toptok_, cs);
             stamp("df2_topk");
-            df2_vxdf_full_lse(logits_, head_n, ndraft_, vxdf_cal_temp_, vxdf_lse_parts_, cs);
+            df2_vxdf_full_lse(logits_, head_n, rows_out, vxdf_cal_temp_, vxdf_lse_parts_, cs);
             stamp("df2_vxdf_full_lse");
             df2_vxdf_select(fn_ + N_, topval_, toptok_,
                             f32("entropy_fc1.weight"), f32("entropy_fc2.weight"), f32("entropy_fc2.bias"),
-                            vxdf_cal_temp_, ndraft_, N_,
-                            out_tok_, out_prob_,
-                            out_tok_ + 32, reinterpret_cast<float*>(out_tok_ + 40), reinterpret_cast<float*>(out_tok_ + 48),
+                            vxdf_cal_temp_, rows_out, N_,
+                            result_ids, result_p,
+                            result_ids + DraftMap::second, reinterpret_cast<float*>(result_ids + DraftMap::prob2), reinterpret_cast<float*>(result_ids + DraftMap::entropy),
                             cs, vxdf_lse_parts_,
-                            reinterpret_cast<float*>(out_tok_ + 56), out_tok_ + 64, reinterpret_cast<float*>(out_tok_ + 192));
+                            reinterpret_cast<float*>(result_ids + DraftMap::lse), result_ids + DraftMap::ids, reinterpret_cast<float*>(result_ids + DraftMap::logits));
             stamp("df2_vxdf_select");
         } else {
-        df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs);   // and the selector projection's
-        const bool hs_fork = fork_ && cs2_ != nullptr && ev_hs_[0] != nullptr;   // the selector's projection beside the head, the top-k and their launches
+        df2_quant_rows(fn_ + N_, N_, rows_out, xqp_, xdp_, cs);   // and the selector projection's
+        const bool hs_fork = use_fork && cs2_ != nullptr && ev_hs_[0] != nullptr;   // the selector's projection beside the head, the top-k and their launches
         if (hs_fork) {
             cudaEventRecord(ev_hs_[0], cs);
             cudaStreamWaitEvent(cs2_, ev_hs_[0], 0);
-            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs2_, xqp_, xdp_);
+            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, rows_out, cs2_, xqp_, xdp_);
             cudaEventRecord(ev_hs_[1], cs2_);
         }
         if (!skip_part("head")) {
             // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
             static const bool il_on = [] { const char* e = std::getenv("HARO_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
-            if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
-                native_q8_1_interleave(xq_, xil_, N_, ndraft_, cs);
-                native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
+            if (il_on && native_mmvq_il_supported(head_type_, rows_out, (int) n_dvocab_)) {
+                native_q8_1_interleave(xq_, xil_, N_, rows_out, cs);
+                native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, rows_out, cs);
             } else
-                native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
+                native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, rows_out, cs);
         }
         stamp("native_mmvq");
-        df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs);
+        df2_topk(logits_, (int) n_dvocab_, dvocab_, rows_out, topscratch_, topval_, toptok_, cs);
         stamp("df2_topk");
         if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
-        else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs, xqp_, xdp_);
+        else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, rows_out, cs, xqp_, xdp_);
         stamp("gemm:candidate_selector.hidden_projection");
         df2_select(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
-                   reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_, ndraft_, d_meta_ + 32, out_tok_,
-                   out_prob_, cs, find("candidate_selector.predecessor_codebook").dtype == "q4_0");
+                   reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_, rows_out, block_meta + 32, result_ids,
+                   result_p, cs, find("candidate_selector.predecessor_codebook").dtype == "q4_0");
         }
     } catch (const std::exception& e) {
         err = e.what();
@@ -1533,10 +1597,10 @@ bool Dflash2Drafter::alloc_clone_private(const Dflash2Drafter& parent, std::stri
     if (!mapped(64 * 4, (void**) &hd, &dd)) { err = "vortex-d: mapped staging"; return false; }
     h_meta_ = (int32_t*) hd;
     m_meta_ = (int32_t*) dd;
-    if (!mapped(512 * 4, &hd, &dd)) { err = "vortex-d: mapped output"; return false; }
+    if (!mapped(DraftMap::words * sizeof(int32_t), &hd, &dd)) { err = "vortex-d: mapped output"; return false; }
     h_out_ = (int32_t*) hd;
     out_tok_ = (int32_t*) dd;
-    out_prob_ = (float*) dd + 16;
+    out_prob_ = (float*) dd + DraftMap::prob;
     if (!mapped(64 * 4, &hd, &dd)) { err = "vortex-d: mapped t2 meta"; return false; }
     h_t2_meta_ = (int32_t*) hd;
     d_t2_meta_ = (int32_t*) dd;
@@ -1570,7 +1634,7 @@ bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err)
         const char* e = std::getenv("HARO_SLOT_SHARED_SCRATCH");
         return !(e != nullptr && e[0] == '0');
     }();
-    if (share_scratch && parent.cs_ != nullptr && parent.part_ != nullptr) {
+    if (!tip_source_ && share_scratch && parent.cs_ != nullptr && parent.part_ != nullptr) {
         return alloc_clone_private(parent, err);
     }
     return make_streams(err) && alloc(err);
@@ -1582,6 +1646,18 @@ bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) 
     embed_ = parent.embed_; head_w_ = parent.head_w_; head_type_ = parent.head_type_; n_dvocab_ = parent.n_dvocab_;
     dvocab_ = parent.dvocab_; dhead_ = parent.dhead_; dhead_shared_ = true;
     d_vxdf_shortlist_ = parent.d_vxdf_shortlist_; vxdf_shortlist_n_ = parent.vxdf_shortlist_n_;
+    if (parent.hot_.cap) {
+        hot_.base=parent.hot_.base;
+        hot_.cap=parent.hot_.cap;
+        hot_.used.resize(parent.hot_.used.size());
+        hot_.refresh<int32_t>(nullptr,0,true);
+        const size_t bytes=hot_.cap*sizeof(int32_t);
+        if (cudaMalloc((void**)&hot_dev_,bytes)!=cudaSuccess ||
+            cudaMemcpy(hot_dev_,hot_.rows.data(),bytes,cudaMemcpyHostToDevice)!=cudaSuccess) {
+            err="private draft shortlist copy failed"; return false;
+        }
+        vram_+=bytes;
+    }
     vxdf_fallback_prob_ = parent.vxdf_fallback_prob_;
     ndraft_ = parent.ndraft_;
     if (scratch_shared_ && parent.logits_ != nullptr) {
@@ -1596,10 +1672,13 @@ bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) 
 }
 
 bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
+    if (&src==this) return vv_idle(err);
+    std::scoped_lock ring_guards(lease_.mu,src.lease_.mu);
+    if (!lease_.idle(err) || !src.lease_.idle(err)) return false;
     if (src.device_ != device_ || src.L_ != L_ || src.NKV_ != NKV_) { err = "vortex-d: the two drafters are not alike"; return false; }
-    if (!src.context_wait(err) || !context_wait(err)) return false;
+    if (!src.vv_idle(err) || !vv_idle(err)) return false;
     const OnDevice on_device(device_);
-    if (cudaStreamSynchronize(src.cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) { err = "vortex-d: sync before a state copy"; return false; }
+    v096::SideLease::Update transfer{lease_};
     const size_t ring_bytes = vv_ring_kv_bytes();
     for (int l = 0; l < L_; ++l)
         if (cudaMemcpyAsync(kring_[l], src.kring_[l], ring_bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
@@ -1607,10 +1686,12 @@ bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
     if (cudaMemcpyAsync(tag_, src.tag_, (size_t) kRing * 8, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) { err = "vortex-d: tag copy"; return false; }
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("vortex-d: state copy: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     copy_log_state_from(src);   // history, the log (shared copy-on-write), the tag shadow, the epoch, ring_hi_ and have_ctx_
-    return true;
+    return transfer.done();
 }
 
 float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err) {
+    auto lease_guard=lease_.lock();
+    if (!lease_.idle(err)) return nullptr;
     if (dpend_ == nullptr) {
         const OnDevice on_device(device_);
         if (cudaHostAlloc((void**) &dpend_, (size_t) kRing2048 * taps_.size() * (size_t) N_ * 4, cudaHostAllocPortable) != cudaSuccess) {
@@ -1628,6 +1709,8 @@ float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err) {
 }
 
 bool Dflash2Drafter::catch_up(int64_t upto, std::string& err) {
+    auto lease_guard=lease_.lock();
+    if (!lease_.idle(err)) return false;
     if (!has_deferred()) return true;
     const Clock::time_point t0 = Clock::now();
     const OnDevice on_device(device_);
@@ -1656,10 +1739,17 @@ bool Dflash2Drafter::catch_up(int64_t upto, std::string& err) {
 }
 
 void Dflash2Drafter::set_max_drafts(int n) {
+    auto lease_guard=lease_.lock();
     n = std::max(1, std::min(n, (int) kDrafts));
     if (n == ndraft_) return;
     const OnDevice on_device(device_);
-    cudaDeviceSynchronize();
+    side_abort();
+    if (lease_.poisoned || launched_ || guess_.pos>=0) return;
+    if (cudaDeviceSynchronize()!=cudaSuccess) { lease_.poisoned=true; return; }
+    for (auto& graph : side_graph_) if (graph) {
+        cudaGraphExecDestroy(graph);
+        graph=nullptr;
+    }
     for (auto& e : exec_)
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     if (vxdf_t2_exec_) { cudaGraphExecDestroy(vxdf_t2_exec_); vxdf_t2_exec_ = nullptr; }
@@ -1669,6 +1759,8 @@ void Dflash2Drafter::set_max_drafts(int n) {
 }
 
 bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
+    auto lease_guard=lease_.lock();
+    if (!lease_.idle(err)) return false;
     if (!bound_) { err = "vortex-d: not bound"; return false; }
     if (prof_ != nullptr) return true;   // the profile runs without graphs
     const OnDevice on_device(device_);
@@ -1756,7 +1848,40 @@ void Dflash2Drafter::init_ring_log() {
     }
 }
 
+bool Dflash2Drafter::hot_upload(std::string& err) {
+    auto lease_guard=lease_.lock();
+    if (!lease_.idle(err)) return false;
+    const OnDevice on_device(device_);
+    if (launched_ || hot_.rows.size()!=size_t(hot_.cap) || !hot_dev_ ||
+        cudaMemcpyAsync(hot_dev_,hot_.rows.data(),sizeof(int32_t)*hot_.cap,cudaMemcpyHostToDevice,cs_)!=cudaSuccess ||
+        cudaStreamSynchronize(cs_)!=cudaSuccess) {
+        err="dynamic draft shortlist fence failed"; return false;
+    }
+    return true;
+}
+
+bool Dflash2Drafter::note_anchor(int32_t anchor,std::string& err) {
+    auto lease_guard=lease_.lock();
+    if (!lease_.idle(err)) return false;
+    if (!hot_dev_) return true;
+    hot_recent_[hot_updates_++]=anchor;
+    if (hot_updates_<32) return true;
+    hot_updates_=0;
+    for (const int32_t id:hot_recent_) {
+        if (hot_.has(id)) continue;
+        hot_.refresh(hot_recent_,32,false);
+        return hot_upload(err);
+    }
+    return true;
+}
+
 void Dflash2Drafter::reset() {
+    auto lease_guard=lease_.lock();
+    side_abort();
+    std::string err;
+    if (!context_wait(err)) return;
+    hot_updates_=0;
+    guess_={};
     have_ctx_ = 0;
     cur_ = Lineage{};
     stash_.clear();
@@ -1812,6 +1937,8 @@ void Dflash2Drafter::log_flush() {
 }
 
 bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* missing, std::string& err) {
+    auto lease_guard=lease_.lock();
+    if (!lease_.idle(err)) return false;
     *rebuilt = 0;
     *missing = 0;
     std::vector<int32_t> pos;
@@ -1858,7 +1985,7 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     cudaMemcpyAsync(rb_d_, d.data(), d.size() * sizeof(float), cudaMemcpyHostToDevice, cs_);
     cudaMemcpyAsync(rb_pos_, pos.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice, cs_);
     // (the host vectors die with this scope: wait for the copies)
-    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("vortex-d: ring rebuild: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { lease_.poisoned=true; err = std::string("vortex-d: ring rebuild: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     const bool was_fork = fork_;
     fork_ = false;
     bool ok = true;
@@ -1869,13 +1996,14 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     }
     fork_ = was_fork;
     if (!ok) return false;
-    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("vortex-d: ring rebuild: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { lease_.poisoned=true; err = std::string("vortex-d: ring rebuild: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     for (int32_t p : pos) slot_pos_[(size_t) (p % kRing)] = ((int64_t) epoch_ << 32) | p;
     *rebuilt = (int64_t) rows;
     return true;
 }
 
 bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold) {
+    auto lease_guard=lease_.lock();
     resume = std::max<int64_t>(0, std::min(resume, n));
     if (cold) *cold = false;
     ++ring_stats.requests;
@@ -1883,7 +2011,8 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
     last_ms = 0;
     last_swapped = false;
     std::string err;
-    (void) context_wait(err);
+    side_abort();
+    if (!context_wait(err)) return false;
     const Clock::time_point t0 = Clock::now();
     auto lcp_of = [&](const std::vector<int32_t>& h) {
         int64_t l = 0;
@@ -1933,6 +2062,7 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
     const int64_t lo = std::max<int64_t>(0, n - (window_ - 1)), hi = resume;
     if (hi > lo) {
         if (!rebuild(lo, hi, &rebuilt, &missing, err)) {
+            if (lease_.poisoned) return false;
             std::fprintf(stderr, "haro vortex-d: %s: the ring starts over for this request\n", err.c_str());
             invalidate_ring();
             missing = hi - lo;
@@ -1959,6 +2089,9 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
 }
 
 void Dflash2Drafter::note_rows(const int32_t* toks, int64_t n, int64_t pos0) {
+    auto lease_guard=lease_.lock();
+    if (lease_.ticket.active()) side_abort();
+    if (lease_.poisoned) return;
     if (pos0 < 0) return;
     if ((int64_t) cur_.hist.size() > pos0) { cur_.hist.resize((size_t) pos0); if (log_on_) cur_.truncate(pos0, N_); }
     if ((int64_t) cur_.hist.size() < pos0) return;   // a gap: the history stops being a prefix, so it stays where it is (the next begin_request starts over)
@@ -1966,7 +2099,10 @@ void Dflash2Drafter::note_rows(const int32_t* toks, int64_t n, int64_t pos0) {
 }
 
 bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::string& err) {
+    auto lease_guard=lease_.lock();
+    if (!lease_.idle(err)) return false;
     if (!context_wait(err)) return false;
+    v096::SideLease::Update update_ring{lease_};
     const OnDevice on_device(device_);
     const int tap_n = (int) taps_.size() * N_;
     static const bool batch_on = [] {
@@ -2049,7 +2185,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
         if (log_on_ && (!flush_slot(0) || !flush_slot(1))) return false;
         have_ctx_ = std::max<int64_t>(have_ctx_, pos0 + n);
         ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n);
-        return true;
+        return update_ring.done();
     }
     for (int64_t r0 = 0; r0 < n; r0 += kRows) {
         const int m = (int) std::min<int64_t>(kRows, n - r0);
@@ -2064,12 +2200,15 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
     }
     have_ctx_ = std::max<int64_t>(have_ctx_, pos0 + n);
     ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n);
-    return true;
+    return update_ring.done();
 }
 
 bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, std::string& err) {
+    auto lease_guard=lease_.lock();
+    if (!lease_.idle(err)) return false;
     if (n < 1 || n > kRows) { err = "vortex-d: context_async rows out of range"; return false; }
     if (!context_wait(err)) return false;   // h_meta_ is read by the queued copy: the previous call must be done
+    v096::SideLease::Update update_ring{lease_};
     const OnDevice on_device(device_);
     for (int i = 0; i < (int) n; ++i) h_meta_[i] = (int32_t) (pos0 + i);
     h_meta_[34] = epoch_;
@@ -2080,30 +2219,297 @@ bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, s
     ctx_pending_ = true;
     have_ctx_ = std::max<int64_t>(have_ctx_, pos0 + n);
     ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n);
-    return true;
+    return update_ring.done();
 }
 
 bool Dflash2Drafter::context_wait(std::string& err) {
+    auto lease_guard=lease_.lock();
+    if (!lease_.idle(err)) return false;
     if (!ctx_pending_) return true;
     ctx_pending_ = false;
     const OnDevice on_device(device_);
-    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("vortex-d: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { lease_.poisoned=true; err = std::string("vortex-d: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     log_flush();
     return true;
 }
 
 bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err) {
+    auto lease_guard=lease_.lock();
+    if (!lease_.idle(err)) return false;
     return draft_launch(taps, n_new, pos0, anchor, err) && draft_finish(drafts, probs, err);
 }
 
+// The side graph only reads the committed ring. It never records context,
+// publishes a tag, stages a log or installs an embedding in the shortlist.
+// Its IO bank is disjoint from the primary bank. Scratch belongs to the
+// drafter until side_collect/side_abort, never to the target verifier.
+void Dflash2Drafter::side_abort() {
+    auto lease_guard=lease_.lock();
+    if (!lease_.ticket.active()) return;
+    const OnDevice on_device(device_);
+    lease_.finish_abort(cudaStreamSynchronize(side_stream_)==cudaSuccess);
+}
+
+bool Dflash2Drafter::side_launch(int64_t prefix,int64_t position,int anchor,int rows,
+                                int64_t limit,bool& running,std::string& err,const int32_t* branch,int parents) {
+    running=false;
+    auto lease_guard=lease_.lock();
+    if (!lease_.idle(err)) return false;
+    if (!vxdf_ || !bound_ || (blob_shared_ && !tip_source_) || scratch_shared_ || prof_ || launched_ ||
+        guess_.pos>=0 || anchor>=n_dvocab_ || have_ctx_!=prefix || ctx_pending_ ||
+        vxdf_block_sz_<1 || (rows!=8 && rows!=9 && rows!=ndraft_ && !(tip_source_ && rows==15))) return true;
+    if (parents<0 || parents>=rows || (parents && (!branch || position-parents<prefix))) return true;
+    for (int j=0;j<parents;++j) if (branch[j]<0 || branch[j]>=n_dvocab_) return true;
+    v096::Ticket ticket;
+    if (!ticket.begin(prefix,position,anchor,uint64_t(epoch_),rows,limit,parents>0)) return true;
+    const OnDevice on_device(device_);
+    auto fail=[&](const char* msg) {
+        lease_.finish_abort(!side_stream_ || cudaStreamSynchronize(side_stream_)==cudaSuccess);
+        err=msg;
+        return false;
+    };
+    if (!side_stream_ &&
+        (cudaStreamCreateWithFlags(&side_stream_,cudaStreamNonBlocking)!=cudaSuccess ||
+         cudaEventCreateWithFlags(&side_ready_,cudaEventDisableTiming)!=cudaSuccess ||
+         cudaEventCreateWithFlags(&side_done_,cudaEventDisableTiming)!=cudaSuccess ||
+         cudaMalloc((void**)&side_meta_,64*sizeof(int32_t))!=cudaSuccess ||
+         !mapped((64+DraftMap::words)*sizeof(int32_t),(void**)&side_host_,(void**)&side_map_)))
+        return fail("DFlash2 side bank allocation");
+    if (!side_ready_ || !side_done_ || !side_map_ || !side_meta_)
+        return fail("DFlash2 incomplete side bank");
+    auto& graph=side_graph_[rows];
+    if (!graph) {
+        if (cudaStreamBeginCapture(side_stream_,cudaStreamCaptureModeThreadLocal)!=cudaSuccess)
+            return fail("DFlash2 side capture");
+        kernels::copy_i32_from_mapped(side_meta_,side_map_,64,side_stream_);
+        const bool ok=record_block(side_stream_,err,true,rows);
+        cudaGraph_t raw=nullptr;
+        const auto rc=cudaStreamEndCapture(side_stream_,&raw);
+        if (!ok || rc!=cudaSuccess || !raw || cudaGraphInstantiate(&graph,raw,0)!=cudaSuccess) {
+            if (raw) cudaGraphDestroy(raw);
+            return fail("DFlash2 side graph construction");
+        }
+        cudaGraphDestroy(raw);
+    }
+    // The block's rotary positions advance. Ring reads stop at prefix-1.
+    for (int j=0;j<kRows;++j) {
+        // Branch-only conditioning. The ring ends at the sealed prefix.
+        // Outputs before the alternative (slot parents) are ignored.
+        side_host_[16+j]=int32_t(position-parents+j);
+        side_host_[40+j]=j<parents ? branch[j] : j==parents ? anchor : mask_token_;
+    }
+    side_host_[32]=anchor;
+    side_host_[33]=int32_t(prefix);
+    side_host_[34]=epoch_;
+    std::fill_n(side_host_+64,DraftMap::words,-1);
+    std::atomic_thread_fence(std::memory_order_release);
+    if (cudaEventRecord(side_ready_,tip_source_ ? tip_source_->cs_ : cs_)!=cudaSuccess ||
+        cudaStreamWaitEvent(side_stream_,side_ready_,0)!=cudaSuccess ||
+        cudaGraphLaunch(graph,side_stream_)!=cudaSuccess ||
+        cudaEventRecord(side_done_,side_stream_)!=cudaSuccess)
+        return fail("DFlash2 side dispatch");
+    lease_.ticket=ticket;
+    side_rows_=rows;
+    running=true;
+    return true;
+}
+
+bool Dflash2Drafter::hop15(int64_t prefix,int64_t limit,BranchTip* tips,int count,std::string& err) {
+    if (!tips || count<1 || count>2) { err="invalid branch count"; return false; }
+    for(int i=0;i<count;++i) tips[i].valid=false;
+    auto guard=lease_.lock();
+    if(!lease_.idle(err)) return false;
+    // No detached completion. The request lock and complete path are held
+    // through the one join, even for two equal-depth tips with equal anchors.
+    if (!bound_ || !vxdf_ || blob_shared_ || scratch_shared_ || prof_ || launched_ ||
+        ctx_pending_ || guess_.pos>=0 || prefix!=have_ctx_ || df2_fp8_24_active_ ||
+        vxdf_block_sz_<=0 || vxdf_block_sz_>16 || prefix<0 || prefix>INT32_MAX-64) return true;
+    const auto& slots=find("slot_embed");
+    if(slots.bytes<uint64_t(N_)*vxdf_block_sz_*sizeof(float)) return true;
+    const OnDevice device(device_);
+    const auto epoch=epoch_;
+    BranchTip submitted[2];
+    bool launched[2]{};
+    auto drain=[&]() {
+        for(auto& worker:tip_workers_) if(worker) {
+            worker->side_abort();
+            if(worker->lease_.poisoned) lease_.poisoned=true;
+        }
+        return false;
+    };
+    for(int i=0;i<count;++i) {
+        auto& t=submitted[i]; t=tips[i];
+        if(t.n<2 || t.n>=48 || prefix+t.n-1+15>=limit) continue;
+        auto& worker=tip_workers_[i];
+        if(!worker) {
+            auto next=std::make_unique<Dflash2Drafter>();
+            next->tip_source_=this;
+            if(!next->clone_alloc(*this,err) || !next->clone_bind(*this,err)) return drain();
+            worker=std::move(next);
+        }
+        worker->epoch_=epoch; worker->have_ctx_=prefix;
+    }
+    // Enqueue both forks before joining either. Capture is once per lane.
+    for(int i=0;i<count;++i) {
+        auto& t=submitted[i]; auto& worker=tip_workers_[i];
+        if(!worker || t.n<2 || t.n>=48 || prefix+t.n-1+15>=limit) continue;
+        const int past=std::min(3,t.n-1);
+        if(!worker->side_launch(prefix,prefix+t.n-1,t.path[t.n-1],15,limit,
+                  launched[i],err,t.path+t.n-1-past,past)) return drain();
+    }
+    for(int i=0;i<count;++i) if(launched[i] &&
+        cudaStreamWaitEvent(cs_,tip_workers_[i]->side_done_,0)!=cudaSuccess) {
+        err="branch join failed"; return drain();
+    }
+    if((launched[0] || launched[1]) && cudaStreamSynchronize(cs_)!=cudaSuccess) {
+        err="branch stream failure"; return drain();
+    }
+    for(int i=0;i<count;++i) if(launched[i]) {
+        const auto& t=submitted[i]; bool valid=false;
+        if(!tip_workers_[i]->side_collect(prefix,prefix+t.n-1,t.path[t.n-1],
+            tips[i].result,valid,err)) return drain();
+        tips[i].valid=valid && epoch_==epoch && have_ctx_==prefix && t.n==tips[i].n &&
+            std::equal(t.path,t.path+t.n,tips[i].path);
+    }
+    return true;
+}
+
+bool Dflash2Drafter::side_drain(std::string& err) {
+    auto guard=lease_.lock();
+    side_abort();
+    return lease_.idle(err);
+}
+
+bool Dflash2Drafter::side_collect(int64_t prefix,int64_t pos,int anchor,
+                                 v096::SideRows& out,bool& hit,std::string& err,bool* deferred,double slack_ms) {
+    auto lease_guard=lease_.lock();
+    const OnDevice on_device(device_);
+    hit=false;
+    if (!lease_.ticket.active()) { err="DFlash2 side bank idle"; return false; }
+    if (deferred) {
+        // Check identity before polling. A miss or expired ticket never
+        // reads the mapped output. Its owner drains before any reuse.
+        *deferred=true;
+        const auto& ticket=lease_.ticket;
+        if (prefix!=have_ctx_ || !ticket.matches(prefix,pos,anchor,uint64_t(epoch_))) return true;
+        using Tick=std::chrono::steady_clock;
+        const auto deadline=Tick::now()+std::chrono::duration<double,std::milli>(slack_ms);
+        for (;;) {
+            const auto status=cudaEventQuery(side_done_);
+            if (status==cudaSuccess) break;
+            if (status!=cudaErrorNotReady) {
+                side_abort();
+                lease_.poisoned=true;
+                err="DFlash2 side poll failed";
+                return false;
+            }
+            if (Tick::now()>=deadline) return true;
+            std::this_thread::sleep_for(std::chrono::microseconds(32));
+        }
+        if (!ticket.usable(prefix,pos,anchor,uint64_t(epoch_),slack_ms<=0 || Tick::now()<deadline)) return true;
+        *deferred=false;
+    }
+    if (cudaEventSynchronize(side_done_)!=cudaSuccess) {
+        side_abort();
+        lease_.poisoned=true;
+        err="DFlash2 side event failed";
+        return false;
+    }
+    if (!lease_.ticket.take(prefix,pos,anchor,uint64_t(epoch_)) || prefix!=have_ctx_) return true;
+    const volatile int32_t* ids=side_host_+64;
+    const volatile float* prob=reinterpret_cast<const volatile float*>(ids);
+    v096::SideRows tmp{};
+    for (int j=0;j<side_rows_;++j) {
+        tmp.ids[j]=ids[j];
+        tmp.prob[j]=prob[DraftMap::prob+j];
+        tmp.second[j]=ids[DraftMap::second+j];
+        tmp.prob2[j]=prob[DraftMap::prob2+j];
+        tmp.entropy[j]=prob[DraftMap::entropy+j];
+        if (v095::draft_retry(tmp.ids[j],int(n_dvocab_),tmp.prob[j],j ? 0.f : vxdf_fallback_prob_) ||
+            tmp.second[j]<0 || tmp.second[j]>=n_dvocab_ || tmp.second[j]==tmp.ids[j] ||
+            !std::isfinite(tmp.prob2[j]) || tmp.prob2[j]<0.f || tmp.prob2[j]>1.f ||
+            !std::isfinite(tmp.entropy[j]) || tmp.entropy[j]<0.f) return true;
+    }
+    out=tmp;
+    hit=true;
+    return true;
+}
+
+// Speculate against the last complete context only. Never call record_context,
+ // log_stage or draft_finish here. The target advances the real context separately.
+bool Dflash2Drafter::guess_launch(int64_t prefix,int64_t position,int anchor,bool& running,std::string& err) {
+    running=false;
+    auto lease_guard=lease_.lock();
+    if (!lease_.idle(err)) return false;
+    if (!vxdf_ || !bound_ || blob_shared_ || scratch_shared_ || prof_ || launched_ ||
+        guess_.pos>=0 || anchor<0 || anchor>=n_dvocab_ || position<=prefix ||
+        position>INT32_MAX-kRows || prefix<0 || have_ctx_!=prefix || ndraft_<1 ||
+        (hot_dev_ && !hot_.has(anchor))) return true;
+    const OnDevice on_device(device_);
+    if (!context_wait(err)) return false;
+    for (int j=0;j<kRows;++j) {
+        h_meta_[16+j]=int32_t(position+j);
+        h_meta_[40+j]=j ? mask_token_ : anchor;
+    }
+    h_meta_[32]=anchor;
+    h_meta_[33]=int32_t(prefix);
+    h_meta_[34]=epoch_;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    kernels::copy_i32_from_mapped(d_meta_,m_meta_,64,cs_);
+    const bool original=fork_;
+    fork_=false;
+    const bool ok=record_block(cs_,err);
+    fork_=original;
+    if (!ok) { cudaStreamSynchronize(cs_); return false; }
+    haro::v095::trace("df2_guess_launch",ndraft_,position-prefix);
+    guess_={position,anchor,uint64_t(epoch_)};
+    running=true;
+    return true;
+}
+bool Dflash2Drafter::guess_collect(int64_t pos,int anchor,int32_t* ids,float* probs,bool& hit,std::string& err) {
+    hit=false;
+    auto lease_guard=lease_.lock();
+    if (!lease_.idle(err)) return false;
+    const OnDevice on_device(device_);
+    hit=guess_.matches(pos,anchor,uint64_t(epoch_));
+    guess_={};
+    if (cudaStreamSynchronize(cs_)!=cudaSuccess) { lease_.poisoned=true; err="draft guess completion failed"; return false; }
+    if (!hit) { haro::v095::trace("guess",1,0); return true; }
+    auto* it=reinterpret_cast<const volatile int32_t*>(h_out_);
+    auto* pr=reinterpret_cast<const volatile float*>(h_out_);
+    for (int j=0;j<kDrafts;++j) {
+        ids[j]=j<ndraft_ ? it[j] : 0;
+        probs[j]=j<ndraft_ ? pr[DraftMap::prob+j] : 0.f;
+        if (j<ndraft_ && (ids[j]<0 || ids[j]>=n_dvocab_ ||
+            haro::v095::fallback(false,probs[j],j ? 0.f : vxdf_fallback_prob_))) hit=false;
+    }
+    haro::v095::trace("guess",1,int(hit));
+    return true;
+}
+
 bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, int32_t anchor, std::string& err) {
+    auto lease_guard=lease_.lock();
+    if (!lease_.idle(err)) return false;
     if (!bound_) { err = "vortex-d: not bound"; return false; }
     if (!context_wait(err)) return false;
+    // Only committed target taps update the ring. Split >16 accepted rows
+    // without rebinding the fixed tap address captured by ordinary graphs.
+    const bool split_taps=n_new>kRows && ((n_new<=tree::kMaxTreeNodes && v096::policy().extended()) ||
+        (n_new<=tree::wave && ri510::policy().active()) || (n_new<=512 && wave2::options().rows));
+    v096::SideLease::Update update_ring{lease_};
+    if (split_taps) {
+        const int lead=n_new-kRows;
+        if (!taps || !context(taps,lead,pos0,err)) return false;
+        taps+=size_t(lead)*taps_.size()*N_;
+        pos0+=lead;
+        n_new=kRows;
+    }
     if (n_new < 1 || n_new > kRows) { err = "vortex-d: draft rows out of range"; return false; }
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
-    if (graph_taps_ != nullptr && graph_taps_ != taps) { err = "vortex-d: the taps buffer moved after capture"; return false; }
-    if (!prof_ && !eager_only_ && !exec_[n_new]) {
+    const bool private_taps=split_taps || (wave2::options().rows && graph_taps_ && graph_taps_!=taps);
+    if (!private_taps && graph_taps_ != nullptr && graph_taps_ != taps) { err = "vortex-d: the taps buffer moved after capture"; return false; }
+    if (!private_taps && !prof_ && !eager_only_ && !exec_[n_new]) {
         // the staging must hold valid positions while the capture runs the (empty) kernels' parameter checks
         for (int i = 0; i < kRows; ++i) { h_meta_[i] = (int32_t) (pos0 + i); h_meta_[16 + i] = (int32_t) (pos0 + n_new + i); }
         h_meta_[32] = anchor; h_meta_[33] = (int32_t) (pos0 + n_new); h_meta_[34] = epoch_;
@@ -2111,6 +2517,8 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
         if (!capture(n_new, taps, err)) return false;
         graph_taps_ = taps;
     }
+    // An absent anchor does not invalidate any predicted row.
+    if (!note_anchor(anchor,err)) return false;
     const int64_t s = pos0 + n_new;
     for (int i = 0; i < kRows; ++i) { h_meta_[i] = (int32_t) (pos0 + std::min(i, n_new - 1)); h_meta_[16 + i] = (int32_t) (s + i); }
     h_meta_[32] = anchor;
@@ -2131,7 +2539,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
         stamp("start");
         if (!record_context(taps, n_new, cs_, err) || !record_block(cs_, err)) return false;
         prof_collect();
-    } else if (eager_only_) {   // high-concurrency slot drafter runs eagerly on cs_ (0 graph memory)
+    } else if (private_taps || eager_only_) {   // high-concurrency slot drafter runs eagerly on cs_ (0 graph memory)
         kernels::copy_i32_from_mapped(d_meta_, m_meta_, 64, cs_);
         if (!record_context(taps, n_new, cs_, err) || !record_block(cs_, err)) return false;
     } else
@@ -2142,7 +2550,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     launch_n_ = n_new;
     launch_pos0_ = pos0;
     launched_ = true;
-    return true;
+    return update_ring.done();
 }
 
 bool Dflash2Drafter::record_vxdf_fallback_head(cudaStream_t cs, std::string& err) {
@@ -2161,9 +2569,9 @@ bool Dflash2Drafter::record_vxdf_fallback_head(cudaStream_t cs, std::string& err
                         f32("entropy_fc1.weight"), f32("entropy_fc2.weight"), f32("entropy_fc2.bias"),
                         vxdf_cal_temp_, ndraft_, N_,
                         out_tok_, out_prob_,
-                        out_tok_ + 32, reinterpret_cast<float*>(out_tok_ + 40), reinterpret_cast<float*>(out_tok_ + 48),
+                        out_tok_ + DraftMap::second, reinterpret_cast<float*>(out_tok_ + DraftMap::prob2), reinterpret_cast<float*>(out_tok_ + DraftMap::entropy),
                         cs, vxdf_lse_parts_,
-                        reinterpret_cast<float*>(out_tok_ + 56), out_tok_ + 64, reinterpret_cast<float*>(out_tok_ + 192));
+                        reinterpret_cast<float*>(out_tok_ + DraftMap::lse), out_tok_ + DraftMap::ids, reinterpret_cast<float*>(out_tok_ + DraftMap::logits));
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -2172,19 +2580,26 @@ bool Dflash2Drafter::record_vxdf_fallback_head(cudaStream_t cs, std::string& err
 }
 
 bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& err) {
+    auto lease_guard=lease_.lock();
+    if (!lease_.idle(err)) return false;
     if (!launched_) { err = "vortex-d: draft_finish without draft_launch"; return false; }
+    v096::SideLease::Update update_ring{lease_};
     launched_ = false;
     const OnDevice on_device(device_);
     const int n_new = launch_n_;
     const int64_t pos0 = launch_pos0_, s = pos0 + n_new;
     const Clock::time_point t0 = launch_t0_;
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("vortex-d draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
-    // Stage-2 Rare OOV Full-248K Shared Fallback (0 B extra lm_head, 0% OOV!)
+    // Retry uncertain proposals on the full draft head. Only the target can accept them.
+    bool full_hot_fallback=false;
     if (vxdf_ && vxdf_shortlist_n_ > 0) {
         ++vxdf_shortlist_steps_;
-        const float p0 = ((volatile float*) h_out_)[16];
-        if (vxdf_fallback_prob_ > 0.0f && p0 < vxdf_fallback_prob_) {
+        const float p0 = ((volatile float*) h_out_)[DraftMap::prob];
+        if (hot_dev_ ? haro::v095::draft_retry(h_out_[0],int(n_dvocab_),p0,vxdf_fallback_prob_)
+                     : (vxdf_fallback_prob_ > 0.0f && p0 < vxdf_fallback_prob_)) {
             ++vxdf_fallback_steps_;
+            full_hot_fallback=hot_dev_!=nullptr;
+            if (full_hot_fallback) haro::v095::trace("df2_retry_full",n_dvocab_,ndraft_);
             if (prof_ != nullptr || eager_only_) {
                 if (!record_vxdf_fallback_head(cs_, err)) return false;
             } else {
@@ -2218,7 +2633,7 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
         }
     }
     // Laptop r104 (RI-457): Vortex-D T=2 confidence-gated parallel remasking (default-OFF)
-    if (vxdf_ && vortex_t2_enabled_ && d_t2_meta_ != nullptr && h_t2_meta_ != nullptr && ndraft_ > 0) {
+    if (!full_hot_fallback && vxdf_ && vortex_t2_enabled_ && d_t2_meta_ != nullptr && h_t2_meta_ != nullptr && ndraft_ > 0) {
         kernels::df2_vortex_t2_remask_lop3(
             out_tok_, out_prob_, mask_token_, ndraft_, vortex_t2_plock_,
             d_meta_ + 40, d_t2_meta_, d_t2_meta_ + 16, reinterpret_cast<float*>(d_t2_meta_ + 32), cs_);
@@ -2233,6 +2648,7 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
             if (n_locked >= ndraft_) vortex_t2_locked_slots_total_ += static_cast<uint64_t>(ndraft_);
         } else {
             ++vortex_t2_pass2_runs_;
+            haro::v095::trace("df2_remask",ndraft_,n_locked);
             vortex_t2_locked_slots_total_ += static_cast<uint64_t>(n_locked);
             vortex_t2_remasked_slots_total_ += static_cast<uint64_t>(n_remasked);
             const bool was_fork = fork_;
@@ -2280,10 +2696,12 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
         }
     }
     // Laptop r105 (RI-457 Option B): Parallel Top-2 Branch Tree-16 GPU selector (strictly default-OFF)
-    if (vxdf_ && vortex_tree2_enabled_ && d_tree2_meta_ != nullptr && h_tree2_meta_ != nullptr && ndraft_ > 0) {
+    // The gap selector already has mapped top-k rows after draft_finish.
+    // With p_fork=0 the legacy selector emitted no leaves but fenced the stream.
+    if (!haro::v095::tree_limit() && vxdf_ && vortex_tree2_enabled_ && d_tree2_meta_ != nullptr && h_tree2_meta_ != nullptr && ndraft_ > 0) {
         kernels::df2_vortex_tree2_select_lop3(
             out_tok_, out_prob_,
-            out_tok_ + 32, reinterpret_cast<const float*>(out_tok_ + 40),
+            out_tok_ + DraftMap::second, reinterpret_cast<const float*>(out_tok_ + DraftMap::prob2),
             ndraft_, vortex_tree2_max_nodes_, vortex_tree2_pfork_,
             d_tree2_meta_, cs_);
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
@@ -2295,7 +2713,7 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     for (int i = 0; i < kDrafts; ++i) {
         const bool made = i < ndraft_;
         drafts[i] = made ? ((volatile int32_t*) h_out_)[i] : 0;
-        if (probs) probs[i] = made ? ((volatile float*) h_out_)[16 + i] : 0.0f;
+        if (probs) probs[i] = made ? ((volatile float*) h_out_)[DraftMap::prob + i] : 0.0f;
     }
     if (timing_) {
         float ms = 0;
@@ -2308,7 +2726,7 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n_new);
     ms_draft += ms_since(t0);
     ++rounds;
-    return true;
+    return update_ring.done();
 }
 
 bool Dflash2Drafter::build_last_vxdf_tree2(int32_t anchor_tok, int max_nodes, haro::vxdf::VxdfTreeSpec& out) const {
@@ -2317,10 +2735,11 @@ bool Dflash2Drafter::build_last_vxdf_tree2(int32_t anchor_tok, int max_nodes, ha
     const volatile int32_t* hm = (const volatile int32_t*) h_tree2_meta_;
     const volatile int32_t* hi = (const volatile int32_t*) h_out_;
     const volatile float* hf = (const volatile float*) h_out_;
-    const int spine_len = std::max(1, std::min(8, (int) hm[3]));
+    const bool gap_tree=haro::v095::tree_limit()!=0;
+    const int spine_len=gap_tree ? std::min(8,int(ndraft_)+1) : std::max(1,std::min(8,(int)hm[3]));
     const int eff_max = std::max(4, std::min(haro::vxdf::kToptMaxNodes, max_nodes));
     const int clamped_spine = std::min(spine_len, eff_max);
-    const int raw_leaves = std::max(0, std::min(8, (int) hm[1]));
+    const int raw_leaves = gap_tree ? 0 : std::max(0, std::min(8, (int) hm[1]));
     const int n_leaves = std::min(raw_leaves, eff_max - clamped_spine);
 
     out.n_nodes = clamped_spine;
@@ -2339,11 +2758,47 @@ bool Dflash2Drafter::build_last_vxdf_tree2(int32_t anchor_tok, int max_nodes, ha
         out.parent[idx] = (int8_t) i;
         out.depth[idx] = (uint8_t) idx;
         out.ancestor_mask[idx] = (uint16_t) (out.ancestor_mask[i] | (1u << idx));
-        const float p1 = std::clamp(static_cast<float>(hf[16 + i]), 1e-6f, 1.0f);
+        const float p1 = std::clamp(static_cast<float>(hf[DraftMap::prob + i]), 1e-6f, 1.0f);
         out.cum_prob[idx] = out.cum_prob[i] * p1;
-        out.origin[idx] = haro::vxdf::NodeOrigin::VortexD;
+        out.origin[idx] = haro::vxdf::NodeOrigin::NeuralDraft;
     }
 
+    if (haro::v095::tree_limit()) {
+        // Preserve the spine. Give scarce leaves to reachable low-margin decisions.
+        // The original selector also supplies the top-16 IDs. Remasking may change rank 1.
+        struct Alt { int slot, tok; float score; };
+        Alt alts[14]{};
+        int count=0;
+        for (int s=0;s+1<clamped_spine;++s) {
+            const int primary=out.token_id[s+1];
+            const int second=hi[DraftMap::second+s];
+            const float p1=hf[DraftMap::prob+s], p2=hf[DraftMap::prob2+s];
+            if (!haro::v095::forkable(primary,second,p1,p2,haro::v095::tree_gap())) continue;
+            if (second>=n_dvocab_) continue;
+            alts[count++]={s,second,out.cum_prob[s]*p2};
+            for (int r=0;r<kernels::kDf2TopK;++r) {
+                const int idx=s*kernels::kDf2TopK+r;
+                const int third=hi[DraftMap::ids+idx];
+                if (third<0 || third>=n_dvocab_ || third==primary || third==second) continue;
+                const float score=std::exp(hf[DraftMap::logits+idx]/vxdf_cal_temp_-hf[DraftMap::lse+s]);
+                if (score>0 && score<=1) alts[count++]={s,third,out.cum_prob[s]*std::min(score,p2)};
+                break;
+            }
+        }
+        for (int j=0; j<count && out.n_nodes<eff_max; ++j) {
+            int best=j;
+            for (int r=j+1;r<count;++r) if (alts[r].score>alts[best].score) best=r;
+            std::swap(alts[j],alts[best]);
+            const int t=out.n_nodes++, s=alts[j].slot;
+            out.token_id[t]=alts[j].tok;
+            out.parent[t]=int8_t(s);
+            out.depth[t]=uint8_t(s+1);
+            out.ancestor_mask[t]=uint16_t(out.ancestor_mask[s]|(1u<<t));
+            out.cum_prob[t]=alts[j].score;
+            out.origin[t]=out.origin[1];
+        }
+        return true;
+    }
     for (int k = 0; k < n_leaves; ++k) {
         const int slot = (int) hm[8 + k];
         const int32_t ltok = (int32_t) hm[16 + k];
@@ -2358,7 +2813,7 @@ bool Dflash2Drafter::build_last_vxdf_tree2(int32_t anchor_tok, int max_nodes, ha
         out.depth[idx] = (uint8_t) (slot + 1);
         out.ancestor_mask[idx] = (uint16_t) (((1u << (slot + 1)) - 1u) | (1u << idx));
         out.cum_prob[idx] = out.cum_prob[slot] * std::clamp(lprob, 1e-6f, 1.0f);
-        out.origin[idx] = haro::vxdf::NodeOrigin::VortexD;
+        out.origin[idx] = haro::vxdf::NodeOrigin::NeuralDraft;
     }
     return true;
 }
@@ -2366,9 +2821,9 @@ bool Dflash2Drafter::build_last_vxdf_tree2(int32_t anchor_tok, int max_nodes, ha
 void Dflash2Drafter::last_vxdf_branches(int32_t* tok2, float* prob2, float* ent) const {
     for (int i = 0; i < kDrafts; ++i) {
         const bool made = vxdf_ && i < ndraft_;
-        if (tok2) tok2[i] = made ? ((const volatile int32_t*) h_out_)[32 + i] : 0;
-        if (prob2) prob2[i] = made ? ((const volatile float*) h_out_)[40 + i] : 0.0f;
-        if (ent) ent[i] = made ? ((const volatile float*) h_out_)[48 + i] : 0.0f;
+        if (tok2) tok2[i] = made ? ((const volatile int32_t*) h_out_)[DraftMap::second + i] : 0;
+        if (prob2) prob2[i] = made ? ((const volatile float*) h_out_)[DraftMap::prob2 + i] : 0.0f;
+        if (ent) ent[i] = made ? ((const volatile float*) h_out_)[DraftMap::entropy + i] : 0.0f;
     }
 }
 
@@ -2378,11 +2833,11 @@ bool Dflash2Drafter::last_vxdf_topk(int32_t* toptok_out, float* topval_out, floa
     const volatile float* hf = (const volatile float*) h_out_;
     for (int i = 0; i < kDrafts; ++i) {
         const bool made = i < ndraft_;
-        if (lse_out) lse_out[i] = made ? hf[56 + i] : 0.0f;
+        if (lse_out) lse_out[i] = made ? hf[DraftMap::lse + i] : 0.0f;
         for (int k = 0; k < kernels::kDf2TopK; ++k) {
             const int idx = i * kernels::kDf2TopK + k;
-            if (toptok_out) toptok_out[idx] = made ? hi[64 + idx] : -1;
-            if (topval_out) topval_out[idx] = made ? hf[192 + idx] : -1e30f;
+            if (toptok_out) toptok_out[idx] = made ? hi[DraftMap::ids + idx] : -1;
+            if (topval_out) topval_out[idx] = made ? hf[DraftMap::logits + idx] : -1e30f;
         }
     }
     return true;
@@ -2395,6 +2850,15 @@ bool Dflash2Drafter::draft_slots_batched(BatchSlotItem* items, int n_slots, std:
         err = "vortex-d: draft_slots_batched n_slots out of range";
         return false;
     }
+    v096::SideLease::Guard banks[MultiBatch::kMaxSlots+1];
+    auto reserve=[&](int i,Dflash2Drafter* slot) {
+        if (!slot) { err="DFlash2 missing slot"; return false; }
+        banks[i]=v096::SideLease::Guard(slot->lease_.mu,std::try_to_lock);
+        if (!banks[i]) { err="DFlash2 slot busy"; return false; }
+        return slot->lease_.idle(err);
+    };
+    if (!reserve(0,this)) return false;
+    for (int j=0;j<n_slots;++j) if (!reserve(j+1,items[j].slot)) return false;
     if (!ensure_multi_batch(err)) return false;
 
     const OnDevice on_device(device_);
@@ -2419,11 +2883,16 @@ bool Dflash2Drafter::draft_slots_batched(BatchSlotItem* items, int n_slots, std:
 
     for (int s = 0; s < n_slots; ++s) {
         BatchSlotItem& it = items[s];
-        if (!it.slot || !it.taps_dev || it.n_new < 1 || it.n_new > kB || it.n_drafts < 1 || it.n_drafts > kDrafts) {
+        if (!it.slot || !it.taps_dev || it.n_new < 1 || it.n_new > kB || it.n_drafts < 1 || it.n_drafts >= kB) {
             err = "vortex-d: invalid BatchSlotItem";
             return false;
         }
         if (!it.slot->context_wait(err)) return false;
+        if (hot_dev_ && (!it.slot->hot_dev_ || it.slot->hot_.cap!=hot_.cap ||
+                         !it.slot->note_anchor(it.anchor,err))) {
+            if (err.empty()) err="inconsistent batched draft shortlist";
+            return false;
+        }
         if (total_ctx + it.n_new > MultiBatch::kMaxCtx || total_head + it.n_drafts > MultiBatch::kMaxHead) {
             err = "vortex-d: batch exceeds MultiBatch capacity";
             return false;
@@ -2446,6 +2915,23 @@ bool Dflash2Drafter::draft_slots_batched(BatchSlotItem* items, int n_slots, std:
         total_head += it.n_drafts;
         any_log = any_log || it.slot->log_on_;
     }
+
+    // The graph key includes slot addresses and proposal counts. Per-slot
+    // maps cannot be pooled across requests. Scratch belongs to this stream.
+    auto batch_indexed = [&](int s,bool retry) {
+        const int off=head_off[s], n=items[s].n_drafts;
+        const int nr=retry ? vxdf_shortlist_n_ : items[s].slot->vxdf_shortlist_n();
+        const int32_t* map=retry ? d_vxdf_shortlist_ : items[s].slot->hot_dev_;
+        const auto* x=mb->xq_head+size_t(off)*native_q8_1_bytes(N_,1);
+        if (haro::v095::interleave_head(head_type_,n)) native_q8_1_interleave(x,mb->xil_head,N_,n,cs_);
+        native_mmvq_indexed(head_type_,head_w_,x,mb->xil_head,map,mb->logits_head,N_,nr,n,cs_);
+        haro::v095::trace(retry?"df2_batch_retry_base":"df2_batch_shortlist_q6",nr,n);
+        df2_topk(mb->logits_head,nr,map,n,mb->topscratch,mb->topval,mb->toptok,cs_);
+        df2_vxdf_full_lse(mb->logits_head,nr,n,vxdf_cal_temp_,mb->lse_parts,cs_);
+        df2_vxdf_select(mb->fn_head+size_t(off)*N_,mb->topval,mb->toptok,
+                        f32("entropy_fc1.weight"),f32("entropy_fc2.weight"),f32("entropy_fc2.bias"),
+                        vxdf_cal_temp_,n,N_,mb->out_tok+off,mb->out_prob+off,nullptr,nullptr,nullptr,cs_,mb->lse_parts);
+    };
 
     try {
         // 1. Async upload metadata & pack context taps from each slot's landing buffer
@@ -2564,7 +3050,9 @@ bool Dflash2Drafter::draft_slots_batched(BatchSlotItem* items, int n_slots, std:
                                 cudaMemcpyDeviceToDevice, cs_);
             }
             native_quantize_q8_1(mb->fn_head, mb->xq_head, N_, total_head, cs_);
-            if (vxdf_ && vxdf_shortlist_n_ > 0 && d_vxdf_shortlist_ != nullptr) {
+            if (hot_dev_) {
+                for (int s=0;s<n_slots;++s) batch_indexed(s,false);
+            } else if (vxdf_ && vxdf_shortlist_n_ > 0 && d_vxdf_shortlist_ != nullptr) {
                 if (head_type_ == 14 && total_head > 1 && total_head <= 8) {
                     native_q8_1_interleave(mb->xq_head, mb->xil_head, N_, total_head, cs_);
                 }
@@ -2684,6 +3172,34 @@ bool Dflash2Drafter::draft_slots_batched(BatchSlotItem* items, int n_slots, std:
         return false;
     }
 
+    if (hot_dev_) {
+        // The batched logits buffer is sized to the original shortlist.
+        // A retry uses exactly that table, never a full-vocabulary write.
+        bool again=false;
+        try {
+            for (int s=0;s<n_slots;++s) {
+                const int j=head_off[s];
+                ++vxdf_shortlist_steps_;
+                if (!haro::v095::draft_retry(mb->h_out_tok[j],int(n_dvocab_),
+                                             mb->h_out_prob[j],vxdf_fallback_prob_)) continue;
+                ++vxdf_fallback_steps_;
+                again=true;
+                batch_indexed(s,true);
+            }
+        } catch (const std::exception& e) {
+            err=e.what();
+            return false;
+        }
+        if (again && (cudaMemcpyAsync(mb->h_out_tok,mb->out_tok,total_head*sizeof(int32_t),
+                                      cudaMemcpyDeviceToHost,cs_)!=cudaSuccess ||
+                      cudaMemcpyAsync(mb->h_out_prob,mb->out_prob,total_head*sizeof(float),
+                                      cudaMemcpyDeviceToHost,cs_)!=cudaSuccess ||
+                      cudaStreamSynchronize(cs_)!=cudaSuccess)) {
+            err="batched draft retry failed";
+            return false;
+        }
+    }
+
     // 5. Commit ring shadow, ring log, and write drafts/probs back to each slot
     const size_t n_sc = (size_t) (N_ / 32);
     for (int s = 0; s < n_slots; ++s) {
@@ -2716,6 +3232,8 @@ bool Dflash2Drafter::draft_slots_batched(BatchSlotItem* items, int n_slots, std:
 }
 
 bool Dflash2Drafter::debug_ring(std::vector<float>& kv, std::vector<int64_t>& tags, std::string& err) {
+    auto lease_guard=lease_.lock();
+    if (!lease_.idle(err)) return false;
     const OnDevice on_device(device_);
     if (!context_wait(err)) return false;
     const size_t per = (size_t) kRing * NKV_ * HD_;
@@ -2759,6 +3277,8 @@ bool Dflash2Drafter::debug_ring(std::vector<float>& kv, std::vector<int64_t>& ta
 }
 
 bool Dflash2Drafter::debug_rows(std::vector<float>& rows, std::string& err) {
+    auto lease_guard=lease_.lock();
+    if (!lease_.idle(err)) return false;
     rows.resize((size_t) kRows * (size_t) N_);
     if (cudaMemcpy(rows.data(), fn_, rows.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "vortex-d: debug copy"; return false; }
     return true;

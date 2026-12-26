@@ -9,12 +9,23 @@ if(HARO_ENABLE_CUDA OR HARO_ENABLE_HIP)
   add_library(haro_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp src/platform/io_priority.cpp src/core/graph.cpp src/core/weights.cpp
                                src/core/layout.cpp src/artifact/mih_reader.cpp src/core/mih_runtime.cpp src/core/lora_router.cpp)
   target_include_directories(haro_core PUBLIC ${HARO_INCLUDE_DIR})
-  # the DFlash2 drafter (src/core/dflash2.cpp, src/kernels/cuda/dflash2.cu) exists in the CUDA and HIP builds; the Metal and SYCL builds compile without it
-  target_compile_definitions(haro_core PUBLIC HARO_HAVE_DFLASH2=1)
-  if(HARO_ENABLE_CUDA)
-    # Native C++ CUDA VXDF v4/v5 (Vortex-D / Eolo) block drafter
-    target_compile_definitions(haro_core PUBLIC HARO_HAVE_VXDF=1)
-  endif()
+    # The target-only CUDA build omits both drafter translation units
+    # and the VXDF proposal kernels. The host tree walk remains shared.
+    option(HARO_BUILD_DFLASH2 "Include the optional DFlash2 drafter" ON)
+    if(HARO_ENABLE_CUDA AND NOT HARO_BUILD_DFLASH2)
+        target_compile_definitions(haro_core PUBLIC HARO_NO_DFLASH2=1)
+        set(_haro_df2_runtime "")
+        set(_haro_df2_vxdf "")
+        set(_haro_df2_kernels "")
+    else()
+        target_compile_definitions(haro_core PUBLIC HARO_HAVE_DFLASH2=1)
+        if(HARO_ENABLE_CUDA)
+            target_compile_definitions(haro_core PUBLIC HARO_HAVE_VXDF=1)
+        endif()
+        set(_haro_df2_runtime src/core/dflash2.cpp)
+        set(_haro_df2_kernels src/kernels/cuda/dflash2.cu)
+        set(_haro_df2_vxdf src/kernels/cuda/haro_vxdf.cu)
+    endif()
   if(HARO_ENABLE_CUDA AND HARO_EXPERIMENTAL_SM60)
     # the runtime device check (src/core/device.cu) admits the cards this build was made for (#236)
     target_compile_definitions(haro_core PRIVATE HARO_EXPERIMENTAL_SM60=1)
@@ -104,7 +115,7 @@ if(HARO_ENABLE_CUDA OR HARO_ENABLE_HIP)
     src/kernels/cuda/haro_paths.cu
                           src/kernels/cuda/qsa_pattn.cu
                           src/kernels/cuda/verify_kernels.cu
-                          src/kernels/cuda/dflash2.cu
+                          ${_haro_df2_kernels}
                           src/kernels/cuda/iq_kernels.cu
                           src/kernels/cuda/rdna_gr.cu
                           src/kernels/cuda/rdna_mmvq.cu
@@ -113,7 +124,7 @@ if(HARO_ENABLE_CUDA OR HARO_ENABLE_HIP)
                           src/kernels/cuda/dense_i8_tc.cu
                           src/kernels/cuda/mih_tqt_fgemv2.cu
                           src/kernels/cuda/lora_router.cu
-                          src/kernels/cuda/haro_vxdf.cu
+                          ${_haro_df2_vxdf}
                           src/kernels/cuda/haro_splat_kv.cu
                           src/kernels/cuda/haro_r85_all_winners.cu
                           src/kernels/cuda/haro_vortex_4pillar_cuda.cu
@@ -340,7 +351,7 @@ endif()
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
   add_library(haro_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
     src/core/remote_expert_opt.cu
-    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp src/core/haro_vxdf.cpp src/core/haro_trunk_overlay.cpp
+    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp ${_haro_df2_runtime} src/core/haro_vxdf.cpp src/core/haro_trunk_overlay.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
   target_include_directories(haro_engine PUBLIC ${HARO_INCLUDE_DIR})
@@ -348,6 +359,7 @@ endif()
   if(HARO_CPU_X86)
     if(MSVC)
       set_source_files_properties(src/core/verify.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+set_source_files_properties(src/core/mih_runtime.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     else()
       set_source_files_properties(src/core/verify.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     endif()
@@ -568,6 +580,93 @@ endif()
   endif()
   target_include_directories(haro_prefill PUBLIC ${HARO_INCLUDE_DIR} ${_haro_gpu_include_directories})
   target_link_libraries(haro_prefill PUBLIC haro_engine ${_haro_gpu_blas_target} ${_haro_gpu_runtime_target})
+  if(HARO_ENABLE_CUDA AND NOT HARO_ENABLE_HIP AND NOT HARO_HIP_GFX906)
+    # The resident reader has no solver dependency. Only the packer links cuSOLVER.
+    add_library(haro_mih5_host STATIC EXCLUDE_FROM_ALL src/artifact/mih5_reader.cpp
+                src/artifact/mih5_calibration.cpp src/artifact/mih5_weights.cpp)
+    target_include_directories(haro_mih5_host PUBLIC ${HARO_INCLUDE_DIR})
+    target_compile_features(haro_mih5_host PUBLIC cxx_std_17)
+    target_compile_definitions(haro_core PUBLIC HARO_MIH5_CUDA=1)
+    target_link_libraries(haro_core PRIVATE haro_mih5_host)
+    # Keep the existing kernel translation units and their flags unchanged.
+    add_library(haro_mih6_host STATIC EXCLUDE_FROM_ALL src/artifact/mih6_reader.cpp)
+    target_link_libraries(haro_mih6_host PUBLIC haro_mih5_host)
+    target_link_libraries(haro_core PRIVATE haro_mih6_host)
+    add_library(haro_mih6_decode OBJECT src/kernels/cuda/mih6.cu)
+    target_include_directories(haro_mih6_decode PRIVATE ${HARO_INCLUDE_DIR})
+    target_compile_features(haro_mih6_decode PRIVATE cuda_std_17)
+    target_sources(haro_kernels PRIVATE $<TARGET_OBJECTS:haro_mih6_decode>)
+    if(HARO_BUILD_TESTS)
+      add_executable(mih6-cuda-check EXCLUDE_FROM_ALL tests/mih6_cuda_check.cpp
+        $<TARGET_OBJECTS:haro_mih6_decode>)
+      target_include_directories(mih6-cuda-check PRIVATE ${HARO_INCLUDE_DIR} ${_haro_gpu_include_directories})
+      target_link_libraries(mih6-cuda-check PRIVATE haro_mih6_host CUDA::cudart)
+    endif()
+    add_library(haro_mih7_host STATIC EXCLUDE_FROM_ALL src/artifact/mih7_reader.cpp)
+    target_link_libraries(haro_mih7_host PUBLIC haro_mih5_host)
+    target_link_libraries(haro_core PRIVATE haro_mih7_host)
+    add_library(haro_fitq2_host STATIC EXCLUDE_FROM_ALL src/artifact/fitq2_reader.cpp)
+    target_include_directories(haro_fitq2_host PUBLIC ${HARO_INCLUDE_DIR})
+    target_compile_features(haro_fitq2_host PUBLIC cxx_std_17)
+    target_link_libraries(haro_core PRIVATE haro_fitq2_host)
+    target_sources(haro_core PRIVATE src/core/mih7_ordinary.cpp src/core/fitq2_ordinary.cpp)
+    add_library(haro_mih7_decode OBJECT src/kernels/cuda/mih7.cu)
+    target_include_directories(haro_mih7_decode PRIVATE ${HARO_INCLUDE_DIR})
+    target_compile_features(haro_mih7_decode PRIVATE cuda_std_17)
+    target_sources(haro_kernels PRIVATE $<TARGET_OBJECTS:haro_mih7_decode>)
+    if(HARO_BUILD_TESTS)
+      add_executable(mih7-cuda-check EXCLUDE_FROM_ALL tests/mih7_cuda_check.cpp
+        $<TARGET_OBJECTS:haro_mih7_decode>)
+      target_include_directories(mih7-cuda-check PRIVATE ${HARO_INCLUDE_DIR} ${_haro_gpu_include_directories})
+      target_link_libraries(mih7-cuda-check PRIVATE haro_mih7_host CUDA::cudart)
+    endif()
+    add_library(haro_fitq2_decode OBJECT src/kernels/cuda/fitq2.cu)
+    target_include_directories(haro_fitq2_decode PRIVATE ${HARO_INCLUDE_DIR})
+    target_compile_features(haro_fitq2_decode PRIVATE cuda_std_17)
+    add_library(haro_fitq2_moe OBJECT src/kernels/cuda/fitq2_moe.cu)
+    target_include_directories(haro_fitq2_moe PRIVATE ${HARO_INCLUDE_DIR})
+    target_compile_features(haro_fitq2_moe PRIVATE cuda_std_17)
+    target_sources(haro_kernels PRIVATE $<TARGET_OBJECTS:haro_fitq2_decode> $<TARGET_OBJECTS:haro_fitq2_moe>)
+    if(HARO_BUILD_TESTS)
+      add_executable(fitq2-host-test EXCLUDE_FROM_ALL tests/fitq2_host.cpp)
+      target_include_directories(fitq2-host-test PRIVATE ${HARO_INCLUDE_DIR})
+      target_link_libraries(fitq2-host-test PRIVATE haro_fitq2_host)
+      add_executable(fitq2-cuda-check EXCLUDE_FROM_ALL tests/fitq2_cuda_check.cpp
+        $<TARGET_OBJECTS:haro_fitq2_decode>)
+      target_include_directories(fitq2-cuda-check PRIVATE ${HARO_INCLUDE_DIR} ${_haro_gpu_include_directories})
+      target_link_libraries(fitq2-cuda-check PRIVATE haro_fitq2_host CUDA::cudart)
+      add_executable(fitq2-moe-check EXCLUDE_FROM_ALL tests/fitq2_moe_check.cpp
+        $<TARGET_OBJECTS:haro_fitq2_decode>
+        $<TARGET_OBJECTS:haro_fitq2_moe>)
+      target_include_directories(fitq2-moe-check PRIVATE ${HARO_INCLUDE_DIR} ${_haro_gpu_include_directories})
+      target_link_libraries(fitq2-moe-check PRIVATE haro_fitq2_host CUDA::cudart)
+    endif()
+    add_library(haro_mih5_decode OBJECT src/kernels/cuda/mih5.cu)
+    target_include_directories(haro_mih5_decode PRIVATE ${HARO_INCLUDE_DIR})
+    target_compile_features(haro_mih5_decode PRIVATE cuda_std_17)
+    target_sources(haro_kernels PRIVATE $<TARGET_OBJECTS:haro_mih5_decode> src/kernels/cuda/wave2.cu)
+    if(HARO_BUILD_TESTS)
+      add_executable(mih5-cuda-check EXCLUDE_FROM_ALL tests/mih5_cuda_check.cpp
+        $<TARGET_OBJECTS:haro_mih5_decode>)
+      target_include_directories(mih5-cuda-check PRIVATE ${HARO_INCLUDE_DIR} ${_haro_gpu_include_directories})
+      target_compile_definitions(mih5-cuda-check PRIVATE HARO_MIH5_CUDA=1)
+      target_link_libraries(mih5-cuda-check PRIVATE haro_mih5_host CUDA::cudart)
+    endif()
+    if(TARGET CUDA::cusolver)
+      add_library(haro_mih5_fit STATIC EXCLUDE_FROM_ALL src/kernels/cuda/mih5_encode.cu)
+      target_compile_features(haro_mih5_fit PRIVATE cuda_std_17)
+      target_link_libraries(haro_mih5_fit PUBLIC haro_mih5_host CUDA::cudart CUDA::cublas CUDA::cusolver)
+      add_executable(mih5-pack EXCLUDE_FROM_ALL src/artifact/mih5_pack.cpp src/artifact/mih5_v3_plan.cpp)
+      target_compile_features(mih5-pack PRIVATE cxx_std_17 cuda_std_17)
+      target_link_libraries(mih5-pack PRIVATE haro_mih5_fit)
+    endif()
+    option(HARO_MIH5_CALIBRATION "Compile optional offline MIH5 router capture" OFF)
+    if(HARO_MIH5_CALIBRATION)
+      target_compile_definitions(haro_prefill PUBLIC HARO_MIH5_CALIBRATION=1)
+      target_sources(haro_prefill PRIVATE src/prefill/mih5_capture.cpp)
+      target_link_libraries(haro_prefill PRIVATE haro_mih5_fit)
+    endif()
+  endif()
   if(HARO_ENABLE_CUDA)
     # v100/gdn-chunk: the chunked Volta GDN prompt recurrence.  The dispatch (src/prefill/kernels.cu) is
     # Volta-only (cc 7.0) and gated on HARO_EXPERIMENTAL_SM60; the path itself stays opt-in (HARO_GDN_CHUNK).
@@ -668,32 +767,34 @@ endif()
   target_include_directories(haro_mih_pack PRIVATE ${_haro_gpu_include_directories})
   target_link_libraries(haro_mih_pack PRIVATE haro_engine haro_kernels haro_kernels_cpu haro_artifact ${_haro_gpu_runtime_target})
 
-  # DFlash2 drafter tools (not built by default: cmake --build <dir> --target dflash2_parity dflash2_gemm_bench dflash2_attn_bench): the drafter against
-  # the torch port on a synthetic case (needs the pack and a case file, tools/dflash2/mk_parity_case.py), and the timing of its Q8 GEMM and attention
-  add_executable(dflash2_parity EXCLUDE_FROM_ALL src/core/dflash2_parity.cpp)
-  target_include_directories(dflash2_parity PRIVATE ${_haro_gpu_include_directories})
-  target_link_libraries(dflash2_parity PRIVATE haro_engine haro_kernels ${_haro_gpu_runtime_target})
-  add_executable(dflash2_q4_parity EXCLUDE_FROM_ALL src/core/dflash2_q4_parity.cpp)
-  target_include_directories(dflash2_q4_parity PRIVATE ${_haro_gpu_include_directories})
-  target_link_libraries(dflash2_q4_parity PRIVATE haro_kernels ${_haro_gpu_runtime_target})
-  add_executable(dflash2_ring_test EXCLUDE_FROM_ALL src/core/dflash2_ring_test.cpp)   # the drafter's ring log and rebuild against an uninterrupted update sequence
-  target_include_directories(dflash2_ring_test PRIVATE ${_haro_gpu_include_directories})
-  target_link_libraries(dflash2_ring_test PRIVATE haro_engine haro_kernels ${_haro_gpu_runtime_target})
-  add_executable(dflash2_gemm_bench EXCLUDE_FROM_ALL src/core/dflash2_gemm_bench.cpp)
-  target_include_directories(dflash2_gemm_bench PRIVATE ${_haro_gpu_include_directories})
-  target_link_libraries(dflash2_gemm_bench PRIVATE haro_kernels ${_haro_gpu_runtime_target})
-  add_executable(dflash2_launch_bench EXCLUDE_FROM_ALL src/core/dflash2_launch_bench.cu)
-  target_include_directories(dflash2_launch_bench PRIVATE ${_haro_gpu_include_directories})
-  target_link_libraries(dflash2_launch_bench PRIVATE ${_haro_gpu_runtime_target})
-  add_executable(dflash2_bw_bench EXCLUDE_FROM_ALL src/core/dflash2_bw_bench.cu)
-  target_include_directories(dflash2_bw_bench PRIVATE ${_haro_gpu_include_directories})
-  target_link_libraries(dflash2_bw_bench PRIVATE ${_haro_gpu_runtime_target})
-  add_executable(dflash2_small_bench EXCLUDE_FROM_ALL src/core/dflash2_small_bench.cpp)
-  target_include_directories(dflash2_small_bench PRIVATE ${_haro_gpu_include_directories})
-  target_link_libraries(dflash2_small_bench PRIVATE haro_kernels ${_haro_gpu_runtime_target})
-  add_executable(dflash2_attn_bench EXCLUDE_FROM_ALL src/core/dflash2_attn_bench.cpp)
-  target_include_directories(dflash2_attn_bench PRIVATE ${_haro_gpu_include_directories})
-  target_link_libraries(dflash2_attn_bench PRIVATE haro_kernels ${_haro_gpu_runtime_target})
+    if(_haro_df2_runtime)
+      # DFlash2 drafter tools (not built by default: cmake --build <dir> --target dflash2_parity dflash2_gemm_bench dflash2_attn_bench): the drafter against
+      # the torch port on a synthetic case (needs the pack and a case file, tools/dflash2/mk_parity_case.py), and the timing of its Q8 GEMM and attention
+      add_executable(dflash2_parity EXCLUDE_FROM_ALL src/core/dflash2_parity.cpp)
+      target_include_directories(dflash2_parity PRIVATE ${_haro_gpu_include_directories})
+      target_link_libraries(dflash2_parity PRIVATE haro_engine haro_kernels ${_haro_gpu_runtime_target})
+      add_executable(dflash2_q4_parity EXCLUDE_FROM_ALL src/core/dflash2_q4_parity.cpp)
+      target_include_directories(dflash2_q4_parity PRIVATE ${_haro_gpu_include_directories})
+      target_link_libraries(dflash2_q4_parity PRIVATE haro_kernels ${_haro_gpu_runtime_target})
+      add_executable(dflash2_ring_test EXCLUDE_FROM_ALL src/core/dflash2_ring_test.cpp)   # the drafter's ring log and rebuild against an uninterrupted update sequence
+      target_include_directories(dflash2_ring_test PRIVATE ${_haro_gpu_include_directories})
+      target_link_libraries(dflash2_ring_test PRIVATE haro_engine haro_kernels ${_haro_gpu_runtime_target})
+      add_executable(dflash2_gemm_bench EXCLUDE_FROM_ALL src/core/dflash2_gemm_bench.cpp)
+      target_include_directories(dflash2_gemm_bench PRIVATE ${_haro_gpu_include_directories})
+      target_link_libraries(dflash2_gemm_bench PRIVATE haro_kernels ${_haro_gpu_runtime_target})
+      add_executable(dflash2_launch_bench EXCLUDE_FROM_ALL src/core/dflash2_launch_bench.cu)
+      target_include_directories(dflash2_launch_bench PRIVATE ${_haro_gpu_include_directories})
+      target_link_libraries(dflash2_launch_bench PRIVATE ${_haro_gpu_runtime_target})
+      add_executable(dflash2_bw_bench EXCLUDE_FROM_ALL src/core/dflash2_bw_bench.cu)
+      target_include_directories(dflash2_bw_bench PRIVATE ${_haro_gpu_include_directories})
+      target_link_libraries(dflash2_bw_bench PRIVATE ${_haro_gpu_runtime_target})
+      add_executable(dflash2_small_bench EXCLUDE_FROM_ALL src/core/dflash2_small_bench.cpp)
+      target_include_directories(dflash2_small_bench PRIVATE ${_haro_gpu_include_directories})
+      target_link_libraries(dflash2_small_bench PRIVATE haro_kernels ${_haro_gpu_runtime_target})
+      add_executable(dflash2_attn_bench EXCLUDE_FROM_ALL src/core/dflash2_attn_bench.cpp)
+      target_include_directories(dflash2_attn_bench PRIVATE ${_haro_gpu_include_directories})
+      target_link_libraries(dflash2_attn_bench PRIVATE haro_kernels ${_haro_gpu_runtime_target})
+    endif()
 
   add_executable(haro src/program/generate.cpp)
   if(MSVC)

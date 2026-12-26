@@ -2,6 +2,7 @@
 // include/haro/core/haro_vxdf.hpp - Clean-room native VXDF v5 (Vortex-D v0.5 / Eolo-v0.5) C++ CUDA loader & T_OPT T=8 tree verifier.
 // Matches vortexd_v5_vxdf.py verbatim (256B header, 128B entries, 82 mixed FP32/Q8_0/Q6_0/Q4_0 tensors, 0B shared lm_head).
 
+#include "haro/core/tree_layout.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -101,33 +102,36 @@ enum class TreeMode : int {
 
 enum class NodeOrigin : uint8_t {
     Anchor  = 0,
-    VortexD = 1,
+    NeuralDraft = 1,
     CopyPtr = 2,
     Engram  = 3,
+    SelfSkip = 4,
+    Lookahead = 5,
 };
 
 struct VxdfTreeSpec {
-    int n_nodes = 1;                             // 1..16
-    int spine_len = 1;                           // 1..16 (nodes 0..spine_len-1 form the main chain)
-    int32_t token_id[kToptMaxNodes] = {};        // node 0 = anchor, 1..spine_len-1 = spine, spine_len..n_nodes-1 = leaves
-    int8_t parent[kToptMaxNodes] = {};           // parent[0] = -1, parent[t] = t-1 (spine), parent[leaf] in [0..spine_len-2]
-    uint8_t depth[kToptMaxNodes] = {};           // depth[0] = 0, depth[t] = depth[parent[t]] + 1
-    uint16_t ancestor_mask[kToptMaxNodes] = {};  // bit j set iff j is ancestor of i or j == i
-    float cum_prob[kToptMaxNodes] = {};          // estimated path probability from root
-    NodeOrigin origin[kToptMaxNodes] = {};       // origin of each node (Anchor / VortexD / CopyPtr / Engram)
-    int32_t engram_bucket[kToptMaxNodes] = {};   // >=0 if origin==Engram (for online anti-loop cooldown feedback)
+    int n_nodes = 1;                             // 1..48
+    int spine_len = 1;                           // 1..48 (nodes 0..spine_len-1 form the main chain)
+    int32_t token_id[haro::tree::wave] = {};        // node 0 = anchor, 1..spine_len-1 = spine, spine_len..n_nodes-1 = leaves
+    int8_t parent[haro::tree::wave] = {};           // parent[0] = -1, parent[t] = t-1 (spine), parent[branch] < branch
+    uint8_t depth[haro::tree::wave] = {};           // depth[0] = 0, depth[t] = depth[parent[t]] + 1
+    uint64_t ancestor_mask[haro::tree::wave] = {};  // bit j set iff j is ancestor of i or j == i
+    float cum_prob[haro::tree::wave] = {};          // estimated path probability from root
+    NodeOrigin origin[haro::tree::wave] = {};       // origin of each node (Anchor / NeuralDraft / CopyPtr / Engram)
+    int32_t engram_bucket[haro::tree::wave] = {};   // >=0 if origin==Engram (for online anti-loop cooldown feedback)
+    bool continuing=false;
     bool has_branches() const noexcept { return n_nodes > spine_len; }
 };
 
 struct ToptVerifyResult {
-    int n_accepted = 0;                          // draft tokens accepted (0..15)
+    int n_accepted = 0;                          // draft tokens accepted (0..31)
     int n_emitted = 0;                           // n_accepted + 1 (includes bonus token)
     int spine_keep = 1;                          // number of spine nodes in accepted path (1..spine_len)
     int accepted_leaf = -1;                      // >= spine_len if a branch leaf was accepted, else -1
     int copy_accepted = 0;                       // accepted draft tokens originating from M2 CopyPtr
     int engram_accepted = 0;                     // accepted draft tokens originating from M1 Engram
-    int32_t tokens[kToptMaxNodes + 1] = {};      // exact greedy tokens [0..n_emitted-1]
-    int8_t path_nodes[kToptMaxNodes] = {};       // accepted tree node indices starting at 0
+    int32_t tokens[haro::tree::wave + 1] = {};      // exact greedy tokens [0..n_emitted-1]
+    int8_t path_nodes[haro::tree::wave] = {};       // accepted tree node indices starting at 0
 };
 
 /// Build a Mode L, Mode T1, or Mode T_OPT T=8 spine-plus-leaves tree from Vortex-D v0.5's 7-slot

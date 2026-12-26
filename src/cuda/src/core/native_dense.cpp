@@ -467,6 +467,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     err = "native dense: tensor absent from canonical table: " + tensor.name; return false;
                 }
                 auto& ref = found->second;
+                if (ref.ordinary7 || ref.fitq2_proj) continue;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
                 if (bf16_as_q8_0(tensor, ref)) {   // #4741: a BF16 projection of the pack, served as Q8_0
                     const uint64_t n = (uint64_t) ref.ne0 * (uint64_t) ref.ne1;
@@ -599,7 +600,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         continue;
                     }
                     auto found = table.table_.find(tensor.name);
-                    if (found == table.table_.end() || found->second.hc_q8 != nullptr) continue;
+                    if (found == table.table_.end() || found->second.ordinary7 || found->second.fitq2_proj || found->second.hc_q8 != nullptr) continue;
                     auto& ref = found->second;
                     if (tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1 || ref.ne0 % 32 != 0) {
                         err = "native dense (HARO_HC_Q8): incompatible matrix " + tensor.name; return false;
@@ -627,7 +628,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             // inject rows stay bf16 (82 KB), the final mixer stays bf16 (it runs once a window).
             uint64_t made = 0;
             for (auto& [name, ref] : table.table_) {
-                if (ref.hc_q8 != nullptr || name.rfind("blk.", 0) != 0 || !in_range(name) ||
+                if (ref.ordinary7 || ref.fitq2_proj || ref.hc_q8 != nullptr || name.rfind("blk.", 0) != 0 || !in_range(name) ||
                     !hc_q8_name(name) || !(name.ends_with("_down.weight") || name.ends_with("_up.weight"))) continue;
                 const bool skipped = ref.data == nullptr;
                 if (skipped && ref.resident) continue;
@@ -675,6 +676,14 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         err = "native dense (HARO_HC_Q8): scratch event"; return false;
                     }
             }
+        }
+        if (pending.empty() && table.find("blk.0.attn_qkv.weight") &&
+            (table.find("blk.0.attn_qkv.weight")->ordinary7 || table.find("blk.0.attn_qkv.weight")->fitq2_proj)) {
+            for(const auto& [name,w]:table.all())if(name.rfind("blk.",0)==0 && !w.data && !w.ordinary7 && !w.fitq2_proj && !w.hc_q8){
+                err="native dense: missing external projection "+name;return false;
+            }
+            bytes_=hc_q8_bytes;
+            return true;
         }
         if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
         void* allocation = nullptr;

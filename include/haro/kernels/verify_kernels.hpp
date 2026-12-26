@@ -37,10 +37,13 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin = 0, bool commit = false);
 
 /// Independent slot histories and their contiguous rows in one convolution launch.
+// Legacy capture passes at most one strip by value. Larger flights use
+// w2::Slot on the device. Check before writing each host descriptor.
+inline constexpr int kGdnStrip = kVerifyMaxT < 32 ? kVerifyMaxT : 32;
 struct GdnConvGroups {
-    float* conv[kVerifyMaxT] = {};
-    int first[kVerifyMaxT] = {};
-    int ntok[kVerifyMaxT] = {};
+    float* conv[kGdnStrip] = {};
+    int first[kGdnStrip] = {};
+    int ntok[kGdnStrip] = {};
     int n = 0;
 };
 static_assert(sizeof(GdnConvGroups) <= 2048, "sm_86 4KB kernel param limit");
@@ -59,15 +62,26 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
 /// (T, value_dim)).  With `n_keep == nullptr` the state is read and NOT written (verify); otherwise the first
 /// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.
-/// Batch windows: up to 8 slot groups in one launch - group i is rows [first[i], first[i] + ntok[i]) of the
+/// Batch windows: up to kGdnStrip slot groups in one launch - group i is rows [first[i], first[i] + ntok[i]) of the
 /// window's buffers, recurring over its own slot's state[i] (and committing keep[i] tokens when keep is given).
 struct GdnGroups {
-    float* state[32] = {};
-    const int32_t* keep[32] = {};
-    int first[32] = {};
-    int ntok[32] = {};
+    float* state[kGdnStrip] = {};
+    const int32_t* keep[kGdnStrip] = {};
+    int first[kGdnStrip] = {};
+    int ntok[kGdnStrip] = {};
     int n = 0;
 };
+static_assert(sizeof(GdnGroups) + 256 <= 4096 && sizeof(GdnConvGroups) + 256 <= 4096);
+// Entries describe disjoint physical runs, one per slot. After the flight fence,
+// *keep selects the accepted prefix. No scratch y or norm output is needed.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr int gdn_prefix_source(int keep,int tap) { return keep+tap-3; } // negative = old history
+
+void gdn_commit_groups(const GdnGroups& groups,const float* qkv,int channels,
+                       uint64_t conv_offset,const float* h,const float* gate,const float* beta,
+                       int h_k,int h_v,void* stream);
 /// gdn_step_norm_multi over several slots' groups at once (the generic kernel, grid.y = group; per group the
 /// same arithmetic as one call each: bit-identical).  `commit`: every group keeps *keep[i] tokens, no outputs used.
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
@@ -295,13 +309,13 @@ void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t i
                       void* stream);
 
 // ---- Vortex-D Spine-Plus-Leaves T<=16 Tree Verification Kernels ----
-// tree_meta[0..15] = parent[t] (-1 for root, t-1 for spine, 0..spine_len-2 for leaves),
-// tree_meta[16] = spine_len, tree_meta[17] = pos0, tree_meta[18] = n_tok.
+// tree_meta[0..31] = parent[t] (-1 for root, t-1 for spine, 0..spine_len-2 for leaves),
+// Words 32..34 hold spine length, position and row count. See tree_layout.hpp.
 void gdn_conv_l2_tree(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
                       int qk_heads, float eps, int n_tok, const int32_t* tree_meta, void* stream);
 void gdn_step_norm_tree(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                         const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                        const int32_t* tree_meta, void* stream, void* xq_out = nullptr);
+                        const int32_t* tree_meta, void* stream, void* xq_out = nullptr, float* fork_snapshot = nullptr);
 void qsa_tree_sel_fixup(int32_t* sel, const int32_t* step_in, int32_t* step_out, const int32_t* tree_meta,
                         int n_tok, int cap, int step_stride, int width_idx, void* stream);
 void tree_copy_layer_rows_f32(float* base, int64_t layer_stride, int64_t row_stride,
