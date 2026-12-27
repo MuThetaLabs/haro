@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>404 Page Not Found | MuTheta Lab</title>
+<style>
+  :root {
+    --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", Consolas, ui-monospace, monospace;
+    --bg: oklch(15.53% 0.0042 84.6);
+    --surface: oklch(19.26% 0.0060 84.6);
+    --rule: oklch(28.53% 0.0039 84.6);
+    --rule-hi: oklch(37.59% 0.0072 84.6);
+    --ink: oklch(95.56% 0.0057 84.6);
+    --soft: oklch(81.79% 0.0132 86.8);
+    --muted: oklch(64.50% 0.0114 81.8);
+    --accent: oklch(78.20% 0.1380 73.1);
+  }
+  html { font-variant-numeric: lining-nums tabular-nums; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--ink);
+    font-family: var(--font-sans); line-height: 1.5;
+    min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    padding: 24px; -webkit-font-smoothing: antialiased;
+  }
+  .panel {
+    width: 100%; max-width: 640px; padding: 34px 36px;
+    background: var(--surface); border: 1px solid var(--rule-hi);
+  }
+  .brand-row { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; }
+  .brand-row svg { width: 24px; height: 24px; display: block; flex: 0 0 24px; }
+  .kicker { font-family: var(--font-mono); font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--accent); }
+  h1 { font-size: 32px; letter-spacing: -0.02em; margin-bottom: 10px; }
+  p { color: var(--soft); font-size: 15px; margin-bottom: 22px; }
+  .links { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
+  a {
+    display: block; padding: 10px 14px; border: 1px solid var(--rule-hi);
+    background: var(--bg); color: var(--ink); text-decoration: none;
+    font-family: var(--font-mono); font-size: 12.5px; font-weight: 700; text-align: center;
+  }
+  a:hover { border-color: var(--accent); color: var(--accent); }
+  .meta { margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--rule); font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+  <main class="panel">
+    <div class="brand-row">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" shape-rendering="geometricPrecision" aria-hidden="true">
+        <polygon points="96,48 160,80 160,208 96,176" fill="var(--accent)"/>
+        <line x1="106" y1="128" x2="150" y2="128" stroke="var(--bg)" stroke-width="14"/>
+        <path d="M 32,80 L 96,48 L 160,80 L 224,48 L 224,176 L 160,208 L 96,176 L 32,208 Z" fill="none" stroke="var(--ink)" stroke-width="14" stroke-linejoin="miter"/>
+        <line x1="32" y1="208" x2="32" y2="232" stroke="var(--ink)" stroke-width="14" stroke-linecap="square"/>
+        <line x1="96" y1="48" x2="96" y2="176" stroke="var(--ink)" stroke-width="14"/>
+        <line x1="160" y1="80" x2="160" y2="208" stroke="var(--ink)" stroke-width="14"/>
+      </svg>
+      <span class="kicker">MuTheta Lab · HTTP 404</span>
+    </div>
+    <h1>Page not found</h1>
+    <p>That path does not exist in this static release bundle. Jump to one of the five verified pages below.</p>
+    <nav class="links" aria-label="Site pages">
+      <a href="./index.html">Benchmark Explorer</a>
+      <a href="./tiers.html">VRAM Tier Guide</a>
+      <a href="./blog.html">Engineering Blog</a>
+      <a href="./lean.html">Lean Proofs</a>
+      <a href="./reproduce.html">Reproduce</a>
+    </nav>
+    <div class="meta">Zero-CDN static bundle for Haro Engine &amp; Mih.</div>
+  </main>
+</body>
+</html>

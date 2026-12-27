@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Fitting a 35B MoE and 1M Context on Consumer GPUs | MuTheta Lab</title>
+<meta name="description" content="How Haro Engine and Mih run Qwen4-35B-A3B at 1M context on an 80 W 16 GiB laptop GPU and 4M on a 250 W RTX 3090 with zero hidden env vars." />
+<meta property="og:title" content="Fitting a 35B MoE and 1M Context on Consumer GPUs" />
+<meta property="og:description" content="MIH1 zero-LUT quantization, dense-trunk repack, flat-VRAM Splat-KV, and Lean 4.36.0 falsification checks." />
+<meta property="og:type" content="article" />
+<meta property="og:image" content="./assets/card34_mih1_5step_monotonic_ladder.png" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:site" content="@MuTheta_x" />
+<meta name="twitter:title" content="Fitting a 35B MoE and 1M Context on Consumer GPUs" />
+<meta name="twitter:description" content="Engineering deep dive: 1M context on an 80 W 16 GiB laptop GPU and 4M on a 250 W RTX 3090 with zero hidden env vars." />
+<meta name="twitter:image" content="./assets/card34_mih1_5step_monotonic_ladder.png" />
+<style>
+  :root {
+    --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", Consolas, ui-monospace, monospace;
+    --bg: oklch(15.53% 0.0042 84.6);
+    --surface: oklch(19.26% 0.0060 84.6);
+    --rule: oklch(28.53% 0.0039 84.6);
+    --rule-hi: oklch(37.59% 0.0072 84.6);
+    --ink: oklch(95.56% 0.0057 84.6);
+    --soft: oklch(81.79% 0.0132 86.8);
+    --muted: oklch(64.50% 0.0114 81.8);
+    --accent: oklch(78.20% 0.1380 73.1);
+  }
+  html { font-variant-numeric: lining-nums tabular-nums; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--ink);
+    font-family: var(--font-sans); line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 32px 24px 56px; }
+  .topbar {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
+    padding-bottom: 16px; border-bottom: 1px solid var(--rule-hi); margin-bottom: 24px;
+  }
+  .brand-row { display: flex; align-items: center; gap: 10px; }
+  .brand-row svg { width: 24px; height: 24px; display: block; flex: 0 0 24px; }
+  .kicker { font-family: var(--font-mono); font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--accent); }
+  .nav-links { display: flex; gap: 10px; flex-wrap: wrap; }
+  .nav-link {
+    display: inline-block; padding: 6px 12px; border: 1px solid var(--rule-hi);
+    background: var(--surface); color: var(--ink); text-decoration: none;
+    font-family: var(--font-mono); font-size: 12px; font-weight: 700;
+  }
+  .nav-link:hover, .nav-link.active { border-color: var(--accent); color: var(--accent); }
+
+  header.article-hdr { margin-bottom: 24px; }
+  h1 { font-size: clamp(28px, 4vw, 38px); line-height: 1.15; letter-spacing: -0.02em; margin-bottom: 12px; }
+  .lead { font-size: 17px; color: var(--soft); max-width: 72ch; }
+  h2 {
+    font-size: 22px; line-height: 1.25; margin: 34px 0 12px; padding-bottom: 8px;
+    border-bottom: 1px solid var(--rule-hi); color: var(--ink);
+  }
+  p { margin: 12px 0; color: var(--soft); font-size: 15.5px; }
+  p strong, li strong { color: var(--ink); }
+  ul, ol { margin: 12px 0 12px 24px; color: var(--soft); font-size: 15px; }
+  li { margin: 6px 0; }
+  code { font-family: var(--font-mono); font-size: 0.92em; background: var(--surface); padding: 1px 5px; border: 1px solid var(--rule); color: var(--ink); }
+  pre {
+    margin: 14px 0; padding: 16px; background: var(--surface); border: 1px solid var(--rule-hi);
+    overflow-x: auto; font-family: var(--font-mono); font-size: 13px; line-height: 1.5; color: var(--ink);
+  }
+  pre code { border: 0; padding: 0; background: transparent; }
+
+  .pipe-box { margin: 22px 0; padding: 16px; background: var(--surface); border: 1px solid var(--rule); overflow-x: auto; }
+  .pipe-cap { font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent); margin-bottom: 10px; font-weight: 700; }
+
+  .tbl-wrap { overflow-x: auto; margin: 16px 0; border: 1px solid var(--rule); background: var(--surface); }
+  table { width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: 13px; }
+  th, td { padding: 11px 14px; border-bottom: 1px solid var(--rule); text-align: left; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); background: var(--bg); white-space: nowrap; }
+  td.num, th.num { text-align: right; white-space: nowrap; }
+  td.acc { color: var(--accent); font-weight: 700; }
+  tr:last-child td { border-bottom: 0; }
+
+  figure.card-fig { margin: 18px 0; background: var(--surface); border: 1px solid var(--rule); }
+  figure.card-fig img { display: block; width: 100%; height: auto; border-bottom: 1px solid var(--rule); }
+  figure.card-fig figcaption { padding: 8px 12px; font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+
+  .note-box { margin: 16px 0; padding: 12px 16px; background: var(--surface); border-left: 3px solid var(--accent); font-size: 14px; color: var(--soft); }
+  a { color: var(--accent); text-decoration: none; border-bottom: 1px solid var(--rule-hi); }
+  a:hover { border-color: var(--accent); }
+  .ftr { margin-top: 38px; padding-top: 16px; border-top: 1px solid var(--rule); font-family: var(--font-mono); font-size: 12px; color: var(--muted); line-height: 1.55; }
+  .ftr strong { color: var(--ink); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav class="topbar" aria-label="Site navigation">
+    <div class="brand-row">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" shape-rendering="geometricPrecision" aria-hidden="true">
+        <polygon points="96,48 160,80 160,208 96,176" fill="var(--accent)"/>
+        <line x1="106" y1="128" x2="150" y2="128" stroke="var(--bg)" stroke-width="14"/>
+        <path d="M 32,80 L 96,48 L 160,80 L 224,48 L 224,176 L 160,208 L 96,176 L 32,208 Z" fill="none" stroke="var(--ink)" stroke-width="14" stroke-linejoin="miter"/>
+        <line x1="32" y1="208" x2="32" y2="232" stroke="var(--ink)" stroke-width="14" stroke-linecap="square"/>
+        <line x1="96" y1="48" x2="96" y2="176" stroke="var(--ink)" stroke-width="14"/>
+        <line x1="160" y1="80" x2="160" y2="208" stroke="var(--ink)" stroke-width="14"/>
+      </svg>
+      <span class="kicker">MuTheta Lab (@MuTheta_x)</span>
+    </div>
+    <div class="nav-links">
+      <a class="nav-link" href="./index.html">Benchmark Explorer</a>
+      <a class="nav-link active" href="./blog.html">Engineering Blog</a>
+      <a class="nav-link" href="./tiers.html">VRAM Tier Guide</a>
+      <a class="nav-link" href="./lean.html">Lean Proofs</a>
+      <a class="nav-link" href="./reproduce.html">Reproduce</a>
+      <a class="nav-link" href="https://github.com/MuThetaLabs/haro">GitHub: haro</a>
+      <a class="nav-link" href="https://github.com/MuThetaLabs/mih">GitHub: mih</a>
+    </div>
+  </nav>
+
+  <article>
+    <header class="article-hdr">
+      <h1>Fitting a 35B MoE and 1M Context on Consumer GPUs</h1>
+      <p class="lead">You can serve <code>Qwen4-35B-A3B</code> (35B total parameters, 3B active, native BF16 vision intact) at 1M context on a 16 GiB laptop GPU at 80 W and at 4M context on a single 24 GiB RTX 3090 at 250 W. No hidden environment variables, no multi-GPU rigs, and no context truncation.</p>
+    </header>
+
+    <div class="pipe-box">
+      <div class="pipe-cap">3-Stage Consumer Serving Pipeline (Haro Engine + Mih)</div>
+      <svg viewBox="0 0 920 96" width="920" height="96" role="img" aria-label="Pipeline diagram: Dense Trunk to Split-MoE Hotpin to Flat-VRAM Splat-KV to DFlash2 Verify">
+        <rect x="0" y="14" width="204" height="68" fill="var(--bg)" stroke="var(--rule-hi)" stroke-width="2"/>
+        <text x="102" y="42" text-anchor="middle" fill="var(--accent)" font-family="JetBrains Mono, Consolas, monospace" font-size="11" font-weight="700">STAGE 1</text>
+        <text x="102" y="64" text-anchor="middle" fill="var(--ink)" font-family="Inter, Segoe UI, sans-serif" font-size="14" font-weight="700">Dense Trunk (hybrid_fast)</text>
+
+        <line x1="204" y1="48" x2="232" y2="48" stroke="var(--accent)" stroke-width="2"/>
+        <polygon points="232,42 242,48 232,54" fill="var(--accent)"/>
+
+        <rect x="242" y="14" width="204" height="68" fill="var(--bg)" stroke="var(--accent)" stroke-width="2"/>
+        <text x="344" y="42" text-anchor="middle" fill="var(--accent)" font-family="JetBrains Mono, Consolas, monospace" font-size="11" font-weight="700">STAGE 2</text>
+        <text x="344" y="64" text-anchor="middle" fill="var(--ink)" font-family="Inter, Segoe UI, sans-serif" font-size="14" font-weight="700">Split-MoE (MIH1 kv=6)</text>
+
+        <line x1="446" y1="48" x2="474" y2="48" stroke="var(--accent)" stroke-width="2"/>
+        <polygon points="474,42 484,48 474,54" fill="var(--accent)"/>
+
+        <rect x="484" y="14" width="204" height="68" fill="var(--bg)" stroke="var(--rule-hi)" stroke-width="2"/>
+        <text x="586" y="42" text-anchor="middle" fill="var(--accent)" font-family="JetBrains Mono, Consolas, monospace" font-size="11" font-weight="700">STAGE 3</text>
+        <text x="586" y="64" text-anchor="middle" fill="var(--ink)" font-family="Inter, Segoe UI, sans-serif" font-size="14" font-weight="700">Flat-VRAM Splat-KV</text>
+
+        <line x1="688" y1="48" x2="716" y2="48" stroke="var(--soft)" stroke-width="2"/>
+        <polygon points="716,42 726,48 716,54" fill="var(--soft)"/>
+
+        <rect x="726" y="14" width="194" height="68" fill="var(--bg)" stroke="var(--rule-hi)" stroke-width="2"/>
+        <text x="823" y="42" text-anchor="middle" fill="var(--soft)" font-family="JetBrains Mono, Consolas, monospace" font-size="11" font-weight="700">VERIFY</text>
+        <text x="823" y="64" text-anchor="middle" fill="var(--ink)" font-family="Inter, Segoe UI, sans-serif" font-size="14" font-weight="700">DFlash2 (131K max out)</text>
+      </svg>
+    </div>
+
+    <h2>1. Why 35B MoE plus 1M context breaks consumer GPUs</h2>
+    <p>A sparse mixture-of-experts model looks small at decode time because each token activates only 3B parameters. At residency time, the GPU still pays for all 35B parameters plus runtime buffers. Three walls hit consumer cards at once:</p>
+    <ol>
+      <li><strong>Weight footprint:</strong> A standard 4-bit pack of 35B weights needs about 17.5 GB before the OS, KV cache, drafter, or vision encoder. On a 16 GiB laptop GPU or a stock 16 GB Mac Mini M4, raw 4-bit overflows by 320.1 MB before you allocate a single token of context.</li>
+      <li><strong>KV cache growth:</strong> Full BF16 KV for 1M tokens requires about 20 GiB on its own. Even a 24 GiB RTX 3090 runs out of VRAM before prefill finishes.</li>
+      <li><strong>Host-memory traps:</strong> On Windows graphics memory managers and unified-memory Apple Silicon, pushing memory past physical limits triggers silent paging or OS swap-outs. Decode throughput collapses, and latency spikes break multi-turn coding agents.</li>
+    </ol>
+
+    <h2>2. MIH1 zero-LUT trellis quantization at a fixed 11.72 GiB</h2>
+    <p>To fit routed experts with room left for context and vision, we use the <code>MIH1</code> zero-LUT codec (<code>kv=6</code>, 12,582,915,072 B or 11.72 GiB for all 40 layers and 10,240 routed experts). Across five consecutive steps, we kept the container byte-identical (+0 B) and measured every checkpoint against the same BF16 teacher on 72,743 tokens across 10 domains (<code>QuantMark fast70</code>):</p>
+
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr><th>Checkpoint (12,582,915,072 B fixed)</th><th class="num">Macro-KL</th><th class="num">Step Delta</th><th class="num">fast70 Fid.</th><th>Notes</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Step 2 (Calib ESS)</td><td class="num">0.091623</td><td class="num">baseline</td><td class="num">91.2449%</td><td>Stage-1 sweep</td></tr>
+          <tr><td>Step 3 (E3 Guard)</td><td class="num">0.088490</td><td class="num">-3.42%</td><td class="num">91.5312%</td><td>Stage-1 sweep</td></tr>
+          <tr><td>Step 4 (GSQ ncand3)</td><td class="num">0.086027</td><td class="num">-2.78%</td><td class="num">91.7570%</td><td>Stage-1 sweep</td></tr>
+          <tr><td>Step 5 (Kron2s Down, v1.0.0)</td><td class="num">0.085095</td><td class="num">-1.08%</td><td class="num">91.8425%</td><td>Live Pro-24GB (93.51% QuantMark v1.0)</td></tr>
+          <tr><td><strong>Damped-TAP Cavity (40 layers)</strong></td><td class="num acc">0.083548</td><td class="num acc">-1.82%</td><td class="num acc">91.9847%</td><td>-8.81% cum. KL; 2,135,334 TAP wins</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <figure class="card-fig">
+      <img src="./assets/card34_mih1_5step_monotonic_ladder.png" alt="Card 34: 5-step monotonic MIH1 quantization ladder at +0 bytes" loading="lazy" decoding="async" />
+      <figcaption>Card 34: 5-step monotonic MIH1 KL ladder at exact 12,582,915,072 B (+0 B). Step 5 Stage-2 verified; Damped-TAP Stage-2 eval queued.</figcaption>
+    </figure>
+
+    <ul>
+      <li><strong>QuantMark v1.0 (70/70):</strong> 93.51% (KL 0.06715) vs FITQ 2.0 92.24% (13.34 GiB).</li>
+      <li><strong>GPQA Diamond (198):</strong> 168/198 (84.85%) at 330.1 tok/s with DFlash2 (250 W RTX 3090).</li>
+      <li><strong>AIME 2024+2025 (60):</strong> 53/60 (88.3%) at 352.0 tok/s (250 W RTX 3090), 52/60 (86.67%) at 147.1 tok/s (Q8_0 baseline, 16 GiB 80 W Laptop RTX 4090), and <strong>54/60 (90.0%) new ATH</strong> (27/30 + 27/30, +2 vs Q8_0, 154.99 tok/s sustained / 177.76 mean, 82.2% expert residency, 0 env vars, 0 breaches, 0 B leak, text-only pass) with <code>hybrid_fast</code> + Step 5.</li>
+      <li><strong>Native BF16 Vision (250 W RTX 3090):</strong> MMMU 70.2% (632/900) and OCRBench v1 872/1,000 with zero recaptures.</li>
+    </ul>
+
+    <h2>3. Dense-trunk VRAM anatomy and Split-MoE (8, 12, and 16 GiB)</h2>
+    <p>On CUDA, the stock <code>Q8_0</code> dense trunk (901 tensors) occupies 2,967.56 MiB of VRAM. A 59.3 s local repack (<code>hybrid_fast</code>) shrinks attention and embedding tensors while keeping fused GDN and hyper-connection layers in <code>Q8_0</code>, freeing 647.42 MiB for +561 to +562 additional resident experts with zero rebuilds, zero env vars, zero power-cap breaches, and zero VRAM leaks.</p>
+
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr><th>Laptop RTX 4090 (80 W)</th><th class="num">Q8_0 Ref</th><th class="num">hybrid_fast</th><th class="num">Delta</th><th class="num">Resident</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>8 GiB, 64K</td><td class="num">56.43</td><td class="num acc">69.96</td><td class="num acc">+24.0%</td><td class="num">2,220</td></tr>
+          <tr><td>8 GiB, 128K</td><td class="num">41.66</td><td class="num acc">48.61</td><td class="num acc">+16.7%</td><td class="num">1,554</td></tr>
+          <tr><td>12 GiB, 64K</td><td class="num">93.68</td><td class="num acc">109.00</td><td class="num acc">+16.4%</td><td class="num">5,108</td></tr>
+          <tr><td>12 GiB, 512K</td><td class="num">73.21</td><td class="num acc">76.24</td><td class="num acc">+4.1%</td><td class="num">5,047</td></tr>
+          <tr><td>16 GiB, 64K</td><td class="num">129.50</td><td class="num acc">136.04</td><td class="num acc">+5.1%</td><td class="num">8,433</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <figure class="card-fig">
+      <img src="./assets/card27_8gb_12gb_split_moe_ladder.png" alt="Card 27: Split-MoE AVX2 offload ladder on 8, 12, and 16 GiB 80 W laptop" loading="lazy" decoding="async" />
+      <figcaption>Card 27: Split-MoE AVX2 offload ladder on 8, 12, and 16 GiB 80 W Laptop RTX 4090.</figcaption>
+    </figure>
+
+    <figure class="card-fig">
+      <img src="./assets/card29_dense_trunk_vram_anatomy.png" alt="Card 29: CUDA Q8_0 dense-trunk anatomy and hybrid_fast A/B" loading="lazy" decoding="async" />
+      <figcaption>Card 29: CUDA Q8_0 dense-trunk anatomy (-647.42 MiB, +561..+562 resident experts, 8 GiB coding/agent/math quality parity tie).</figcaption>
+    </figure>
+
+    <p>On the 8 GiB coding, multi-turn agent, and math quality gate, <code>hybrid_fast</code> tied the <code>Q8_0</code> reference outright while lifting overall agent throughput +20.7% (50.28 to 60.67 tok/s) and server decode +13.0% (59.73 to 67.50 tok/s). Native BF16 vision passed in the paired speed A/B run.</p>
+
+    <h2>4. Flat-VRAM Splat-KV from 64K to 1M and 4M</h2>
+    <p><code>Splat-KV</code> pairs a small hot GPU window with quantized cold summary pages so GPU VRAM stays flat across context lengths:</p>
+    <ul>
+      <li><strong>24 GiB RTX 3090 (250 W cap, 0 env vars):</strong> 339.6 tok/s at 64K, 261.5 at 256K, 202.3 at 1M, and <strong>174.8 tok/s at 4M</strong> with VRAM flat at 20.13 GiB.</li>
+      <li><strong>16 GiB Laptop RTX 4090 (80 W cap):</strong> 256K stacked (<code>hybrid_fast + v2_i4 + topk=16</code>) reached <strong>136.37 tok/s</strong> (1,964.8 tok/s prefill, BF16 vision passed with <code>f16_downconv=0</code>, 0 breaches, 0 leak). At 1M (960K), default <code>topk=32</code> runs 93.2 tok/s and opt-in <code>topk=16 + quad</code> on <code>Q8_0</code> reached <strong>105.16 tok/s</strong>. The clean <code>hybrid_fast</code> retry improved verify step time (24.59 to 22.68 ms), prefill (1,621.7 tok/s), and hotpin misses (-33.9%, 98.94% hit rate), reading 95.10 tok/s due to DFlash2 draft acceptance variance across different passkey strings (43.96% vs 53.88%).</li>
+      <li><strong>Stock 16 GB Mac Mini M4 (Apple Metal):</strong> 35.29 tok/s at 0K, <strong>32.17 tok/s at 64K (zero-env auto K*=3 ATH, 3/3 recall)</strong>, <strong>33.51 tok/s at 256K (zero-env auto K*=3 ATH, +13.98% vs 29.40, 11.68 GiB, 3/3 recall)</strong>, <strong>29.37 tok/s at 512K (zero-env auto K*=3 ATH, +4.59% vs 28.08, 492,236 tok @ 244.81 pf, 10.82 GiB Metal peak, 3/3 recall; prior naive 64,512-slot 512K hit 12.78 GB Metal OOM, confirming Lean Gate #108)</strong>, and <strong>31.08 tok/s at 1M context (1,048,576 ctx, K*=3 ATH, +3.77% vs 29.95 prior, 10.89 GiB Metal peak, 3/3 recall)</strong> with zero OS swap-outs and native BF16 vision loaded.</li>
+    </ul>
+
+    <figure class="card-fig">
+      <img src="./assets/card23_splatkv_1m_4m_ladder.png" alt="Card 23: Splat-KV 1M to 4M decode ladder" loading="lazy" decoding="async" />
+      <figcaption>Card 23: Splat-KV 1M to 4M decode ladder on RTX 3090 (250 W) and Laptop RTX 4090 (80 W).</figcaption>
+    </figure>
+
+    <p>On the paired 64K 13-task RULER sweep (52 prompts, 96 GB RTX PRO 6000 Blackwell, <strong>Qwen3-8B</strong>), Two-Tier <code>Splat-KV</code> scored <strong>96.15%</strong> using 500.8 MiB of GPU KV (18.40x smaller than full BF16 at 93.85% and 9,216 MiB). On live silicon <strong>Qwen4-35B-A3B</strong> (single 250.00 W RTX 3090, <code>MIH1 kv=6</code> + <code>Splat-KV topk=32</code>, 0 env vars, 156/156 rows, 0 B VRAM leak, AUDIT_PASS), 13-task NVIDIA RULER-13 reached <strong>89.81% at 64K</strong> (41/52 exact, Wilson [78.67, 95.46]), <strong>90.00% at 128K</strong> (42/52, [78.91, 95.58]), and <strong>95.00% at 256K</strong> (46/52, [85.40, 98.41], 9/13 tasks at 100%; n=4/task, Vision, coding-agent, and long-adversarial evals not run, no matched 24 GiB BF16 RULER reference).</p>
+
+    <h2>5. Lean-first engineering: proving walls before compiling CUDA</h2>
+    <p>Before writing a kernel or renting cloud GPUs, we encode bandwidth, routing, and numerical bounds in standalone <code>Lean 4.36.0</code> proofs on CPU with deterministic Python oracles. Our public ledger now spans <strong>146 <code>Lean 4.36.0</code> gates and 7,611 proven theorems</strong> (0 <code>sorry</code>, 0 custom axioms: 35 killed pre-GPU, 23 promoted to silicon, 88 conditional).</p>
+
+    <figure class="card-fig">
+      <img src="./assets/card30_lean_first_engineering.png" alt="Card 30: Lean 4.36.0 + CPU oracle + GPU silicon gate" loading="lazy" decoding="async" />
+      <figcaption>Card 30: Lean 4.36.0 falsification + deterministic CPU oracle + GPU silicon gate (5 public outcomes).</figcaption>
+    </figure>
+
+    <ol>
+      <li><strong>M4 120 GB/s MoE speculative decoding roofline (24/24 Lean theorems, 0 sorry):</strong> Verifying K=8 tokens (B=9) hits 63.63 unique experts/layer, inflating routed kv4 traffic 8.0x (0.267 to 2.127 GB/step). Analytical bound points to K=2 to 3; live sweep queued.</li>
+      <li><strong>560B MoE 3-tier NVMe bounds (6/6 Lean theorems, 23,814 grid rows, live = 0):</strong> Under 64 GiB RAM, 1x RTX 3090 (2.5 GB/s NVMe) needs Zipf s &gt;= 1.000 for 10 tok/s and fails 25 tok/s; 128 GiB RAM removes cold misses at kv4.</li>
+      <li><strong>Joint runtime feedback controller (9/9 Lean theorems, 0 sorry):</strong> Across 144 bounded comparisons, 0/144 cleared a 3% gain over static per-tier profiles, and 1-step lag induced a period-12 limit cycle. Static auto-tier tables stay.</li>
+    </ol>
+
+    <figure class="card-fig">
+      <img src="./assets/card33_m4_120gbs_moe_spec_roofline.png" alt="Card 33: M4 120 GB/s MoE speculative decoding roofline" loading="lazy" decoding="async" />
+      <figcaption>Card 33: Lean 4.36.0 analytical bound for 120 GB/s M4 MoE speculative decoding (live K-sweep queued).</figcaption>
+    </figure>
+
+    <figure class="card-fig">
+      <img src="./assets/card31_560b_3tier_nvme_bounds.png" alt="Card 31: 560B MoE 3-tier NVMe analytical bounds" loading="lazy" decoding="async" />
+      <figcaption>Card 31: Lean 4.36.0 analytical 560B MoE 3-tier NVMe bounds (live = 0).</figcaption>
+    </figure>
+
+    <h2>6. Reproduction and open credits</h2>
+    <p>Run <code>haro v1.0.0</code> with zero environment variables. Full CLI binary name and automatic context-scaling flags are documented in the <a href="https://github.com/MuThetaLabs/haro">MuThetaLabs/haro</a> README:</p>
+    <pre><code>haro \
+  --model /path/to/qwen4_trunk.gguf \
+  --mih /path/to/qwen4_mih1_tier.mih \
+  --vision /path/to/mmproj-bf16.bin \
+  --draft-vxdf /path/to/qwen4_dflash2_5l.vxdf \
+  --ctx-size 1048576 \
+  --host 127.0.0.1 \
+  --port 8080</code></pre>
+
+    <div class="note-box">
+      <strong>Credits:</strong> <strong>DFlash2</strong> (speculative drafter weights), <strong>FITQ 2.0</strong> (Apache-2.0, Morrowmake, upstream quantization reference), <strong>Haro Engine</strong> (CUDA/Metal runtime, Split-MoE AVX2, Splat-KV, verification kernels), and <strong>Mih</strong> (MIH1 zero-LUT codec). Weights: <a href="https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/1">HF PR #1 (Pro-24GB)</a> | <a href="https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/2">HF PR #2 (Balanced-16GB, 9.84 GiB)</a>.
+    </div>
+
+    <h2>Limits</h2>
+    <ul>
+      <li><strong>Pending Stage-2 evaluations:</strong> Damped-TAP (full40) Stage-2 public eval and vision check, remains pending (live Qwen4-35B-A3B RULER-13 is now complete: 89.81% / 90.00% / 95.00% across 64K/128K/256K, 156/156 rows, 0 B leak; no matched 24 GiB BF16 ref). (Step 5 LiveCodeBench-v6 finished at <strong>119/175, 68.00%</strong>, +9 vs prior kv6_ldlq, 41/80 Hard [+14], 362.75 tok/s; laptop <code>hybrid_fast</code> + Step 5 AIME-60 finished at <strong>54/60, 90.0% ATH</strong>; both text-only passes.)</li>
+      <li><strong>In-progress tiers:</strong> Balanced-16GB (kv=5, Damped-TAP, 10,569,649,152 B / 9.84 GiB) is open at <a href="https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/2">HF PR #2</a> (fast70 KL 0.13628612, 87.2593% fid; Stage-2 pending); Lite-8GB (kv=4, Damped-TAP, 8,556,383,232 B / 7.97 GiB) is open at <a href="https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/3">HF PR #3</a> (refs/pr/3 verified, fast70 KL 0.22504654, 79.8479% fid; Stage-2 pending); Ultra-24GB (kv=8) is packing on Blackwell.</li>
+      <li><strong>Mac Mini M4 pending items:</strong> Matching public quality evals, the live K={2,3,4,6,8} sweep, and an MLX baseline remain queued.</li>
+      <li><strong>Scope &amp; date-flagged sets:</strong> 96.15% RULER ran on Qwen3-8B; MATH-500 (2021) and AIME 2024 carry contamination risk and are shown for comparability only.</li>
+    </ul>
+  </article>
+
+  <footer class="ftr">
+    <div><strong>Disclosure:</strong> Custom Apache-2.0 runtime (<a href="https://github.com/MuThetaLabs/haro">MuThetaLabs/haro</a> | <a href="https://github.com/MuThetaLabs/mih">MuThetaLabs/mih</a>). Enforced power caps (80 W laptop, 250 W RTX 3090); zero OS swap-outs on Mac Mini M4; 131,072 max output tokens.</div>
+    <div><strong>Navigation:</strong> <a href="./index.html">Open Interactive Benchmark Explorer &amp; 39-Card Gallery</a> | <a href="./lean.html">Lean Proofs (146 Gates / 7,611 Theorems)</a></div>
+  </footer>
+</div>
+</body>
+</html>

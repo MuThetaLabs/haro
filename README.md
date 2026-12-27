@@ -22,6 +22,60 @@
 
 ---
 
+<!-- v1.1.0-highlights:begin -->
+## What's New in v1.1.0
+
+All measurements below run under enforced hardware power caps (`250.00 W` Home VM RTX 3090, `80.000 W` Laptop RTX 4090, `0` OS swap-outs on `16 GB` Mac Mini M4) with `max_tokens=131,072` (`128K` output ceiling) and native `BF16` vision encoders/projectors preserved.
+
+- **`hybrid_fast` Dense-Trunk Repack (`8/12/16 GiB`, Zero Env Vars):** A `59.3 s` local repack frees `647.42 MiB` of VRAM (`+561` to `+562` extra resident `MIH1 kv=6` experts) with zero thermal breaches and zero VRAM leak.
+  - **`8 GiB 64K`:** `56.43 -> 69.96 tok/s` (`+24.0%`, `2,220` resident experts)
+  - **`8 GiB 128K`:** `41.66 -> 48.61 tok/s` (`+16.7%`, `1,554` resident experts, long-range recall intact)
+  - **`12 GiB 64K`:** `93.68 -> 109.00 tok/s` (`+16.4%`, `5,108` resident experts)
+  - **`12 GiB 512K`:** `73.21 -> 76.24 tok/s` (`+4.1%`, `5,047` resident experts, long-range recall intact)
+  - **`16 GiB 64K`:** `129.50 -> 136.04 tok/s` (`+5.1%`, `8,433` resident experts)
+- **Coding, Agent & Math Quality Tie (`8 GiB`, `80.000 W`):** `hybrid_fast` matches the `Q8_0` reference across the coding, multi-turn agent, and math evaluation set (zero timeouts, zero breaches, zero VRAM leak) while raising overall agent throughput `+20.7%` (`50.28 -> 60.67 tok/s`) and server throughput `+13.0%` (`59.73 -> 67.50 tok/s`). Native `BF16` vision passed all checks in the paired `80 W` speed run.
+- **Stacked `256K` Combo (`136.37 tok/s`, `80.000 W` Laptop RTX 4090):** Combining `hybrid_fast` with `v2_i4` and opt-in `topk=16` (`HARO_SPLAT_ROUTER_TOPK_PAGES=16`, zero other Haro env vars) reaches **`136.37 tok/s`** loop-free decode (`18.773 s` span, `1,964.8 tok/s` prefill in `122.14 s`, `15,877.0 MiB` peak VRAM, `0` breaches, `0` VRAM leak), beating paired `Q8_0 topk=16` (`130.15 tok/s`) by `+6.22 tok/s` with twin-turn long-range retrieval and native `BF16` vision passing (`f16_downconv=0`).
+- **Forensic `1M` (`960K`) Stacked Hardware Win (`80.000 W` Laptop RTX 4090):** On the clean `1M` stacked retry (`--cnd-mirror-gib 0`, twin-turn recall and native `BF16` vision passed, `0` breaches, `0` VRAM leak), every hardware metric improved over `Q8_0`: verify step time dropped **`24.59 -> 22.68 ms/step` (`-7.8%`)**, cold prefill rose **`1,513.2 -> 1,621.7 tok/s` (`+7.2%`, `-42.4 s`)**, and hotpin misses fell **`-33.9%`** (`98.94%` hit rate, `8,258/10,240` resident). The recorded `1M` decode high remains `105.16 tok/s` (`Q8_0` opt-in `topk=16 + quadrupole`); the retry decoded at `95.10 tok/s` due to `DFlash2` draft acceptance variance (`43.96%` vs `53.88%` across different passkey strings), not paging.
+- **Zero Hidden Env Vars by Default:** Release binaries enable proven per-tier defaults automatically from the chosen `.mih` pack and available VRAM. Only opt-in experimental flags require overrides.
+
+---
+
+## Updated Verified Benchmark Table (`Qwen4-35B-A3B`)
+
+All rows use enforced power caps, `max_tokens=131,072`, native `BF16` vision preserved, and open credit to `DFlash2` (drafter weights), `FITQ 2.0 (Apache-2.0, Morrowmake)` (upstream quant reference), `Haro Engine`, and `Mih`.
+
+| Hardware & Enforced Cap | Configuration | Speed & Long-Context Receipts | Public Quality Benchmarks |
+| :--- | :--- | :--- | :--- |
+| **RTX 3090 24 GB (250.00 W cap)** | `Mih` (`11.72 GiB` `MIH1 kv=6`, zero env vars) + `DFlash2` | `64K = 339.6 tok/s`, `256K = 261.5 tok/s`, `1M = 202.3 tok/s`, `4M = 174.8 tok/s` (`20.13 GiB` VRAM flat); `64K x 8` lockstep = `526.7 agg tok/s` (`65.8/str`) | `QuantMark v1.0 = 93.51%` (`KL 0.06715`, vs `FITQ 2.0` `92.24%` @ `13.34 GiB`); `GPQA Diamond = 168/198 (84.85%)` @ `330.1 tok/s`; `AIME 2024+2025 = 53/60 (88.3%)` @ `352.0 tok/s`; `MMMU val = 632/900 (70.2%)`; `OCRBench v1 = 872/1,000`; **Step 5 `LiveCodeBench-v6 (175/175)`: `119/175 (68.00%, +9 vs prior kv6_ldlq 110/175; Hard 41/80 [+14], stdin 66/112, func 53/63; 362.75 tok/s, 98.29% EOS, 0 B leak; two-part merge post grader fix)`** |
+| **80.000 W Laptop RTX 4090 (16 GB)** | `Mih` (`11.72 GiB` `MIH1 kv=6`) + Split-MoE (`hybrid_fast`, zero env vars) | `8 GiB 64K = 69.96 tok/s` (`+24.0%`), `8 GiB 128K = 48.61 tok/s` (`+16.7%`), `12 GiB 64K = 109.00 tok/s` (`+16.4%`), `12 GiB 512K = 76.24 tok/s` (`+4.1%`), `16 GiB 64K = 136.04 tok/s` (`+5.1%`); stacked `256K` (`topk=16`) = **`136.37 tok/s`**; `1M` high = **`105.16 tok/s`** (retry `95.10`, step `-7.8%`, pf `+7.2%`) | `MATH-500 (500) = 489/500 (97.80%)` @ `168.6 tok/s` (public since 2021; comparability only); **`AIME 2024+2025 (60) = 54/60 (90.0%)` ATH** (`A24=27/30`, `A25=27/30`, `+2` vs `Q8_0` `52/60`, `154.99` sust / `177.76` mean `tok/s`, `82.2%` res., `0` env vars, `0` breaches, `0` leak; text-only pass) |
+| **16 GB Mac Mini M4 (Apple Metal)** | `Mih` (`11.72 GiB` `MIH1 kv=6`, zero env vars, `0` OS swap-outs) | `0K` to `1M` (`945,060 tok`) = `34.4` to `30.0 tok/s`, `227.1 tok/s` prefill, `~3.4 GiB` flat RSS, `0` OS swap-outs | Native `BF16` vision preserved (matching public quality pass tracked separately) |
+
+*Note:* Official 13-task `64K` `RULER` (`96.15%` at `500.8 MiB` GPU KV, `18.40x` vs `BF16` `93.85%` at `9,216 MiB`) was measured on `Qwen3-8B` (`RTX PRO 6000 Blackwell 96 GB`), not `Qwen4-35B-A3B`. `AIME 2024` carries date/contamination disclosure and is shown for comparability context only.
+
+---
+
+## Interactive Explorer, Blog, Tier Guide & Lean 4 Proofs (GitHub Pages)
+
+Browse verified receipts, interactive command selectors, architecture deep dives, and CPU-only formal bounds across our zero-CDN 5-page GitHub Pages bundle:
+
+- **[Benchmark Explorer (`index.html`)](https://muthetalabs.github.io/haro/index.html):** Filterable multi-tier receipts and engineering visual cards.
+- **[VRAM Tier Guide (`tiers.html`)](https://muthetalabs.github.io/haro/tiers.html):** Hardware x Context selector with one-click zero-env-var `haro-server` commands.
+- **[Engineering Blog (`blog.html`)](https://muthetalabs.github.io/haro/blog.html):** How we fit `35B` MoE models and `1M` context on consumer GPUs with verified measurements.
+- **[Public Lean-First Engineering Ledger (`lean.html`)](https://muthetalabs.github.io/haro/lean.html):** **`146` public `Lean 4.36.0` falsification gates (`7,611` proven theorems, `0` sorry, `0` custom axioms)** separating ideas promoted to silicon from walls stopped on CPU.
+
+---
+
+## Credits & License
+
+Licensed under the **Apache License 2.0**. Open credits:
+- **`DFlash2`:** Speculative drafter weights.
+- **`FITQ 2.0` (`Apache-2.0`, Morrowmake):** Upstream quantization reference.
+- **`Haro Engine`:** CUDA/Metal runtime, Split-MoE offload, Splat-KV, and speculative-verification kernels.
+- **`Mih`:** `MIH1` zero-LUT quantization codec (`https://github.com/MuThetaLabs/mih`).
+<!-- v1.1.0-highlights:end -->
+
+---
+
 ## Latest Verified Release Measurements (Qwen4-35B-A3B, Zero Env Vars)
 
 All measurements below run under enforced power caps (`250 W` RTX 3090, `80 W` laptop RTX 4090, `0` OS swap-outs on `16 GB` Mac Mini M4) with `max_tokens=131,072` (`128K` output cap), native `BF16` Vision preserved, and explicit credit to `FITQ 2.0 (Apache-2.0, Morrowmake)`, `DFlash2`, and `Haro Engine`:

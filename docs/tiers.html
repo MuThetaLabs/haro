@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Interactive MIH1 VRAM Tier Guide | MuTheta Lab</title>
+<meta name="description" content="Select your GPU VRAM tier and target context length to view verified Haro Engine + MIH1 receipts and copy a zero-env-var launch command." />
+<meta property="og:title" content="Interactive MIH1 VRAM Tier Guide | MuTheta Lab" />
+<meta property="og:description" content="Verified Qwen4-35B-A3B consumer hardware recommendations and copy-paste haro v1.0.0 commands." />
+<meta property="og:type" content="website" />
+<meta property="og:image" content="./assets/card29_dense_trunk_vram_anatomy.png" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:site" content="@MuTheta_x" />
+<meta name="twitter:title" content="Interactive MIH1 VRAM Tier Guide | MuTheta Lab" />
+<meta name="twitter:description" content="Pick your VRAM tier (8 to 24 GB NVIDIA or 16 GB M4) and context length for verified receipts and zero-env-var haro v1.0.0 commands." />
+<meta name="twitter:image" content="./assets/card29_dense_trunk_vram_anatomy.png" />
+<style>
+  :root {
+    --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", Consolas, ui-monospace, monospace;
+    --bg: oklch(15.53% 0.0042 84.6);
+    --surface: oklch(19.26% 0.0060 84.6);
+    --rule: oklch(28.53% 0.0039 84.6);
+    --rule-hi: oklch(37.59% 0.0072 84.6);
+    --ink: oklch(95.56% 0.0057 84.6);
+    --soft: oklch(81.79% 0.0132 86.8);
+    --muted: oklch(64.50% 0.0114 81.8);
+    --accent: oklch(78.20% 0.1380 73.1);
+  }
+  html { font-variant-numeric: lining-nums tabular-nums; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--ink);
+    font-family: var(--font-sans); line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 32px 24px 56px; }
+  .topbar {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
+    padding-bottom: 16px; border-bottom: 1px solid var(--rule-hi); margin-bottom: 24px;
+  }
+  .brand-row { display: flex; align-items: center; gap: 10px; }
+  .brand-row svg { width: 24px; height: 24px; display: block; flex: 0 0 24px; }
+  .kicker { font-family: var(--font-mono); font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--accent); }
+  .nav-links { display: flex; gap: 10px; flex-wrap: wrap; }
+  .nav-link {
+    display: inline-block; padding: 6px 12px; border: 1px solid var(--rule-hi);
+    background: var(--surface); color: var(--ink); text-decoration: none;
+    font-family: var(--font-mono); font-size: 12px; font-weight: 700;
+  }
+  .nav-link:hover, .nav-link.active { border-color: var(--accent); color: var(--accent); }
+
+  h1 { font-size: clamp(26px, 3.6vw, 34px); line-height: 1.15; letter-spacing: -0.02em; margin-bottom: 8px; }
+  .sub { font-size: 15px; color: var(--soft); max-width: 72ch; margin-bottom: 22px; }
+
+  .controls {
+    padding: 18px; background: var(--surface); border: 1px solid var(--rule);
+    display: flex; flex-direction: column; gap: 14px; margin-bottom: 20px;
+  }
+  .ctrl-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .ctrl-lbl {
+    font-family: var(--font-mono); font-size: 11px; font-weight: 700;
+    text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted);
+    min-width: 110px;
+  }
+  .pill {
+    border: 1px solid var(--rule-hi); background: var(--bg); color: var(--soft);
+    font-family: var(--font-mono); font-size: 12px; padding: 7px 12px; cursor: pointer;
+  }
+  .pill:hover { border-color: var(--soft); color: var(--ink); }
+  .pill[aria-pressed="true"] { border-color: var(--accent); background: var(--accent); color: var(--bg); font-weight: 700; }
+
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .kpi { background: var(--surface); border: 1px solid var(--rule); padding: 14px 16px; }
+  .kpi.hi { border-left: 3px solid var(--accent); }
+  .kpi .k { font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .kpi .v { font-family: var(--font-mono); font-size: 20px; font-weight: 700; color: var(--ink); margin-top: 4px; }
+  .kpi .v.acc { color: var(--accent); }
+  .kpi .s { font-family: var(--font-mono); font-size: 12px; color: var(--soft); margin-top: 5px; line-height: 1.4; }
+
+  .cmd-box { background: var(--surface); border: 1px solid var(--rule-hi); margin-bottom: 18px; }
+  .cmd-bar {
+    display: flex; justify-content: space-between; align-items: center; gap: 12px;
+    padding: 10px 14px; border-bottom: 1px solid var(--rule); background: var(--bg);
+  }
+  .cmd-title { font-family: var(--font-mono); font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent); }
+  .copy-btn {
+    border: 1px solid var(--accent); background: var(--bg); color: var(--accent);
+    font-family: var(--font-mono); font-size: 12px; font-weight: 700; padding: 5px 12px; cursor: pointer;
+  }
+  .copy-btn:hover { background: var(--accent); color: var(--bg); }
+  pre { padding: 16px; overflow-x: auto; font-family: var(--font-mono); font-size: 13px; line-height: 1.55; color: var(--ink); }
+
+  .tbl-wrap { overflow-x: auto; border: 1px solid var(--rule); background: var(--surface); margin-bottom: 18px; }
+  table { width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: 13px; }
+  th, td { padding: 11px 14px; border-bottom: 1px solid var(--rule); text-align: left; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); background: var(--bg); white-space: nowrap; }
+  td.num, th.num { text-align: right; white-space: nowrap; }
+  td.acc { color: var(--accent); font-weight: 700; }
+  tr:last-child td { border-bottom: 0; }
+
+  .note-box { padding: 12px 16px; background: var(--surface); border-left: 3px solid var(--accent); font-size: 13px; color: var(--soft); line-height: 1.5; margin-bottom: 18px; }
+  .ftr { margin-top: 28px; padding-top: 14px; border-top: 1px solid var(--rule); font-family: var(--font-mono); font-size: 12px; color: var(--muted); line-height: 1.55; }
+  .ftr a { color: var(--accent); text-decoration: none; border-bottom: 1px solid var(--rule-hi); }
+  .ftr a:hover { border-color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav class="topbar" aria-label="Site navigation">
+    <div class="brand-row">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" shape-rendering="geometricPrecision" aria-hidden="true">
+        <polygon points="96,48 160,80 160,208 96,176" fill="var(--accent)"/>
+        <line x1="106" y1="128" x2="150" y2="128" stroke="var(--bg)" stroke-width="14"/>
+        <path d="M 32,80 L 96,48 L 160,80 L 224,48 L 224,176 L 160,208 L 96,176 L 32,208 Z" fill="none" stroke="var(--ink)" stroke-width="14" stroke-linejoin="miter"/>
+        <line x1="32" y1="208" x2="32" y2="232" stroke="var(--ink)" stroke-width="14" stroke-linecap="square"/>
+        <line x1="96" y1="48" x2="96" y2="176" stroke="var(--ink)" stroke-width="14"/>
+        <line x1="160" y1="80" x2="160" y2="208" stroke="var(--ink)" stroke-width="14"/>
+      </svg>
+      <span class="kicker">MuTheta Lab (@MuTheta_x)</span>
+    </div>
+    <div class="nav-links">
+      <a class="nav-link" href="./index.html">Benchmark Explorer</a>
+      <a class="nav-link" href="./blog.html">Engineering Blog</a>
+      <a class="nav-link active" href="./tiers.html">VRAM Tier Guide</a>
+      <a class="nav-link" href="./lean.html">Lean Proofs</a>
+      <a class="nav-link" href="./reproduce.html">Reproduce</a>
+      <a class="nav-link" href="https://github.com/MuThetaLabs/haro">GitHub: haro</a>
+      <a class="nav-link" href="https://github.com/MuThetaLabs/mih">GitHub: mih</a>
+    </div>
+  </nav>
+
+  <h1>Interactive MIH1 VRAM Tier Guide</h1>
+  <p class="sub">Pick your hardware memory tier and target context length to inspect verified <code>Qwen4-35B-A3B</code> receipts and copy a zero-env-var <code>haro v1.0.0</code> launch command. Unmeasured combinations display plainly as not verified.</p>
+
+  <section class="controls" aria-label="Tier and context selectors">
+    <div class="ctrl-row" id="hw-group">
+      <span class="ctrl-lbl">Hardware</span>
+      <button class="pill" type="button" data-hw="gpu8" aria-pressed="false">8 GB NVIDIA GPU</button>
+      <button class="pill" type="button" data-hw="gpu12" aria-pressed="false">12 GB NVIDIA GPU</button>
+      <button class="pill" type="button" data-hw="gpu16" aria-pressed="true">16 GB NVIDIA Laptop (80 W)</button>
+      <button class="pill" type="button" data-hw="gpu24" aria-pressed="false">24 GB NVIDIA GPU (3090/4090)</button>
+      <button class="pill" type="button" data-hw="m4" aria-pressed="false">16 GB Mac Mini M4</button>
+    </div>
+    <div class="ctrl-row" id="ctx-group">
+      <span class="ctrl-lbl">Context</span>
+      <button class="pill" type="button" data-ctx="64K" aria-pressed="false">64K</button>
+      <button class="pill" type="button" data-ctx="256K" aria-pressed="true">256K</button>
+      <button class="pill" type="button" data-ctx="1M" aria-pressed="false">1M</button>
+      <button class="pill" type="button" data-ctx="4M" aria-pressed="false">4M</button>
+    </div>
+  </section>
+
+  <section class="kpi-grid" aria-live="polite">
+    <div class="kpi hi">
+      <div class="k">Target MIH1 Tier</div>
+      <div class="v acc" id="out-tier">Balanced-16GB</div>
+      <div class="s" id="out-tier-sub"></div>
+    </div>
+    <div class="kpi">
+      <div class="k">Routed Overlay Bytes</div>
+      <div class="v" id="out-bytes">10,569,649,152 B</div>
+      <div class="s" id="out-bytes-sub"></div>
+    </div>
+    <div class="kpi">
+      <div class="k">Verified Speed / Status</div>
+      <div class="v acc" id="out-speed">136.37 tok/s</div>
+      <div class="s" id="out-speed-sub"></div>
+    </div>
+    <div class="kpi">
+      <div class="k">Recall / Vision / Residency</div>
+      <div class="v" id="out-res">8,433 / 10,240</div>
+      <div class="s" id="out-res-sub"></div>
+    </div>
+  </section>
+
+  <section class="cmd-box">
+    <div class="cmd-bar">
+      <span class="cmd-title">Zero-Env-Var haro v1.0.0 Launch Command</span>
+      <button class="copy-btn" type="button" id="copy-btn">Copy Command</button>
+    </div>
+    <pre><code id="cmd-code"></code></pre>
+  </section>
+
+  <div class="note-box" id="out-note"></div>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr><th>MIH1 Tier</th><th class="num">kv</th><th class="num">Exact Overlay Bytes</th><th class="num">Size (GiB)</th><th>Release Status</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>Lite-8GB</strong></td><td class="num">4</td><td class="num">8,556,383,232 B</td><td class="num">7.97 GiB</td><td><strong>OPEN <a href="https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/3">HF PR #3</a></strong> (fast70 KL 0.2250, 79.85% fid, verified on refs/pr/3; Stage-2 pending)</td></tr>
+        <tr><td><strong>Balanced-16GB</strong></td><td class="num">5</td><td class="num">10,569,649,152 B</td><td class="num">9.84 GiB</td><td><strong>OPEN HF PR #2</strong> (fast70 KL 0.1363, 87.26% fid; Stage-2 pending)</td></tr>
+        <tr><td><strong>Pro-24GB</strong></td><td class="num">6</td><td class="num">12,582,915,072 B</td><td class="num">11.72 GiB</td><td><strong>Available now (HF PR #1 open)</strong></td></tr>
+        <tr><td>Ultra-24GB</td><td class="num">8</td><td class="num">16,609,446,912 B</td><td class="num">15.47 GiB</td><td>Full 40L packing on Blackwell (plain Step 5; 4L probe 0.022170 KL / 97.81% fid, 0 nonfinite)</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <footer class="ftr">
+    <div><strong>Credits:</strong> DFlash2 (drafter weights), FITQ 2.0 (Apache-2.0, Morrowmake), Haro Engine (runtime/kernels), Mih (MIH1 zero-LUT codec). Weights: <a href="https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/1">HF PR #1 (Pro)</a> | <a href="https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/2">HF PR #2 (Balanced)</a> | <a href="https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/3">HF PR #3 (Lite)</a>.</div>
+    <div><strong>Navigation:</strong> <a href="./index.html">Benchmark Explorer &amp; 39-Card Gallery</a> | <a href="./blog.html">Engineering Blog Deep Dive</a> | <a href="./lean.html">146 Lean Gates (7,611 Thms)</a> | <a href="./reproduce.html">Reproduce</a></div>
+  </footer>
+</div>
+
+<script>
+(function () {
+  var CTX_TOKENS = { "64K": 65536, "256K": 262144, "1M": 1048576, "4M": 4194304 };
+
+  var DATA = {
+    gpu8: {
+      tier: "Lite-8GB (OPEN HF PR #3)",
+      tierSub: "kv=4, OPEN HF PR #3 (fast70 KL 0.2250, 79.85% fid, verified on refs/pr/3; Stage-2 pending).",
+      bytes: "8,556,383,232 B",
+      bytesSub: "7.97 GiB target (Pro-24GB live today: 12,582,915,072 B / 11.72 GiB).",
+      mihFile: "qwen4_mih1_pro_kv6.mih",
+      ctx: {
+        "64K": { speed: "69.96 tok/s", speedSub: "hybrid_fast (+24.0% vs Q8_0 56.43), 80 W cap, 0 env vars", res: "2,220 / 10,240", resSub: "+561 experts vs Q8_0; coding/agent/math parity tie; BF16 vision intact", note: "Verified live on Laptop RTX 4090 capped at 8 GiB / 80.000 W (0 breaches, 0 VRAM leak). Lite-8GB pack (kv=4, 7.97 GiB) is open as HF PR #3 (refs/pr/3 verified; Stage-2 silicon & vision evals pending)." },
+        "256K": { speed: "42.8 tok/s", speedSub: "Q8_0 Split-MoE AVX2 (+28.0% vs DMA), 80 W cap", res: "Split-MoE AVX2", resSub: "128K hybrid_fast verified at 48.61 tok/s (1,554 res., recall intact)", note: "Verified live on 8 GiB / 80 W Laptop RTX 4090 using Pro-24GB kv=6 today." },
+        "1M": { speed: "Not verified", speedSub: "No verified 1M receipt on 8 GB tier", res: "Not verified", resSub: "Use 16 GB+ tier for verified 1M context", note: "Not verified / exceeds host tier receipt. No numbers fabricated for 8 GB at 1M." },
+        "4M": { speed: "Not verified", speedSub: "Exceeds 8 GB verified host tier", res: "Not verified", resSub: "Use 24 GB RTX 3090 tier for verified 4M context", note: "Not verified / exceeds host tier receipt. No numbers fabricated for 8 GB at 4M." }
+      }
+    },
+    gpu12: {
+      tier: "Balanced-16GB (OPEN HF PR #2)",
+      tierSub: "kv=5, OPEN HF PR #2 (fast70 KL 0.1363, 87.26% fid; Stage-2 pending). Pro-24GB: HF PR #1.",
+      bytes: "10,569,649,152 B",
+      bytesSub: "9.84 GiB target (Pro-24GB live today: 12,582,915,072 B / 11.72 GiB).",
+      mihFile: "qwen4_mih1_pro_kv6.mih",
+      ctx: {
+        "64K": { speed: "109.00 tok/s", speedSub: "hybrid_fast (+16.4% vs Q8_0 93.68), 80 W cap, 0 env vars", res: "5,108 / 10,240", resSub: "+561 experts vs Q8_0; 0 breaches, 0 VRAM leak", note: "Verified live on Laptop RTX 4090 capped at 12 GiB / 80.000 W. Balanced-16GB pack is OPEN HF PR #2 (Stage-2 evals pending)." },
+        "256K": { speed: "75.9 to 79.5 tok/s", speedSub: "Q8_0 Split-MoE (512K hybrid_fast: 76.24 tok/s, 5,047 res.)", res: "Split-MoE AVX2", resSub: "Long-range recall intact at 512K; 0 breaches", note: "Verified live on 12 GiB / 80 W Laptop RTX 4090 using Pro-24GB kv=6 today." },
+        "1M": { speed: "Not verified", speedSub: "No verified 1M receipt on 12 GB tier", res: "Not verified", resSub: "Use 16 GB+ tier for verified 1M context", note: "Not verified / exceeds host tier receipt. No numbers fabricated for 12 GB at 1M." },
+        "4M": { speed: "Not verified", speedSub: "Exceeds 12 GB verified host tier", res: "Not verified", resSub: "Use 24 GB RTX 3090 tier for verified 4M context", note: "Not verified / exceeds host tier receipt. No numbers fabricated for 12 GB at 4M." }
+      }
+    },
+    gpu16: {
+      tier: "Balanced-16GB (OPEN HF PR #2)",
+      tierSub: "kv=5, OPEN HF PR #2 (fast70 KL 0.1363, 87.26% fid; Stage-2 pending). Pro-24GB: HF PR #1.",
+      bytes: "10,569,649,152 B",
+      bytesSub: "9.84 GiB target (Pro-24GB live today: 12,582,915,072 B / 11.72 GiB).",
+      mihFile: "qwen4_mih1_pro_kv6.mih",
+      ctx: {
+        "64K": { speed: "136.04 tok/s", speedSub: "hybrid_fast (+5.1% vs Q8_0 129.50), 80 W cap, 0 env vars", res: "8,433 / 10,240", resSub: "Native BF16 vision intact; 0 breaches, 0 VRAM leak", note: "Verified live on 16 GiB / 80 W Laptop RTX 4090. MATH-500 489/500 (97.80%, date-flagged) and AIME 52/60 (86.67%) verified on this tier." },
+        "256K": { speed: "136.37 tok/s", speedSub: "stacked hybrid_fast + v2_i4 + topk=16 (Q8_0 ref: 130.15)", res: "Twin-turn PASS", resSub: "1,964.8 tok/s prefill; BF16 vision passed (f16_downconv=0)", note: "Verified live on 16 GiB / 80 W Laptop RTX 4090 (15,877.0 MiB peak, 0 breaches, 0 VRAM leak)." },
+        "1M": { speed: "93.2 / 105.16 tok/s", speedSub: "93.2 default (0 env); 105.16 opt-in Q8_0 topk=16+quad", res: "8,258 / 10,240", resSub: "Retry: 95.10 tok/s, 98.94% hit rate, 22.68 ms/step, BF16 vision passed", note: "Verified at 960K fill on 16 GiB / 80 W Laptop RTX 4090. 105.16 tok/s Q8_0 remains the recorded 1M Laptop high (acceptance variance vs 95.10 retry)." },
+        "4M": { speed: "Not verified", speedSub: "Exceeds 16 GB verified host tier", res: "Not verified", resSub: "Use 24 GB RTX 3090 tier for verified 4M context", note: "Not verified / exceeds host tier receipt. No numbers fabricated for 16 GB at 4M." }
+      }
+    },
+    gpu24: {
+      tier: "Pro-24GB (live PR #1)",
+      tierSub: "kv=6 Step 5 available now. Ultra-24GB (kv=8, 15.47 GiB) packing on Blackwell.",
+      bytes: "12,582,915,072 B",
+      bytesSub: "11.72 GiB (Ultra-24GB target: 16,609,446,912 B / 15.47 GiB).",
+      mihFile: "qwen4_mih1_pro_kv6.mih",
+      ctx: {
+        "64K": { speed: "339.6 tok/s", speedSub: "250 W RTX 3090, 0 env vars, Step 5 + DFlash2", res: "All resident", resSub: "QuantMark 93.51%, LCB-v6 119/175 (68.00%), RULER-13 89.8%/90.0%/95.0%, GPQA 84.85%, BF16 vision", note: "Verified live on 24 GiB RTX 3090 at 250 W cap. RULER-13 (156 rows, 0 env vars, 0 B leak): 64K 89.81%, 128K 90.00%, 256K 95.00% (9/13 tasks 100%, n=4/task, no 24 GiB BF16 ref). LCB-v6: +9 vs prior kv6, 41/80 Hard (+14), 362.75 tok/s (2-part merge)." },
+        "256K": { speed: "261.5 tok/s", speedSub: "250 W RTX 3090, 0 env vars", res: "All resident", resSub: "RULER-13 256K 95.00% (46/52 exact) & BF16 vision (MMMU 70.2%)", note: "Verified live on single 24 GiB RTX 3090 at 250 W cap. RULER-13 256K: 9/13 tasks 100%, 0 B leak, 0 env vars (n=4/task, no 24 GiB BF16 ref)." },
+        "1M": { speed: "202.3 tok/s", speedSub: "250 W RTX 3090, 0 env vars", res: "Flat VRAM", resSub: "Single RTX 3090 with Splat-KV paging", note: "Verified live on single 24 GiB RTX 3090 at 250 W cap." },
+        "4M": { speed: "174.8 tok/s", speedSub: "250 W RTX 3090, 0 env vars", res: "20.13 GiB flat", resSub: "4M context verified on one consumer 24 GiB card", note: "Verified live on single 24 GiB RTX 3090 at 250 W cap." }
+      }
+    },
+    m4: {
+      tier: "Mac Mini M4 (Metal)",
+      tierSub: "Stock 16 GB unified memory; Metal zero-env auto-tier (512K ATH: 29.37 tok/s, +4.59% vs 28.08, 492,236 tok @ 244.81 pf, 10.82 GiB, 3/3 recall, BF16, 0 swaps).",
+      bytes: "12,582,915,072 B",
+      bytesSub: "11.72 GiB Pro-24GB reference (public evals & K-sweep queued).",
+      mihFile: "qwen4_mih1_pro_kv6.mih",
+      ctx: {
+        "64K": { speed: "32.17 tok/s", speedSub: "Zero-env auto K*=3 ATH (+4.14% vs 30.89, +15.97% vs 27.74 AR); 0K: 35.29", res: "~3.2-3.5 GiB RSS", resSub: "0 OS swap-outs; native BF16 vision loaded", note: "Verified live on stock 16 GB Mac Mini M4 (total_sw_d=0, 120 GB/s UMA). K*=3 grouped Metal leads 0K (35.29 vs 33.31 K=8) and 64K (30.89 vs 29.95 K=8)." },
+        "256K": { speed: "33.51 tok/s", speedSub: "Zero-env auto K*=3 ATH (+13.98% vs 29.40 prior), 11.68 GiB peak, 3/3 recall, sw_d=0", res: "~3.2-3.5 GiB RSS", resSub: "0 OS swap-outs; native BF16 vision loaded", note: "Verified live on stock 16 GB Mac Mini M4 (total_sw_d=0). 256K K*=3 (236K filled) leads AR by +24.37% and prior 29.40 baseline by +13.9%. Live 512K zero-env ATH: 29.37 tok/s (+4.59% vs 28.08, 492,236 tok @ 244.81 pf, 10.82 GiB, 3/3 recall, BF16, 0 swaps)." },
+        "1M": { speed: "31.08 tok/s", speedSub: "K*=3 ATH (+3.77% vs 29.95 prior), 1,048,576 ctx, 225.52 pf, 3/3 recall", res: "10.89 GiB peak", resSub: "14.79x Splat-KV (70,912), 0 OS swap-outs; native BF16 vision intact", note: "Verified live on stock 16 GB Mac Mini M4. Exact ceiling tested at 945,060 tokens." },
+        "4M": { speed: "Not verified", speedSub: "Exceeds 16 GB unified-memory tier receipt", res: "Not verified", resSub: "Use 24 GB RTX 3090 tier for verified 4M context", note: "Not verified / exceeds host tier receipt. No numbers fabricated for 16 GB M4 at 4M." }
+      }
+    }
+  };
+
+  var hw = "gpu16";
+  var ctx = "256K";
+
+  function buildCmd(d, c) {
+    return [
+      "haro \\",
+      "  --model /path/to/qwen4_trunk.gguf \\",
+      "  --mih /path/to/" + d.mihFile + " \\",
+      "  --vision /path/to/mmproj-bf16.bin \\",
+      "  --draft-vxdf /path/to/qwen4_dflash2_5l.vxdf \\",
+      "  --ctx-size " + CTX_TOKENS[c] + " \\",
+      "  --host 127.0.0.1 \\",
+      "  --port 8080"
+    ].join("\n");
+  }
+
+  function render() {
+    var d = DATA[hw];
+    var r = d.ctx[ctx];
+    document.getElementById("out-tier").textContent = d.tier;
+    document.getElementById("out-tier-sub").textContent = d.tierSub;
+    document.getElementById("out-bytes").textContent = d.bytes;
+    document.getElementById("out-bytes-sub").textContent = d.bytesSub;
+    document.getElementById("out-speed").textContent = r.speed;
+    document.getElementById("out-speed-sub").textContent = r.speedSub;
+    document.getElementById("out-res").textContent = r.res;
+    document.getElementById("out-res-sub").textContent = r.resSub;
+    document.getElementById("out-note").textContent = r.note;
+    document.getElementById("cmd-code").textContent = buildCmd(d, ctx);
+  }
+
+  var hwBtns = Array.prototype.slice.call(document.querySelectorAll("#hw-group .pill"));
+  hwBtns.forEach(function (b) {
+    b.addEventListener("click", function () {
+      hw = b.getAttribute("data-hw");
+      hwBtns.forEach(function (x) { x.setAttribute("aria-pressed", x === b ? "true" : "false"); });
+      render();
+    });
+  });
+
+  var ctxBtns = Array.prototype.slice.call(document.querySelectorAll("#ctx-group .pill"));
+  ctxBtns.forEach(function (b) {
+    b.addEventListener("click", function () {
+      ctx = b.getAttribute("data-ctx");
+      ctxBtns.forEach(function (x) { x.setAttribute("aria-pressed", x === b ? "true" : "false"); });
+      render();
+    });
+  });
+
+  var copyBtn = document.getElementById("copy-btn");
+  copyBtn.addEventListener("click", function () {
+    var text = document.getElementById("cmd-code").textContent;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () {
+        copyBtn.textContent = "Copied";
+        setTimeout(function () { copyBtn.textContent = "Copy Command"; }, 1400);
+      });
+    } else {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      copyBtn.textContent = "Copied";
+      setTimeout(function () { copyBtn.textContent = "Copy Command"; }, 1400);
+    }
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

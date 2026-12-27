@@ -1,0 +1,695 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MuTheta Lab | Dec-26 Consumer Hardware Benchmark Explorer</title>
+<meta name="description" content="Verified Dec-26 consumer hardware benchmarks for Qwen4-35B-A3B on Haro Engine and MIH1: 8-24 GiB NVIDIA GPUs and 16 GB Mac Mini M4, 64K to 4M context, zero OS swap-outs." />
+<meta property="og:type" content="website" />
+<meta property="og:title" content="MuTheta Lab | Dec-26 Consumer Hardware Benchmark Explorer" />
+<meta property="og:description" content="64K to 4M context on 8-24 GiB NVIDIA GPUs and 16 GB Mac Mini M4 under enforced power caps, zero env vars, and 131,072 max output tokens. Credits: DFlash2, FITQ 2.0, Haro Engine, Mih." />
+<meta property="og:image" content="./assets/card23_splatkv_1m_4m_ladder.png" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:site" content="@MuTheta_x" />
+<meta name="twitter:title" content="MuTheta Lab | Dec-26 Consumer Hardware Benchmark Explorer" />
+<meta name="twitter:description" content="64K to 4M context Qwen4-35B-A3B on 8-24 GiB consumer GPUs and 16 GB Mac Mini M4 (zero OS swap-outs). Interactive context ladder, paired probe.py A/B, and 64K RULER." />
+<meta name="twitter:image" content="./assets/card23_splatkv_1m_4m_ladder.png" />
+<style>
+  :root {
+    --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace;
+    --bg: oklch(15.53% 0.0042 84.6);
+    --surface: oklch(19.26% 0.0060 84.6);
+    --surface-hi: oklch(22.40% 0.0065 84.6);
+    --rule: oklch(28.53% 0.0039 84.6);
+    --rule-hi: oklch(37.59% 0.0072 84.6);
+    --ink: oklch(95.56% 0.0057 84.6);
+    --soft: oklch(81.79% 0.0132 86.8);
+    --muted: oklch(64.50% 0.0114 81.8);
+    --accent: oklch(78.20% 0.1380 73.1);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-variant-numeric: lining-nums tabular-nums;
+    -webkit-font-smoothing: antialiased;
+  }
+  body { min-height: 100vh; }
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 32px 24px 48px; }
+
+  .hdr {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 20px;
+    padding-bottom: 20px; border-bottom: 1px solid var(--rule-hi);
+  }
+  .brand-row { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+  .brand-row svg { width: 28px; height: 28px; flex: 0 0 28px; display: block; }
+  .kicker {
+    font-family: var(--font-mono); font-size: 12px; font-weight: 700;
+    letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent);
+  }
+  h1 { font-size: 28px; line-height: 1.15; letter-spacing: -0.02em; font-weight: 700; }
+  .sub { margin-top: 6px; font-size: 14px; color: var(--soft); max-width: 720px; line-height: 1.45; }
+  .hdr-stat {
+    background: var(--surface); border: 1px solid var(--rule); padding: 12px 18px;
+    font-family: var(--font-mono); text-align: right; min-width: 240px;
+  }
+  .hdr-stat .k { font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); }
+  .hdr-stat .v { font-size: 22px; font-weight: 700; color: var(--accent); margin-top: 2px; }
+  .hdr-stat .s { font-size: 12px; color: var(--soft); margin-top: 2px; }
+
+  .controls {
+    margin-top: 22px; padding: 16px; background: var(--surface); border: 1px solid var(--rule);
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .ctrl-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .ctrl-lbl {
+    font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em;
+    color: var(--muted); margin-right: 6px; min-width: 112px;
+  }
+  button.pill, button.tab {
+    appearance: none; background: var(--bg); color: var(--soft);
+    border: 1px solid var(--rule-hi); padding: 8px 12px; cursor: pointer;
+    font-family: var(--font-mono); font-size: 12px; line-height: 1.2;
+    transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+  button.pill:hover, button.tab:hover { color: var(--ink); border-color: var(--soft); }
+  button.pill[aria-pressed="true"], button.tab[aria-selected="true"] {
+    background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 700;
+  }
+  button.pill:focus-visible, button.tab:focus-visible, input[type="range"]:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
+
+  .tabs { display: flex; flex-wrap: wrap; gap: 0; border-bottom: 1px solid var(--rule-hi); margin-top: 24px; }
+  button.tab {
+    border-bottom: 0; margin-right: 6px; padding: 10px 16px;
+    background: var(--surface); border-color: var(--rule);
+  }
+  .panel { display: none; padding-top: 22px; }
+  .panel.active { display: block; }
+
+  .sec-hd {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+    font-family: var(--font-mono); font-size: 12px; font-weight: 700; letter-spacing: 0.06em;
+    text-transform: uppercase; color: var(--accent);
+    padding-bottom: 8px; border-bottom: 1px solid var(--rule-hi); margin-bottom: 14px;
+  }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-weight: 400; text-transform: none; letter-spacing: 0; color: var(--soft); font-size: 12px; }
+  .leg-i { display: inline-flex; align-items: center; gap: 6px; }
+  .sw { width: 12px; height: 10px; display: inline-block; }
+  .sw.base { background: var(--rule-hi); }
+  .sw.acc { background: var(--accent); }
+  .sw.ref { background: var(--soft); }
+
+  .tbl-wrap { overflow-x: auto; border: 1px solid var(--rule); background: var(--surface); }
+  table { width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: 13px; }
+  th, td { padding: 12px 14px; border-bottom: 1px solid var(--rule); text-align: left; vertical-align: middle; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); background: var(--bg); white-space: nowrap; }
+  td.num, th.num { text-align: right; white-space: nowrap; }
+  td.tier-cell { font-family: var(--font-sans); font-weight: 700; color: var(--ink); white-space: nowrap; }
+  td.acc { color: var(--accent); font-weight: 700; }
+  tr:last-child td { border-bottom: 0; }
+  tr.ref-row td { color: var(--soft); }
+  .bar-cell { min-width: 190px; }
+
+  .calc-box {
+    margin-top: 24px; padding: 20px; background: var(--surface); border: 1px solid var(--rule-hi);
+  }
+  .calc-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
+  .calc-title { font-family: var(--font-mono); font-size: 13px; font-weight: 700; color: var(--accent); text-transform: uppercase; letter-spacing: 0.06em; }
+  .calc-val { font-family: var(--font-mono); font-size: 20px; font-weight: 700; color: var(--ink); }
+  input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; margin: 8px 0 6px; }
+  .calc-stops { display: flex; justify-content: space-between; font-family: var(--font-mono); font-size: 11px; color: var(--muted); margin-bottom: 16px; }
+  .calc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+  .kpi { background: var(--bg); border: 1px solid var(--rule); padding: 14px; }
+  .kpi .k { font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .kpi .v { font-family: var(--font-mono); font-size: 24px; font-weight: 700; color: var(--ink); margin-top: 4px; }
+  .kpi .v.acc { color: var(--accent); }
+  .kpi .s { font-family: var(--font-mono); font-size: 12px; color: var(--soft); margin-top: 4px; }
+
+  .two-col { display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 22px; }
+  @media (max-width: 920px) { .two-col { grid-template-columns: 1fr; } }
+
+  .note-box {
+    margin-top: 16px; padding: 12px 16px; background: var(--surface); border-left: 3px solid var(--accent);
+    font-size: 13px; color: var(--soft); line-height: 1.5;
+  }
+  .ftr {
+    margin-top: 32px; padding-top: 16px; border-top: 1px solid var(--rule);
+    font-family: var(--font-mono); font-size: 12px; color: var(--muted); line-height: 1.55;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .ftr strong { color: var(--ink); }
+  .ftr a { color: var(--accent); text-decoration: none; border-bottom: 1px solid var(--rule-hi); }
+  .ftr a:hover { border-color: var(--accent); }
+
+  .card-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; }
+  .vcard { background: var(--surface); border: 1px solid var(--rule); display: flex; flex-direction: column; }
+  .vcard-btn { display: block; width: 100%; border: 0; padding: 0; background: var(--bg); cursor: pointer; text-align: left; }
+  .vcard-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .vcard img { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; border-bottom: 1px solid var(--rule); }
+  .vcard-meta { padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; }
+  .vcard-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .vcard-id { font-family: var(--font-mono); font-size: 11px; font-weight: 700; color: var(--ink); text-transform: uppercase; letter-spacing: 0.05em; }
+  .badge { font-family: var(--font-mono); font-size: 11px; font-weight: 700; padding: 2px 7px; border: 1px solid var(--rule-hi); color: var(--soft); text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
+  .badge.live { border-color: var(--accent); color: var(--accent); }
+  .vcard-cap { font-size: 13px; color: var(--soft); line-height: 1.45; }
+
+  .lightbox { display: none; position: fixed; inset: 0; z-index: 90; background: var(--bg); border: 2px solid var(--rule-hi); padding: 24px; flex-direction: column; gap: 12px; }
+  .lightbox.open { display: flex; }
+  .lb-bar { display: flex; justify-content: space-between; align-items: center; gap: 16px; border-bottom: 1px solid var(--rule-hi); padding-bottom: 10px; }
+  .lb-title { font-family: var(--font-mono); font-size: 13px; color: var(--ink); }
+  .lb-close { border: 1px solid var(--rule-hi); background: var(--surface); color: var(--ink); font-family: var(--font-mono); font-size: 12px; font-weight: 700; padding: 6px 14px; cursor: pointer; text-transform: uppercase; }
+  .lb-close:hover { border-color: var(--accent); color: var(--accent); }
+  .lb-img-wrap { flex: 1 1 auto; display: flex; align-items: center; justify-content: center; overflow: auto; }
+  .lb-img-wrap img { max-width: 100%; max-height: 100%; border: 1px solid var(--rule); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="hdr">
+    <div>
+      <div class="brand-row">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" shape-rendering="geometricPrecision" aria-hidden="true">
+          <polygon points="96,48 160,80 160,208 96,176" fill="var(--accent)"/>
+          <line x1="106" y1="128" x2="150" y2="128" stroke="var(--bg)" stroke-width="14"/>
+          <path d="M 32,80 L 96,48 L 160,80 L 224,48 L 224,176 L 160,208 L 96,176 L 32,208 Z" fill="none" stroke="var(--ink)" stroke-width="14" stroke-linejoin="miter"/>
+          <line x1="32" y1="208" x2="32" y2="232" stroke="var(--ink)" stroke-width="14" stroke-linecap="square"/>
+          <line x1="96" y1="48" x2="96" y2="176" stroke="var(--ink)" stroke-width="14"/>
+          <line x1="160" y1="80" x2="160" y2="208" stroke="var(--ink)" stroke-width="14"/>
+        </svg>
+        <div class="kicker">MuTheta Lab (@MuTheta_x) · Dec-26 Consumer Hardware Receipts</div>
+      </div>
+      <h1>Consumer Hardware Benchmark Explorer: Qwen4-35B-A3B</h1>
+      <p class="sub">Interactive summary of verified Dec-26 runs across 8-24 GiB NVIDIA GPUs and 16 GB Apple Silicon under enforced power caps, zero hidden env vars, and 131,072 max output tokens.</p>
+    </div>
+    <div class="hdr-stat">
+      <div class="k">Standalone KV Kernel Scan</div>
+      <div class="v">26.3 us @ 1B</div>
+      <div class="s">Flat GPU scan · CUDA</div>
+    </div>
+  </header>
+
+    <noscript>
+    <div class="note-box" style="margin-top:20px;">
+      <strong>JavaScript disabled:</strong> Showing static Dec-26 summary table (enable JS for tier filters, tabs, and the 1M-1B storage calculator).
+    </div>
+    <div class="tbl-wrap" style="margin-top:12px;">
+      <table>
+        <thead>
+          <tr><th>Hardware Tier</th><th>Context Ladder (tok/s)</th><th>Paired probe.py A/B</th><th>Public Quality</th></tr>
+        </thead>
+        <tbody>
+          <tr><td class="tier-cell">8 GiB 80 W Laptop 4090</td><td>64K: 56.4 / 69.96 (hyb.) | 128K: 41.7 / 48.61 (hyb.) | 256K: 42.8</td><td>47.6 to 71.6 (1.50x)</td><td>Split-MoE AVX2 + hybrid_fast</td></tr>
+          <tr><td class="tier-cell">12 GiB 80 W Laptop 4090</td><td>64K: 93.7 / 109.00 (hyb.) | 512K: 73.2 / 76.24 (hyb.)</td><td>70.8 to 151.5 (2.14x)</td><td>Split-MoE AVX2 + hybrid_fast</td></tr>
+          <tr><td class="tier-cell">16 GiB 80 W Laptop 4090</td><td>64K: 129.5 / 136.04 (hyb.) | 256K: 130.15 (tk=16) | 1M: 93.2 / 96.2 / 105.16</td><td>82.2 to 181.9 (2.21x)</td><td>MATH-500 489/500 (97.80%)</td></tr>
+          <tr><td class="tier-cell">24 GiB 250 W RTX 3090</td><td>64K: 339.6 | 256K: 261.5 | 1M: 202.3 | 4M: 174.8</td><td>162.5 to 333.8 (2.05x, cold R1)</td><td>LCB-v6 119/175 (68.00%) | GPQA 168/198 (84.85%) | AIME 53/60 (88.3%)</td></tr>
+          <tr><td class="tier-cell">16 GB Mac Mini M4</td><td>0K: 35.29 | 64K: 32.17 (0 env ATH) | 256K: 33.51 (0 env ATH) | 512K: 29.37 (0 env ATH) | 1M: 31.08 (+3.77% ATH)</td><td>n/a</td><td>K*=3 grouped Metal, BF16 vision, 0 swap-outs</td></tr>
+          <tr><td class="tier-cell">Colab L4 (9B to 4B LoRA)</td><td>85 MB BF16 adapter (r=32, Stage-1 screen)</td><td>n/a</td><td>40/64 (62.50%, +4/-0 vs 36/64 stock, 37/64 ctrl)</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </noscript>
+
+  <section class="controls" aria-label="Hardware tier filter">
+    <div class="ctrl-row">
+      <span class="ctrl-lbl">Hardware Tier</span>
+      <button class="pill" type="button" data-tier="all" aria-pressed="true">All</button>
+      <button class="pill" type="button" data-tier="l8" aria-pressed="false">8 GiB 80 W Laptop 4090</button>
+      <button class="pill" type="button" data-tier="l12" aria-pressed="false">12 GiB 80 W Laptop 4090</button>
+      <button class="pill" type="button" data-tier="l16" aria-pressed="false">16 GiB 80 W Laptop 4090</button>
+      <button class="pill" type="button" data-tier="r3090" aria-pressed="false">24 GiB 250 W RTX 3090</button>
+      <button class="pill" type="button" data-tier="m4" aria-pressed="false">16 GB Mac Mini M4</button>
+    </div>
+  </section>
+
+  <nav class="tabs" role="tablist" aria-label="Benchmark views">
+    <button class="tab" type="button" role="tab" id="tab-ctx" aria-controls="panel-ctx" aria-selected="true" data-tab="ctx">Context Ladder (64K to 4M + 1B Calc)</button>
+    <button class="tab" type="button" role="tab" id="tab-ab" aria-controls="panel-ab" aria-selected="false" data-tab="ab">Paired probe.py A/B</button>
+    <button class="tab" type="button" role="tab" id="tab-qual" aria-controls="panel-qual" aria-selected="false" data-tab="qual">Quality &amp; 64K RULER</button>
+    <button class="tab" type="button" role="tab" id="tab-cards" aria-controls="panel-cards" aria-selected="false" data-tab="cards">Engineering Visual Cards (30)</button>
+    <a class="tab" href="./blog.html" style="text-decoration:none;display:inline-flex;align-items:center;">Engineering Deep Dive (Blog)</a>
+    <a class="tab" href="./tiers.html" style="text-decoration:none;display:inline-flex;align-items:center;">VRAM Tier Guide</a>
+    <a class="tab" href="./lean.html" style="text-decoration:none;display:inline-flex;align-items:center;">Lean Proofs (146 / 7,611)</a>
+    <a class="tab" href="./reproduce.html" style="text-decoration:none;display:inline-flex;align-items:center;">Reproduce</a>
+  </nav>
+
+  <section id="panel-ctx" class="panel active" role="tabpanel" aria-labelledby="tab-ctx">
+    <div class="sec-hd">
+      <span>Live Context Ladder (tok/s, Qwen4-35B-A3B, MIH1 kv=6 + DFlash2)</span>
+      <span class="legend">
+        <span class="leg-i"><span class="sw acc"></span>Verified live decode (tok/s)</span>
+      </span>
+    </div>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Hardware Tier</th>
+            <th>Context</th>
+            <th class="num">Decode (tok/s)</th>
+            <th class="bar-cell">Relative Scale (0 to 360 t/s)</th>
+            <th>Memory / Notes</th>
+          </tr>
+        </thead>
+        <tbody id="ctx-body"></tbody>
+      </table>
+    </div>
+
+    <div class="calc-box">
+      <div class="calc-top">
+        <div class="calc-title">1B-Token Theoretical Storage &amp; Host-RAM Calculator</div>
+        <div class="calc-val" id="calc-tokens-label">1B tokens</div>
+      </div>
+      <label for="calc-slider" style="display:block;font-size:12px;color:var(--soft);margin-bottom:4px;">Slide context length from 1M to 1B tokens (linear scaling from 2.50 GiB/1M NVMe Q4 pages and 32.5 MiB/1M host-RAM index vs ~20 GiB/1M BF16):</label>
+      <input id="calc-slider" type="range" min="0" max="6" step="1" value="6" />
+      <div class="calc-stops">
+        <span>1M</span><span>4M</span><span>16M</span><span>64M</span><span>256M</span><span>512M</span><span>1B</span>
+      </div>
+      <div class="calc-grid">
+        <div class="kpi">
+          <div class="k">Cold Q4 KV Pages (NVMe)</div>
+          <div class="v acc" id="calc-nvme">2.50 TB</div>
+          <div class="s">2.50 GiB per 1M tokens</div>
+        </div>
+        <div class="kpi">
+          <div class="k">Host-RAM Index</div>
+          <div class="v" id="calc-ram">32.5 GiB</div>
+          <div class="s">32.5 MiB per 1M tokens</div>
+        </div>
+        <div class="kpi">
+          <div class="k">Full BF16 KV Reference</div>
+          <div class="v" id="calc-bf16">20.0 TB</div>
+          <div class="s">20.0 GiB per 1M tokens</div>
+        </div>
+        <div class="kpi">
+          <div class="k">Projected GPU VRAM</div>
+          <div class="v acc">~20 GiB</div>
+          <div class="s">Flat target + summary tier</div>
+        </div>
+      </div>
+    </div>
+    <div class="note-box">
+      <strong>Scope note:</strong> Live runs are verified through 4M tokens on RTX 3090 (20.13 GiB VRAM flat, 174.8 tok/s), 8M with host-RAM spillover (119.9 tok/s), and 945,060 tokens (~1M) on stock 16 GB Mac Mini M4 (30.0 tok/s, zero OS swap-outs). The 1B-token figure is a standalone CUDA KV kernel scan (26.3 us) plus the theoretical storage calculator above.
+    </div>
+  </section>
+
+  <section id="panel-ab" class="panel" role="tabpanel" aria-labelledby="tab-ab">
+    <div class="sec-hd">
+      <span>Paired probe.py A/B: No-Draft vs DFlash2 (512 tok cap, greedy, 64K max ctx)</span>
+      <span class="legend">
+        <span class="leg-i"><span class="sw base"></span>No-Draft Baseline</span>
+        <span class="leg-i"><span class="sw acc"></span>Haro + DFlash2</span>
+        <span class="leg-i"><span class="sw ref"></span>llama.cpp draft-head (ref.)</span>
+      </span>
+    </div>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Hardware Tier</th>
+            <th class="bar-cell">Paired Decode Bars (0 to 360 tok/s)</th>
+            <th class="num">No-Draft</th>
+            <th class="num">Drafted</th>
+            <th class="num">Gain</th>
+            <th class="num">Accept / Notes</th>
+          </tr>
+        </thead>
+        <tbody id="ab-body"></tbody>
+      </table>
+    </div>
+    <div class="note-box">
+      <strong>Anti-replay disclosure:</strong> The RTX 3090 DFlash2 row reports cold Run 1 (333.8 tok/s, 62.1% accept). Later repeat runs warmed through an active cross-request suffix cache and were excluded from headline metrics. Laptop RTX 4090 rows ran without cross-request caching (70.1-71.3% accept steady). The llama.cpp draft-head row is a stock GGUF community sweep shown for context only (not apples-to-apples with Haro Engine + MIH1).
+    </div>
+  </section>
+
+  <section id="panel-qual" class="panel" role="tabpanel" aria-labelledby="tab-qual">
+    <div class="two-col">
+      <div>
+        <div class="sec-hd"><span>Stage-2 Public Quality &amp; Fidelity (MIH1 kv=6)</span></div>
+        <div class="tbl-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Evaluation</th>
+                <th>Hardware</th>
+                <th class="num">Score</th>
+                <th class="num">Speed</th>
+              </tr>
+            </thead>
+            <tbody id="qual-body"></tbody>
+          </table>
+        </div>
+      </div>
+      <div>
+        <div class="sec-hd">
+          <span>Paired 64K 13-Task RULER (Qwen3-8B, 52 prompts)</span>
+          <span class="legend"><span class="leg-i"><span class="sw acc"></span>Two-Tier Splat-KV</span></span>
+        </div>
+        <div class="tbl-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>KV Method</th>
+                <th class="bar-cell">Accuracy (0 to 100%)</th>
+                <th class="num">Score</th>
+                <th class="num">GPU KV</th>
+              </tr>
+            </thead>
+            <tbody id="ruler-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+    <div class="note-box">
+      <strong>Disclosure:</strong> MATH-500 (public since 2021) and AIME 2024 are date-flagged public sets included for comparability only. Laptop 80 W hybrid_fast + Step 5 AIME-60 (54/60, 90.0% ATH, 27/30 + 27/30, 154.99 tok/s sustained, 82.2% resident, 0 env vars, 0 breaches, 0 B leak) was a text-only pass. Live silicon Qwen4-35B-A3B RULER-13 (1x 250.00 W RTX 3090, MIH1 kv=6 + Splat-KV topk=32, 0 env vars, 156/156 rows, 0 B leak, AUDIT_PASS): 64K 89.81% (41/52 exact, Wilson [78.67, 95.46]), 128K 90.00% (42/52, [78.91, 95.58]), 256K 95.00% (46/52, [85.40, 98.41], 9/13 tasks 100%; n=4/task, Vision, coding-agent, and long-adversarial evals not run, no matched BF16 RULER ref on 24 GiB). The separate 7-method paired 64K table above ran on Qwen3-8B (96 GB Blackwell). Native BF16 vision stays intact across tiers (MMMU 70.2% [632/900], OCRBench v1 872/1,000 on 250 W RTX 3090). Balanced-16GB (kv=5, 10,569,649,152 B / 9.84 GiB, HF PR #2) and Lite-8GB (kv=4, 8,556,383,232 B / 7.97 GiB, HF PR #3, refs/pr/3 verified) are open HF PRs (Stage-2 pending); Ultra-24GB is packing on Blackwell. Matching public quality evals on the 16 GB Mac Mini M4 remain queued. The 9B to 4B BF16 LoRA row is a Stage-1 Colab L4 screen (64-item MATH + MBPP, EOS 93.8%) vs 36/64 stock 4B, 37/64 norm-matched shuffled control (7.15e-6), and 36/64 9B teacher ref; vision and long-eval checks are pending.
+    </div>
+  </section>
+
+  <section id="panel-cards" class="panel" role="tabpanel" aria-labelledby="tab-cards">
+    <div class="sec-hd">
+      <span>Engineering Visual Cards Gallery (card23 to card61, 1600x900)</span>
+      <span class="legend">
+        <span class="leg-i"><span class="sw acc"></span>Verified Silicon / Stage-1</span>
+        <span class="leg-i"><span class="sw base"></span>Lean Analytical Bound</span>
+      </span>
+    </div>
+    <div id="card-grid" class="card-grid"></div>
+    <div class="note-box">
+      <strong>Epistemic key:</strong> Click any card to zoom full resolution (Esc to close). Cards marked Lean Analytical Bound are formal CPU-only proofs and bounds, not live silicon speed measurements.
+    </div>
+  </section>
+
+  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="Full-resolution card viewer">
+    <div class="lb-bar">
+      <div id="lb-title" class="lb-title"></div>
+      <button id="lb-close" class="lb-close" type="button">Close (Esc)</button>
+    </div>
+    <div class="lb-img-wrap">
+      <img id="lb-img" alt="" />
+    </div>
+  </div>
+
+  <footer class="ftr">
+    <div><strong>Credits:</strong> <strong>DFlash2</strong> (speculative drafter weights) · <strong>FITQ 2.0</strong> (Apache-2.0, Morrowmake, upstream quantization reference) · <strong>Haro Engine</strong> (CUDA/Metal runtime, Split-MoE AVX2, Splat-KV, verification kernels) · <strong>Mih</strong> (MIH1 zero-LUT codec) · <strong>@sudoingX</strong> (community probe.py).</div>
+    <div><strong>Source &amp; weights:</strong> Apache-2.0 (<a href="https://github.com/MuThetaLabs/haro">haro</a> · <a href="https://github.com/MuThetaLabs/mih">mih</a> · <a href="https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/1">HF PR #1 Pro-24GB</a> · <a href="https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/2">HF PR #2 Balanced-16GB</a> · <a href="./lean.html">146 Lean 4.36.0 gates / 7,611 theorems, 0 sorry</a>). Enforced 1 Hz NVML power caps (80 W laptop, 250 W RTX 3090); vm_stat zero swap-outs on Mac Mini M4; 131,072 max output tokens.</div>
+  </footer>
+</div>
+
+<script>
+(function () {
+  var CTX_ROWS = [
+    { tier: "l8", label: "8 GiB 80 W Laptop 4090", ctx: "64K", tps: 56.4, note: "Split-MoE AVX2 (+23.5% vs DMA)" },
+    { tier: "l8", label: "8 GiB 80 W Laptop 4090", ctx: "64K (hybrid_fast)", tps: 69.96, note: "+24.0% vs Q8_0 (56.43), 0 env vars, 8 GiB parity tie" },
+    { tier: "l8", label: "8 GiB 80 W Laptop 4090", ctx: "128K", tps: 41.7, note: "Split-MoE AVX2 (+21.5% vs DMA)" },
+    { tier: "l8", label: "8 GiB 80 W Laptop 4090", ctx: "128K (hybrid_fast)", tps: 48.61, note: "+16.7% vs Q8_0 (41.66), recall intact, 8 GiB parity tie" },
+    { tier: "l8", label: "8 GiB 80 W Laptop 4090", ctx: "256K", tps: 42.8, note: "Split-MoE AVX2 (+28.0% vs DMA)" },
+    { tier: "l12", label: "12 GiB 80 W Laptop 4090", ctx: "64K", tps: 93.7, note: "11.56 GiB peak (+6.9% vs DMA)" },
+    { tier: "l12", label: "12 GiB 80 W Laptop 4090", ctx: "64K (hybrid_fast)", tps: 109.0, note: "+16.4% vs Q8_0 (93.68), 5,108 res." },
+    { tier: "l12", label: "12 GiB 80 W Laptop 4090", ctx: "512K", tps: 73.2, note: "11.56 GiB peak (+6.0% vs DMA)" },
+    { tier: "l12", label: "12 GiB 80 W Laptop 4090", ctx: "512K (hybrid_fast)", tps: 76.24, note: "+4.1% vs Q8_0 (73.21), recall intact" },
+    { tier: "l16", label: "16 GiB 80 W Laptop 4090", ctx: "64K", tps: 129.5, note: "15.51 GiB peak, BF16 vision intact" },
+    { tier: "l16", label: "16 GiB 80 W Laptop 4090", ctx: "64K (hybrid_fast)", tps: 136.04, note: "+5.1% vs Q8_0 (129.50), 8,433 res., BF16 vision intact" },
+    { tier: "l16", label: "16 GiB 80 W Laptop 4090", ctx: "256K (topk=16)", tps: 130.15, note: "+14.6% vs topk=32 (113.6), Warm T2 484 ms, recall intact" },
+    { tier: "l16", label: "16 GiB 80 W Laptop 4090", ctx: "256K (stacked hybrid+v2_i4+tk16)", tps: 136.37, note: "+6.22 vs Q8_0 (130.15), 1,964.8 pf, BF16 vision PASS, 0 breaches" },
+    { tier: "l16", label: "16 GiB 80 W Laptop 4090", ctx: "1M (default topk=32)", tps: 93.2, note: "15.51 GiB peak, 0 env vars, BF16 vision intact" },
+    { tier: "l16", label: "16 GiB 80 W Laptop 4090", ctx: "1M (960K, topk=16)", tps: 96.2, note: "15.52 GiB peak, 0 breaches, Warm T2 641 ms, passkey intact" },
+    { tier: "l16", label: "16 GiB 80 W Laptop 4090", ctx: "1M (960K, opt-in topk=16+quad)", tps: 105.16, note: "15.51 GiB peak, 0 breaches, accept 46.6%->53.9%, stacked retry queued" },
+    { tier: "r3090", label: "24 GiB 250 W RTX 3090", ctx: "64K", tps: 339.6, note: "0 env vars, MIH1 Step 5" },
+    { tier: "r3090", label: "24 GiB 250 W RTX 3090", ctx: "256K", tps: 261.5, note: "250 W held, 0 env vars" },
+    { tier: "r3090", label: "24 GiB 250 W RTX 3090", ctx: "1M", tps: 202.3, note: "Single 3090, 0 env vars" },
+    { tier: "r3090", label: "24 GiB 250 W RTX 3090", ctx: "4M", tps: 174.8, note: "20.13 GiB VRAM flat" },
+    { tier: "m4", label: "16 GB Mac Mini M4", ctx: "0K", tps: 35.29, note: "K*=3 grouped Metal, BF16 vision, 0 swap (+22.4% vs AR)" },
+    { tier: "m4", label: "16 GB Mac Mini M4", ctx: "64K (0 env ATH)", tps: 32.17, note: "Auto K*=3, 0 env/overrides, BF16, 3/3 recall, sw_d=0 (+4.14% vs 30.89)" },
+    { tier: "m4", label: "16 GB Mac Mini M4", ctx: "256K (0 env ATH)", tps: 33.51, note: "Auto K*=3, 0 env/overrides, 11.68 GiB, pf=234.4, 3/3 recall, sw_d=0 (+14.0%)" },
+    { tier: "m4", label: "16 GB Mac Mini M4", ctx: "512K (0 env ATH)", tps: 29.37, note: "Auto K*=3, 0 env/overrides, 492,236 tok, pf=244.81, 10.82 GiB, BF16, 3/3 recall, sw_d=0 (+4.59% vs 28.08)" },
+    { tier: "m4", label: "16 GB Mac Mini M4", ctx: "1M (K*=3 ATH)", tps: 31.08, note: "10.89 GiB peak, 14.79x Splat-KV, 225.5 pf, 3/3, sw_d=0 (+3.77% vs 29.95)" }
+  ];
+
+  var AB_ROWS = [
+    { tier: "l8", label: "8 GiB 80 W Laptop 4090", base: 47.6, draft: 71.6, mult: "1.50x", note: "70.4% accept", isRef: false },
+    { tier: "l12", label: "12 GiB 80 W Laptop 4090", base: 70.8, draft: 151.5, mult: "2.14x", note: "71.3% accept", isRef: false },
+    { tier: "l16", label: "16 GiB 80 W Laptop 4090", base: 82.2, draft: 181.9, mult: "2.21x", note: "70.2% accept", isRef: false },
+    { tier: "r3090", label: "24 GiB 250 W RTX 3090 (cold R1)", base: 162.5, draft: 333.8, mult: "2.05x", note: "62.1% accept", isRef: false },
+    { tier: "r3090", label: "Ref: llama.cpp draft-head (3090)", base: 122.3, draft: 177.7, mult: "1.45x", note: "community sweep", isRef: true }
+  ];
+
+  var QUAL_ROWS = [
+    { tier: "r3090", name: "GPQA Diamond (198)", hw: "250 W RTX 3090", score: "168/198 (84.85%)", speed: "330.1 tok/s" },
+    { tier: "r3090", name: "AIME 2024+2025 (60)", hw: "250 W RTX 3090", score: "53/60 (88.3%)", speed: "352.0 tok/s" },
+    { tier: "r3090", name: "NVIDIA RULER-13 (64K/128K/256K)", hw: "250 W RTX 3090", score: "89.8% / 90.0% / 95.0%", speed: "203/212/137 tok/s (156 rows)" },
+    { tier: "r3090", name: "QuantMark v1.0 (70)", hw: "250 W RTX 3090", score: "93.51%", speed: "11.72 GiB" },
+    { tier: "r3090", name: "MMMU / OCRBench v1", hw: "250 W RTX 3090", score: "70.2% / 87.2%", speed: "BF16 vision" },
+    { tier: "l16", name: "MATH-500 (500)", hw: "16 GiB 80 W 4090", score: "489/500 (97.80%)", speed: "168.6 tok/s" },
+    { tier: "l16", name: "AIME 2024+2025 (60, Q8_0 base)", hw: "16 GiB 80 W 4090", score: "52/60 (86.67%)", speed: "147.1 tok/s" },
+    { tier: "l16", name: "AIME 2024+2025 (60, hybrid_fast ATH)", hw: "16 GiB 80 W 4090", score: "54/60 (90.0%, 27+27)", speed: "154.99 tok/s sust (82.2% res.)" },
+    { tier: "all", name: "9B to 4B BF16 LoRA (r=32)", hw: "Colab L4 (85 MB)", score: "40/64 (62.50%, +4/-0)", speed: "KL -10.7% (0.05781)" },
+    { tier: "m4", name: "Native BF16 Vision", hw: "16 GB Mac Mini M4", score: "Intact (0 swap)", speed: "Eval queued" }
+  ];
+
+  var RULER_ROWS = [
+    { name: "Two-Tier Splat-KV", pct: 96.15, kv: "500.8 MiB", hi: true },
+    { name: "KIVI", pct: 95.38, kv: "2,892 MiB", hi: false },
+    { name: "Full BF16 KV", pct: 93.85, kv: "9,216 MiB", hi: false },
+    { name: "SnapKV", pct: 90.77, kv: "1,152 MiB", hi: false },
+    { name: "Quest", pct: 88.78, kv: "1,295 MiB", hi: false },
+    { name: "Single-Tier Splat-KV4", pct: 41.99, kv: "405 MiB", hi: false },
+    { name: "StreamingLLM", pct: 0.19, kv: "1,152 MiB", hi: false }
+  ];
+
+  var CALC_STOPS = [1, 4, 16, 64, 256, 512, 1000];
+  var activeTier = "all";
+
+  function barSvg(value, maxVal, colorVar, widthPx, heightPx) {
+    var w = Math.max(2, Math.round((value / maxVal) * widthPx));
+    return '<svg viewBox="0 0 ' + widthPx + ' ' + heightPx + '" width="' + widthPx + '" height="' + heightPx + '" aria-hidden="true">' +
+      '<rect x="0" y="1" width="' + widthPx + '" height="' + (heightPx - 2) + '" fill="var(--rule)"/>' +
+      '<rect x="0" y="1" width="' + w + '" height="' + (heightPx - 2) + '" fill="var(' + colorVar + ')"/>' +
+      '</svg>';
+  }
+
+  function pairedBarSvg(baseVal, draftVal, maxVal, isRef) {
+    var bw = Math.max(2, Math.round((baseVal / maxVal) * 200));
+    var dw = Math.max(2, Math.round((draftVal / maxVal) * 200));
+    var fill = isRef ? "--soft" : "--accent";
+    return '<svg viewBox="0 0 200 24" width="200" height="24" aria-hidden="true">' +
+      '<rect x="0" y="1" width="' + bw + '" height="9" fill="var(--rule-hi)"/>' +
+      '<rect x="0" y="12" width="' + dw + '" height="10" fill="var(' + fill + ')"/>' +
+      '</svg>';
+  }
+
+  function fmtSizeGiB(gib) {
+    if (gib >= 1000) {
+      return (gib / 1000).toFixed(2) + " TB";
+    }
+    if (gib >= 100) {
+      return gib.toFixed(0) + " GiB";
+    }
+    return gib.toFixed(1) + " GiB";
+  }
+
+  function fmtSizeMiB(mib) {
+    if (mib >= 1024) {
+      return (mib / 1024).toFixed(1) + " GiB";
+    }
+    return mib.toFixed(1) + " MiB";
+  }
+
+  function renderCtx() {
+    var rows = CTX_ROWS.filter(function (r) { return activeTier === "all" || r.tier === activeTier; });
+    var body = document.getElementById("ctx-body");
+    if (!rows.length) {
+      body.innerHTML = '<tr><td colspan="5">No context-ladder rows for this filter.</td></tr>';
+      return;
+    }
+    body.innerHTML = rows.map(function (r) {
+      return '<tr>' +
+        '<td class="tier-cell">' + r.label + '</td>' +
+        '<td>' + r.ctx + '</td>' +
+        '<td class="num acc">' + r.tps.toFixed(1) + '</td>' +
+        '<td class="bar-cell">' + barSvg(r.tps, 360, "--accent", 200, 14) + '</td>' +
+        '<td>' + r.note + '</td>' +
+        '</tr>';
+    }).join("");
+  }
+
+  function renderAb() {
+    var rows = AB_ROWS.filter(function (r) { return activeTier === "all" || r.tier === activeTier; });
+    var body = document.getElementById("ab-body");
+    if (!rows.length) {
+      body.innerHTML = '<tr><td colspan="6">No paired probe.py rows for this hardware tier (run on 8/12/16 GiB 80 W Laptop 4090 and 24 GiB 250 W RTX 3090).</td></tr>';
+      return;
+    }
+    body.innerHTML = rows.map(function (r) {
+      return '<tr class="' + (r.isRef ? "ref-row" : "") + '">' +
+        '<td class="tier-cell">' + r.label + '</td>' +
+        '<td class="bar-cell">' + pairedBarSvg(r.base, r.draft, 360, r.isRef) + '</td>' +
+        '<td class="num">' + r.base.toFixed(1) + '</td>' +
+        '<td class="num ' + (r.isRef ? "" : "acc") + '">' + r.draft.toFixed(1) + '</td>' +
+        '<td class="num ' + (r.isRef ? "" : "acc") + '">' + r.mult + '</td>' +
+        '<td class="num">' + r.note + '</td>' +
+        '</tr>';
+    }).join("");
+  }
+
+  function renderQual() {
+    var rows = QUAL_ROWS.filter(function (r) { return activeTier === "all" || r.tier === activeTier || r.tier === "all"; });
+    var qb = document.getElementById("qual-body");
+    if (!rows.length) {
+      qb.innerHTML = '<tr><td colspan="4">Matching public eval rows for this simulated tier are queued (see 16 GiB 80 W 4090 and RTX 3090 rows).</td></tr>';
+    } else {
+      qb.innerHTML = rows.map(function (r) {
+        return '<tr>' +
+          '<td class="tier-cell">' + r.name + '</td>' +
+          '<td>' + r.hw + '</td>' +
+          '<td class="num acc">' + r.score + '</td>' +
+          '<td class="num">' + r.speed + '</td>' +
+          '</tr>';
+      }).join("");
+    }
+    var rb = document.getElementById("ruler-body");
+    rb.innerHTML = RULER_ROWS.map(function (r) {
+      return '<tr>' +
+        '<td class="tier-cell">' + r.name + '</td>' +
+        '<td class="bar-cell">' + barSvg(r.pct, 100, r.hi ? "--accent" : "--soft", 160, 14) + '</td>' +
+        '<td class="num ' + (r.hi ? "acc" : "") + '">' + r.pct.toFixed(2) + '%</td>' +
+        '<td class="num">' + r.kv + '</td>' +
+        '</tr>';
+    }).join("");
+  }
+
+  function updateCalc() {
+    var idx = Number(document.getElementById("calc-slider").value);
+    var mTok = CALC_STOPS[idx] || 1000;
+    document.getElementById("calc-tokens-label").textContent = (mTok === 1000 ? "1B" : mTok + "M") + " tokens";
+    document.getElementById("calc-nvme").textContent = fmtSizeGiB(mTok * 2.5);
+    document.getElementById("calc-ram").textContent = fmtSizeMiB(mTok * 32.5);
+    document.getElementById("calc-bf16").textContent = fmtSizeGiB(mTok * 20.0);
+  }
+
+  var CARD_PREFIX = "./assets/";
+  var CARD_ITEMS = [
+    { id: "Card 23", file: "card23_splatkv_1m_4m_ladder.png", badge: "Verified Silicon", live: true, cap: "Splat-KV 1M to 4M decode ladder across RTX 3090 (250 W) and Laptop RTX 4090 (80 W)." },
+    { id: "Card 24", file: "card24_splatkv_ruler_7method_64k.png", badge: "Verified Silicon", live: true, cap: "64K 13-task RULER across 7 KV methods on Qwen3-8B (96.15% at 500.8 MiB)." },
+    { id: "Card 25", file: "card25_mac_m4_1m_zero_swap.png", badge: "Verified Silicon", live: true, cap: "Stock 16 GB Mac Mini M4 running Qwen4-35B-A3B through 945K tokens with zero OS swap-outs." },
+    { id: "Card 26", file: "card26_mih1_quant_step5_ladder.png", badge: "Verified Silicon", live: true, cap: "MIH1 Step 5 (11.72 GiB) QuantMark v1.0 93.51%, GPQA Diamond 84.85%, and AIME results." },
+    { id: "Card 27", file: "card27_8gb_12gb_split_moe_ladder.png", badge: "Verified Silicon", live: true, cap: "Split-MoE AVX2 offload ladder on 8, 12, and 16 GiB 80 W Laptop RTX 4090." },
+    { id: "Card 28", file: "card28_sudoingx_paired_probe_ab.png", badge: "Verified Silicon", live: true, cap: "Paired probe.py A/B (no-draft vs DFlash2) on 80 W Laptop 4090 and 250 W RTX 3090." },
+    { id: "Card 29", file: "card29_dense_trunk_vram_anatomy.png", badge: "Verified Silicon", live: true, cap: "CUDA Q8_0 dense-trunk repack (-647.4 MiB, +561..+562 experts, +24.0% on 8 GiB, parity tie)." },
+    { id: "Card 30", file: "card30_lean_first_engineering.png", badge: "Lean + Silicon Gates", live: true, cap: "Lean 4.36.0 + CPU oracle + GPU silicon gate showing 5 public verified outcomes." },
+    { id: "Card 31", file: "card31_560b_3tier_nvme_bounds.png", badge: "Lean Analytical Bound", live: false, cap: "560B MoE 3-tier NVMe bounds on 1x or 2x RTX 3090 (6/6 theorems, live = 0)." },
+    { id: "Card 32", file: "card32_ri564_bigger2small_bf16_lora.png", badge: "Stage-1 Verified", live: true, cap: "9B to 4B BF16 LoRA distillation screen (40/64 vs 36/64 stock and 37/64 shuffled control)." },
+    { id: "Card 33", file: "card33_m4_120gbs_moe_spec_roofline.png", badge: "Lean Analytical Bound", live: false, cap: "120 GB/s M4 MoE speculative decoding roofline (24/24 theorems; K-sweep queued)." },
+    { id: "Card 34", file: "card34_mih1_5step_monotonic_ladder.png", badge: "Stage-1 Verified", live: true, cap: "5-step monotonic MIH1 KL ladder at exact 11.72 GiB (+0 B, -8.81% cumulative KL)." },
+    { id: "Card 35", file: "card35_ri557_layer_mixed_mih1_vs_mih6.png", badge: "Lean Analytical Bound", live: false, cap: "Layer-mixed MIH1 vs per-expert MIH6 stride analysis (24 theorems, calibrate only)." },
+    { id: "Card 36", file: "card36_ri558_hierarchical_scale_kl.png", badge: "Lean Analytical Bound", live: false, cap: "Hierarchical +0 B scale refinement (153,480 scales, 23 theorems, pilot only)." },
+    { id: "Card 37", file: "card37_ri519_1m_prefill_amdahl.png", badge: "Lean Analytical Bound", live: false, cap: "1M prefill Amdahl ceilings on 80 W 4090 and 250 W 3090 (25 theorems)." },
+    { id: "Card 38", file: "card38_ri518_dense_floor_vs_dflash2.png", badge: "Lean Kill (DROP)", live: false, cap: "MoE expert-skip self-drafting dense floor vs frozen DFlash2 (25 theorems, DROP)." },
+    { id: "Card 39", file: "card39_ri578_ruler_topk16_optin.png", badge: "Lean Analytical Bound", live: false, cap: "RULER-13 Splat-KV topk=16 opt-in vs topk=32 default headroom (43 theorems)." },
+    { id: "Card 40", file: "card40_ri593_3090_concurrency_kswitch.png", badge: "Lean Analytical Bound", live: false, cap: "250 W RTX 3090 concurrency & K*(C) draft-length switch gate (41 theorems)." },
+    { id: "Card 41", file: "card41_ri545_blackwell_188sm_roofline.png", badge: "Lean Analytical Bound", live: false, cap: "96 GB Blackwell 188-SM decode gate: Split-K DROP, 128 MiB L2 GO (19 theorems)." },
+    { id: "Card 42", file: "card42_ri547_calib_ess_vision_chunks.png", badge: "Lean Analytical Bound", live: false, cap: "Calibration Hessian ESS & native BF16 vision chunk coverage catch (58 theorems)." },
+    { id: "Card 43", file: "card43_ri523_4m_cow_host_ram.png", badge: "Lean + Silicon Gate", live: false, cap: "4M CoW cartridge host-RAM scaling on 64/128/192 GiB RAM (50 theorems)." },
+    { id: "Card 44", file: "card44_ri502_suffix_cascade_vs_dflash2.png", badge: "Lean Analytical Bound", live: false, cap: "64K suffix-to-DFlash2 cascade vs standalone draft gate (28 theorems)." },
+    { id: "Card 45", file: "card45_ri537_3090_450tps_frontier.png", badge: "Lean Analytical Bound", live: false, cap: "250 W RTX 3090 450 tok/s single-stream gap & trunk savings gate (29 theorems)." },
+    { id: "Card 46", file: "card46_ri535_q5k_hc_epilogue.png", badge: "Lean Analytical Bound", live: false, cap: "Q5_K HyperConn vs GDN fusion & prefill epilogue gate (35 theorems)." },
+    { id: "Card 47", file: "card47_ri577_paired_bf16_noninferiority.png", badge: "Lean Analytical Bound", live: false, cap: "Paired BF16 Holm-6 non-inferiority & KL-to-greedy bounds (49 theorems)." },
+    { id: "Card 48", file: "card48_gearbox_bf16_lora_runtime_roofline.png", badge: "Lean + Silicon Gate", live: false, cap: "Gearbox BF16 LoRA runtime placement: dense/top-M8 GO, all-10,240 DROP (61 theorems)." },
+    { id: "Card 49", file: "card49_ri552_asym_558_zero_bytes.png", badge: "Lean Analytical Bound", live: false, cap: "Asymmetric (5,5,8) projections vs (6,6,6) at exact +0 B (37 theorems)." },
+    { id: "Card 50", file: "card50_ri582_rg3_quadrupole_kill.png", badge: "Lean Kill (DROP)", live: false, cap: "Splat-KV RG3 & quadrupole FMM pruning kill gate (36 theorems, DROP)." },
+    { id: "Card 51", file: "card51_ri465_adaptive_topp_moe_skip.png", badge: "Lean Analytical Bound", live: false, cap: "Adaptive top-p MoE skipping: 0.1% tail risk, k=8 stays default (44 theorems)." },
+    { id: "Card 52", file: "card52_ri489_cow_inner_swarm_1900tps.png", badge: "Lean Analytical Bound", live: false, cap: "CoW shared-attention inner swarm: conditional 1,911 tok/s @ B=24, 256K (63 theorems)." },
+    { id: "Card 53", file: "card53_ri595_aime60_54_60_laptop80w.png", badge: "Stage-2 Verified", live: true, cap: "Laptop 80 W hybrid_fast + Step 5 AIME-60: 54/60 (90.0%) ATH at 154.99 tok/s sust. (text-only)." },
+    { id: "Card 54", file: "card54_ri366_748b_3tier_nvme_paging.png", badge: "Lean Analytical Bound", live: false, cap: "748B / 671B 3-tier NVMe paging gate: 10.24 tok/s @ B=3 on 24G+128G+NVMe (63 theorems)." },
+    { id: "Card 55", file: "card55_ri426_m4_pure_metal_uma.png", badge: "Lean Kill (DROP)", live: false, cap: "16 GB M4 concurrent ANE/SME draft dropped; pure Metal GPU-only stays default (50 theorems)." },
+    { id: "Card 56", file: "card56_ri366b_per_customer_hctx_0ulp.png", badge: "Lean Analytical Bound", live: false, cap: "Per-tenant expert heat & 0-ULP placement gate: 20 KiB profile repays in 2/1 tok (41 theorems)." },
+    { id: "Card 57", file: "card57_ri469_16x256k_1014tps_serving.png", badge: "Lean Analytical Bound", live: false, cap: "16x256K serving gate: K=0 AR hits 63.42/str (1,014.77 agg) on 250 W 3090 w/ 16-row window (52 thms)." },
+    { id: "Card 58", file: "card58_ri491_500k_vram_resident_3090.png", badge: "Lean Analytical Bound", live: false, cap: "24 GiB 3090 VRAM-resident 500K + BF16 vision: 519,488 tok via hybrid_fast; INT8 DFlash2 dropped (22 thms)." },
+    { id: "Card 59", file: "card59_step5_lcb175_119_68pct_3090.png", badge: "Stage-2 Verified", live: true, cap: "250 W 3090 LiveCodeBench-v6: 119/175 (68.00%), +14 Hard, 362.75 tok/s (2-part merge post grader fix)." },
+    { id: "Card 60", file: "card60_lean_rl_is_and_tree_b16_kills.png", badge: "Lean Kill (DROP)", live: false, cap: "Quantized RL rollout IS & wide B=16..64 spec trees killed pre-GPU (81 theorems, keep B*=8)." },
+    { id: "Card 61", file: "card61_lean_2hop_and_fused_moe_kills.png", badge: "Lean Kill (DROP)", live: false, cap: "2-hop DFlash2 & 1-block fused GU+SwiGLU+Down killed pre-GPU; guarded commit GO (58 theorems)." }
+  ];
+
+  function renderCards() {
+    var grid = document.getElementById("card-grid");
+    if (!grid) { return; }
+    grid.innerHTML = CARD_ITEMS.map(function (c) {
+      var src = CARD_PREFIX + c.file;
+      return '<article class="vcard">' +
+        '<button class="vcard-btn" type="button" data-card-src="' + src + '" data-card-title="' + c.id + ' | ' + c.badge + '">' +
+        '<img src="' + src + '" alt="' + c.id + ': ' + c.cap + '" loading="lazy" decoding="async" />' +
+        '</button>' +
+        '<div class="vcard-meta">' +
+        '<div class="vcard-top">' +
+        '<span class="vcard-id">' + c.id + '</span>' +
+        '<span class="badge' + (c.live ? " live" : "") + '">' + c.badge + '</span>' +
+        '</div>' +
+        '<div class="vcard-cap">' + c.cap + '</div>' +
+        '</div>' +
+        '</article>';
+    }).join("");
+    Array.prototype.slice.call(grid.querySelectorAll("button.vcard-btn")).forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var lb = document.getElementById("lightbox");
+        document.getElementById("lb-img").src = btn.getAttribute("data-card-src");
+        document.getElementById("lb-img").alt = btn.getAttribute("data-card-title");
+        document.getElementById("lb-title").textContent = btn.getAttribute("data-card-title");
+        lb.classList.add("open");
+      });
+    });
+  }
+
+  function closeLightbox() {
+    var lb = document.getElementById("lightbox");
+    if (lb) { lb.classList.remove("open"); }
+  }
+
+  var lbClose = document.getElementById("lb-close");
+  if (lbClose) { lbClose.addEventListener("click", closeLightbox); }
+  var lbEl = document.getElementById("lightbox");
+  if (lbEl) {
+    lbEl.addEventListener("click", function (ev) {
+      if (ev.target === lbEl || ev.target.classList.contains("lb-img-wrap")) { closeLightbox(); }
+    });
+  }
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape") { closeLightbox(); }
+  });
+
+  function renderAll() {
+    renderCtx();
+    renderAb();
+    renderQual();
+    renderCards();
+    updateCalc();
+  }
+
+  var pills = Array.prototype.slice.call(document.querySelectorAll("button.pill"));
+  pills.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      activeTier = btn.getAttribute("data-tier");
+      pills.forEach(function (p) {
+        p.setAttribute("aria-pressed", p === btn ? "true" : "false");
+      });
+      renderAll();
+    });
+  });
+
+  var tabs = Array.prototype.slice.call(document.querySelectorAll("button.tab"));
+  var panels = Array.prototype.slice.call(document.querySelectorAll("section.panel"));
+  tabs.forEach(function (tab) {
+    tab.addEventListener("click", function () {
+      var target = tab.getAttribute("data-tab");
+      tabs.forEach(function (t) { t.setAttribute("aria-selected", t === tab ? "true" : "false"); });
+      panels.forEach(function (p) { p.classList.toggle("active", p.id === "panel-" + target); });
+    });
+  });
+
+  document.getElementById("calc-slider").addEventListener("input", updateCalc);
+  renderAll();
+})();
+</script>
+</body>
+</html>

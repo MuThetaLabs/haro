@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Developer Reproduction &amp; Verification Guide | MuTheta Lab</title>
+<meta name="description" content="Build Haro Engine v1.0.0 from source, serve Qwen4-35B-A3B with zero hidden env vars, verify receipts, and audit 146 public Lean 4.36.0 gates (7,611 theorems)." />
+<meta property="og:title" content="Developer Reproduction &amp; Verification Guide | MuTheta Lab" />
+<meta property="og:description" content="Step-by-step CUDA and Metal build commands, zero-env-var serving checklist, and Lean 4.36.0 audit instructions." />
+<meta property="og:type" content="website" />
+<meta property="og:image" content="./assets/card27_8gb_12gb_split_moe_ladder.png" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:site" content="@MuTheta_x" />
+<meta name="twitter:title" content="Developer Reproduction &amp; Verification Guide | MuTheta Lab" />
+<meta name="twitter:description" content="Build Haro Engine v1.0.0, run zero-env-var checks, and audit 146 public Lean 4.36.0 gates (7,611 theorems, 0 sorry)." />
+<meta name="twitter:image" content="./assets/card27_8gb_12gb_split_moe_ladder.png" />
+<style>
+  :root {
+    --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", Consolas, ui-monospace, monospace;
+    --bg: oklch(15.53% 0.0042 84.6);
+    --surface: oklch(19.26% 0.0060 84.6);
+    --rule: oklch(28.53% 0.0039 84.6);
+    --rule-hi: oklch(37.59% 0.0072 84.6);
+    --ink: oklch(95.56% 0.0057 84.6);
+    --soft: oklch(81.79% 0.0132 86.8);
+    --muted: oklch(64.50% 0.0114 81.8);
+    --accent: oklch(78.20% 0.1380 73.1);
+  }
+  html { font-variant-numeric: lining-nums tabular-nums; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg); color: var(--ink);
+    font-family: var(--font-sans); line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 32px 24px 56px; }
+  .topbar {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
+    padding-bottom: 16px; border-bottom: 1px solid var(--rule-hi); margin-bottom: 24px;
+  }
+  .brand-row { display: flex; align-items: center; gap: 10px; }
+  .brand-row svg { width: 24px; height: 24px; display: block; flex: 0 0 24px; }
+  .kicker { font-family: var(--font-mono); font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--accent); }
+  .nav-links { display: flex; gap: 10px; flex-wrap: wrap; }
+  .nav-link {
+    display: inline-block; padding: 6px 12px; border: 1px solid var(--rule-hi);
+    background: var(--surface); color: var(--ink); text-decoration: none;
+    font-family: var(--font-mono); font-size: 12px; font-weight: 700;
+  }
+  .nav-link:hover, .nav-link.active { border-color: var(--accent); color: var(--accent); }
+
+  h1 { font-size: clamp(26px, 3.6vw, 34px); line-height: 1.15; letter-spacing: -0.02em; margin-bottom: 8px; }
+  .sub { font-size: 15px; color: var(--soft); max-width: 78ch; margin-bottom: 22px; }
+  h2 {
+    font-family: var(--font-mono); font-size: 14px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.06em; color: var(--accent);
+    margin: 30px 0 12px; padding-bottom: 8px; border-bottom: 1px solid var(--rule-hi);
+  }
+  h3 { font-size: 16px; font-weight: 700; color: var(--ink); margin: 18px 0 8px; }
+  p { color: var(--soft); font-size: 14.5px; margin-bottom: 10px; }
+  ol, ul { padding-left: 22px; margin-bottom: 14px; color: var(--soft); font-size: 14.5px; }
+  li { margin-bottom: 6px; }
+  code { font-family: var(--font-mono); font-size: 13px; color: var(--ink); background: var(--surface); padding: 1px 5px; border: 1px solid var(--rule); }
+  a.inline { color: var(--accent); text-decoration: none; border-bottom: 1px solid var(--rule-hi); }
+  a.inline:hover { border-color: var(--accent); }
+
+  .tbl-wrap { overflow-x: auto; border: 1px solid var(--rule); background: var(--surface); margin: 12px 0 18px; }
+  table { width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: 13px; }
+  th, td { padding: 10px 14px; border-bottom: 1px solid var(--rule); text-align: left; vertical-align: top; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); background: var(--bg); white-space: nowrap; }
+  td.item { font-family: var(--font-sans); font-weight: 700; color: var(--ink); }
+  tr:last-child td { border-bottom: 0; }
+
+  .cmd-box { border: 1px solid var(--rule-hi); background: var(--surface); margin: 10px 0 16px; }
+  .cmd-hdr {
+    display: flex; justify-content: space-between; align-items: center; gap: 12px;
+    padding: 8px 14px; border-bottom: 1px solid var(--rule); background: var(--bg);
+    font-family: var(--font-mono); font-size: 11.5px; text-transform: uppercase;
+    letter-spacing: 0.06em; color: var(--muted);
+  }
+  .copy-btn {
+    border: 1px solid var(--accent); background: transparent; color: var(--accent);
+    font-family: var(--font-mono); font-size: 11.5px; font-weight: 700;
+    padding: 4px 10px; cursor: pointer; text-transform: uppercase;
+  }
+  .copy-btn:hover { background: var(--accent); color: var(--bg); }
+  pre { padding: 14px 16px; overflow-x: auto; font-family: var(--font-mono); font-size: 13px; line-height: 1.5; color: var(--ink); }
+
+  .note-box { padding: 12px 16px; background: var(--surface); border-left: 3px solid var(--accent); font-size: 13.5px; color: var(--soft); line-height: 1.5; margin: 14px 0 18px; }
+  .ftr { margin-top: 30px; padding-top: 14px; border-top: 1px solid var(--rule); font-family: var(--font-mono); font-size: 12px; color: var(--muted); line-height: 1.55; }
+  .ftr a { color: var(--accent); text-decoration: none; border-bottom: 1px solid var(--rule-hi); }
+  .ftr a:hover { border-color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav class="topbar" aria-label="Site navigation">
+    <div class="brand-row">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" shape-rendering="geometricPrecision" aria-hidden="true">
+        <polygon points="96,48 160,80 160,208 96,176" fill="var(--accent)"/>
+        <line x1="106" y1="128" x2="150" y2="128" stroke="var(--bg)" stroke-width="14"/>
+        <path d="M 32,80 L 96,48 L 160,80 L 224,48 L 224,176 L 160,208 L 96,176 L 32,208 Z" fill="none" stroke="var(--ink)" stroke-width="14" stroke-linejoin="miter"/>
+        <line x1="32" y1="208" x2="32" y2="232" stroke="var(--ink)" stroke-width="14" stroke-linecap="square"/>
+        <line x1="96" y1="48" x2="96" y2="176" stroke="var(--ink)" stroke-width="14"/>
+        <line x1="160" y1="80" x2="160" y2="208" stroke="var(--ink)" stroke-width="14"/>
+      </svg>
+      <span class="kicker">MuTheta Lab (@MuTheta_x)</span>
+    </div>
+    <div class="nav-links">
+      <a class="nav-link" href="./index.html">Benchmark Explorer</a>
+      <a class="nav-link" href="./blog.html">Engineering Blog</a>
+      <a class="nav-link" href="./tiers.html">VRAM Tier Guide</a>
+      <a class="nav-link" href="./lean.html">Lean Proofs</a>
+      <a class="nav-link active" href="./reproduce.html">Reproduce</a>
+      <a class="nav-link" href="https://github.com/MuThetaLabs/haro">GitHub: haro</a>
+      <a class="nav-link" href="https://github.com/MuThetaLabs/mih">GitHub: mih</a>
+    </div>
+  </nav>
+
+  <h1>Developer Reproduction &amp; Verification Guide</h1>
+  <p class="sub">Build <code>MuThetaLabs/haro</code> (<code>v1.0.0</code>) from source, serve <code>Qwen4-35B-A3B</code> with zero required environment variables, verify hardware receipts, and audit our 146 public <code>Lean 4.36.0</code> proof gates (7,611 proven theorems, 0 sorry).</p>
+
+  <h2>1. Prerequisites and verified artifact sizes</h2>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr><th>Component</th><th>Exact size or toolchain</th><th>Status</th></tr>
+      </thead>
+      <tbody>
+        <tr><td class="item">Linux CUDA toolchain</td><td>CMake &gt;= 3.24, Ninja, GCC &gt;= 11, CUDA &gt;= 12.4 (&gt;= 12.8 for sm_120)</td><td>Required for CUDA</td></tr>
+        <tr><td class="item">Windows CUDA toolchain</td><td>VS 2022 (x64 tools), CMake &gt;= 3.24, Ninja, CUDA &gt;= 12.4</td><td>Required for Windows</td></tr>
+        <tr><td class="item">macOS Metal toolchain</td><td>Xcode Command Line Tools (clang), CMake &gt;= 3.24 (arm64)</td><td>Required for Apple M4</td></tr>
+        <tr><td class="item">Pro-24GB (MIH1 kv=6, Step 5)</td><td>12,582,915,072 B (11.72 GiB routed overlay)</td><td>Available (HF PR #1 open)</td></tr>
+        <tr><td class="item">Lite-8GB (MIH1 kv=4, Damped-TAP)</td><td>8,556,383,232 B (7.97 GiB routed overlay)</td><td>OPEN <a class="inline" href="https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/3">HF PR #3</a> (refs/pr/3 verified; fast70 KL 0.2250, 79.85% fid; Stage-2 pending)</td></tr>
+        <tr><td class="item">Balanced-16GB (MIH1 kv=5, Damped-TAP)</td><td>10,569,649,152 B (9.84 GiB routed overlay)</td><td>OPEN <a class="inline" href="https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/2">HF PR #2</a> (fast70 KL 0.1363, 87.26% fid; Stage-2 pending)</td></tr>
+        <tr><td class="item">Ultra-24GB (MIH1 kv=8, plain Step 5)</td><td>16,609,446,912 B (15.47 GiB routed overlay)</td><td>Full 40L packing on Blackwell (4L probe 0.022170 KL / 97.81% fid, 0 nonfinite)</td></tr>
+        <tr><td class="item">Native BF16 vision projector</td><td>mmproj-BF16.gguf (untouched BF16 encoder/projector)</td><td>Required for vision</td></tr>
+        <tr><td class="item">DFlash2 drafter</td><td>qwen4_dflash2_5l.vxdf (193.7 MiB repack)</td><td>Openly credited (DFlash2)</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <ol>
+    <li>Install CMake <code>&gt;= 3.24</code>, Ninja, and the compiler for your platform.</li>
+    <li>Clone <code>https://github.com/MuThetaLabs/haro</code> at tag <code>v1.0.0</code> (commit <code>acf6ece</code>).</li>
+    <li>Clone <code>https://github.com/MuThetaLabs/mih</code> at tag <code>v1.0.0</code> (commit <code>44f3301</code>) for codec references.</li>
+    <li>Download the base spine, <code>Pro-24GB</code> <code>.mih</code> overlay, <code>mmproj-BF16.gguf</code>, and <code>DFlash2</code> drafter files.</li>
+  </ol>
+
+  <div class="note-box">
+    <strong>Credits (Apache-2.0):</strong> <strong>FITQ 2.0 (Apache-2.0, Morrowmake)</strong> provides the upstream quantization reference. <strong>DFlash2</strong> provides the speculative drafter weights. <strong>Haro Engine</strong> provides the CUDA/Metal runtime and verification kernels. <strong>Mih</strong> provides the <code>MIH1</code> zero-LUT codec.
+  </div>
+
+  <h2>2. Build from source</h2>
+
+  <h3>Linux CUDA (sm_86, sm_89, sm_120)</h3>
+  <div class="cmd-box">
+    <div class="cmd-hdr"><span>Bash (Configure, Build, Test)</span><button class="copy-btn" type="button" data-copy-target="cmd-linux">Copy</button></div>
+    <pre id="cmd-linux">cmake -S . -B build/cuda -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DHARO_BACKEND=cuda \
+  -DHARO_BUILD_VISION=ON \
+  -DCMAKE_CUDA_ARCHITECTURES="86;89;120"
+
+cmake --build build/cuda --parallel
+ctest --test-dir build/cuda --output-on-failure</pre>
+  </div>
+  <div class="cmd-box">
+    <div class="cmd-hdr"><span>Bash (Lock GPU Power Cap: 250 W RTX 3090)</span><button class="copy-btn" type="button" data-copy-target="cmd-pl">Copy</button></div>
+    <pre id="cmd-pl">sudo nvidia-smi -i 0 -pl 250</pre>
+  </div>
+
+  <h3>Windows CUDA (sm_89 laptop RTX 4090)</h3>
+  <p>Open an <code>x64 Native Tools Command Prompt for VS 2022</code> and stop parallel CPU builds before running an <code>80 W</code> laptop GPU benchmark.</p>
+  <div class="cmd-box">
+    <div class="cmd-hdr"><span>PowerShell (Configure &amp; Build sm_89)</span><button class="copy-btn" type="button" data-copy-target="cmd-win">Copy</button></div>
+    <pre id="cmd-win">cmake -S . -B build/cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DHARO_BACKEND=cuda -DHARO_BUILD_VISION=ON -DCMAKE_CUDA_ARCHITECTURES=89
+cmake --build build/cuda --parallel</pre>
+  </div>
+
+  <h3>macOS Apple Silicon (Metal, arm64)</h3>
+  <div class="cmd-box">
+    <div class="cmd-hdr"><span>Bash (Configure &amp; Build arm64 Metal)</span><button class="copy-btn" type="button" data-copy-target="cmd-mac">Copy</button></div>
+    <pre id="cmd-mac">cmake -S . -B build/metal \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DHARO_BACKEND=metal
+
+cmake --build build/metal --parallel</pre>
+  </div>
+
+  <h2>3. Zero-env-var serving and verification checklist</h2>
+  <p>Auto-tier defaults select proven kernel, KV, and Split-MoE settings directly from your chosen <code>.mih</code> pack and available VRAM. Do not pass hidden environment variables to reproduce published default results.</p>
+  <div class="cmd-box">
+    <div class="cmd-hdr"><span>Bash (Auto-Tier Launch, Zero Env Vars)</span><button class="copy-btn" type="button" data-copy-target="cmd-serve">Copy</button></div>
+    <pre id="cmd-serve">haro-server \
+  --model /path/to/qwen4_trunk.gguf \
+  --mih /path/to/qwen4_mih1_tier.mih \
+  --vision /path/to/mmproj-BF16.gguf \
+  --draft-vxdf /path/to/qwen4_dflash2_5l.vxdf \
+  --ctx-size 1048576 \
+  --yarn auto \
+  --host 127.0.0.1 \
+  --port 8080</pre>
+  </div>
+  <ol>
+    <li>Add <code>--cache-ram 0 --ctx-checkpoints 0 --fit off</code> on <code>16 GB</code> Apple M4.</li>
+    <li>Send requests with <code>temperature=0</code>, <code>seed=0</code>, and <code>max_tokens=131072</code>.</li>
+    <li>Never use <code>4K</code> or <code>16K</code> output caps on coding or reasoning tests.</li>
+    <li>Reset KV/prefix caches between runs, or use strictly disjoint prompts for repeat-1 measurement.</li>
+    <li>Reject any arm where repeat-2 exceeds repeat-1 by more than <code>5%</code> on identical prompts.</li>
+    <li>Log cold TTFT (including cooldowns) separately from warm turn-2 TTFT.</li>
+    <li>Log both full-window and <code>&gt;= 15 s</code> loop-free decode <code>tok/s</code>.</li>
+    <li>Verify <code>enforced.power.limit</code> with <code>nvidia-smi</code> at <code>1 Hz</code> throughout NVIDIA runs.</li>
+    <li>Confirm VRAM returns to idle after shutdown (<code>0</code> leaked bytes on release gates).</li>
+  </ol>
+  <div class="cmd-box">
+    <div class="cmd-hdr"><span>Bash (Health Check &amp; macOS Zero-Swap Check)</span><button class="copy-btn" type="button" data-copy-target="cmd-verify">Copy</button></div>
+    <pre id="cmd-verify">curl -s http://127.0.0.1:8080/health
+vm_stat | grep Pageouts</pre>
+  </div>
+
+  <div class="note-box">
+    <strong>Optional speed flag disclosure:</strong> Setting <code>HARO_SPLAT_ROUTER_TOPK_PAGES=16</code> is strictly opt-in. It lifts <code>1M</code> laptop decode from <code>93.2 tok/s</code> to <code>105.16 tok/s</code>, while our formal <code>Lean 4.36.0</code> bounds keep <code>topk=32</code> default so isolated multi-item retrieval retains wider headroom (<code>64</code> distinct / <code>32</code> isolated pages vs <code>32</code> / <code>16</code>).
+  </div>
+
+  <h2>4. Auditing our 146 public Lean 4.36.0 gates</h2>
+  <p>Our public ledger holds <strong>146 <code>Lean 4.36.0</code> gates (7,611 proven theorems, 0 sorry, 0 custom axioms)</strong>. Every proof runs on CPU only and checks an analytical roofline or feasibility bound, not live GPU throughput.</p>
+  <ol>
+    <li>Review the full gate table on the <a class="inline" href="./lean.html">Lean-First Engineering Ledger</a>.</li>
+    <li>Run standalone <code>Lean 4.36.0</code> on CPU with zero GPU access.</li>
+    <li>Confirm exit code <code>0</code> and confirm axiom reports list only standard axioms (<code>propext</code>, <code>Classical.choice</code>, <code>Quot.sound</code>).</li>
+    <li>Confirm zero <code>sorry</code> placeholders and zero custom <code>axiom</code> declarations appear.</li>
+    <li>Run the paired Python oracle script and compare the printed <code>ORACLE_VERDICT</code> line.</li>
+  </ol>
+  <div class="cmd-box">
+    <div class="cmd-hdr"><span>PowerShell (CPU-Only Lean 4.36.0 Gate Check)</span><button class="copy-btn" type="button" data-copy-target="cmd-lean">Copy</button></div>
+    <pre id="cmd-lean">$env:CUDA_VISIBLE_DEVICES='-1'
+$env:OMP_NUM_THREADS='1'
+lean -j1 &lt;gate_file&gt;.lean</pre>
+  </div>
+
+  <h2>5. Limits and pending Stage-2 benchmarks</h2>
+  <ul>
+    <li><strong>Verified <code>LiveCodeBench-v6</code> (175/175):</strong> <strong>119/175 (68.00%)</strong> on <code>250.00 W</code> RTX 3090 (+9 vs prior <code>kv6_ldlq</code> 110/175; Hard 41/80 [+14], 362.75 tok/s, 98.29% EOS, 0 B leak; two-part merge post grader fix; text-only pass, BF16 vision verified in Stage-1).</li>
+    <li><strong>Verified <code>hybrid_fast</code> + Step 5 <code>AIME-60</code>:</strong> <strong>54/60 (90.0%)</strong> on <code>80.000 W</code> Laptop RTX 4090 (<code>A24=27/30</code>, <code>A25=27/30</code>, 154.99 tok/s sust, 0 env vars, 0 B leak; text-only pass).</li>
+    <li><strong>Verified Mac Mini M4 <code>K*=3</code> (<code>16 GB</code>, <code>0</code> swap):</strong> <code>0K: 35.29</code>, <code>64K: 32.17</code> (zero-env auto ATH, <code>+4.14%</code> vs prior <code>30.89</code>; naive <code>64,512</code>-slot <code>512K</code> hit <code>12.78 GB</code> Metal OOM confirming Lean Gate #108), <code>256K: 33.51</code> (zero-env auto ATH, <strong>+13.98%</strong> vs <code>29.40</code>, <code>11.68 GiB</code> peak, <code>3/3</code> recall), <code>512K: 29.37</code> (zero-env auto ATH, <strong>+4.59%</strong> vs <code>28.08</code>, <code>492,236</code> tok @ <code>244.81</code> pf, <code>10.82 GiB</code> peak, <code>3/3</code> recall), <code>total_sw_d=0</code>, native <code>BF16</code> vision loaded.</li>
+    <li><strong>Verified <code>Qwen4-35B-A3B</code> 13-task <code>RULER-13</code> (<code>250.00 W</code> RTX 3090):</strong> <strong>89.81% (64K) / 90.00% (128K) / 95.00% (256K)</strong> (<code>41/52</code>, <code>42/52</code>, <code>46/52</code> exact; <code>9/13</code> tasks <code>100%</code> at <code>256K</code>; <code>156/156</code> rows, <code>0</code> env vars, <code>0 B</code> leak, <code>AUDIT_PASS</code>; <code>n=4/task</code>, Vision, coding-agent, and long-adversarial evals not run, no matched <code>24 GiB</code> <code>BF16</code> ref). The separate <code>96.15%</code> <code>64K</code> score (<code>500.8 MiB</code>, <code>18.40x</code>) ran on <code>Qwen3-8B</code>.</li>
+    <li><strong>Pending paired <code>MLX</code> baseline on <code>16 GB</code> Mac Mini M4:</strong> No matched same-machine <code>MLX</code> <code>0K..1M</code> comparison is claimed yet.</li>
+    <li><strong><code>MIH1</code> HF PRs:</strong> <code>Pro-24GB</code> (<code>kv=6</code>) open at PR #1; <code>Balanced-16GB</code> (<code>kv=5</code>, <code>fast70</code> KL <code>0.13628612</code>, <code>87.2593%</code> fid, Stage-2 pending) open at PR #2; <code>Lite-8GB</code> (<code>kv=4</code>, <code>8,556,383,232 B</code>, <code>fast70</code> KL <code>0.22504654</code>, <code>79.8479%</code> fid, Stage-2 pending) open at <a class="inline" href="https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/3">HF PR #3</a> (<code>refs/pr/3</code> verified); <code>Ultra-24GB</code> (<code>kv=8</code>) packing on Blackwell.</li>
+    <li><strong>Dense <code>3.00 bpw</code> smoke caveat:</strong> The <code>Qwen2.5-Coder-7B-Instruct</code> trellis smoke run (<code>-52.95%</code> KL vs <code>Q3_K</code>) logged <code>vram_leak_bytes=8,519,680</code> (<code>8.1 MiB</code>); coding and zero-leak checks remain pending.</li>
+    <li><strong>Comparability-only sets:</strong> <code>MATH-500</code> (2021) and <code>AIME 2024</code> carry contamination risk and are reported only for comparability context.</li>
+    <li><strong>Custom runtime:</strong> <code>MIH1</code> packs require <code>Haro Engine</code> (<code>MuThetaLabs/haro</code>), not stock <code>llama.cpp</code>.</li>
+  </ul>
+
+  <footer class="ftr">
+    <div><strong>Credits:</strong> <strong>FITQ 2.0 (Apache-2.0, Morrowmake)</strong> | <strong>DFlash2</strong> | <strong>Haro Engine</strong> (<a href="https://github.com/MuThetaLabs/haro">MuThetaLabs/haro</a>) | <strong>Mih</strong> (<a href="https://github.com/MuThetaLabs/mih">MuThetaLabs/mih</a>)</div>
+    <div><strong>Navigation:</strong> <a href="./index.html">Benchmark Explorer</a> | <a href="./blog.html">Engineering Blog</a> | <a href="./tiers.html">VRAM Tier Guide</a> | <a href="./lean.html">Lean Proofs</a></div>
+  </footer>
+</div>
+
+<script>
+(function () {
+  function fallbackCopy(text, btn) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "readonly");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      flash(btn, "Copied");
+    } catch (e) {
+      flash(btn, "Copy failed");
+    }
+    document.body.removeChild(ta);
+  }
+
+  function flash(btn, label) {
+    var orig = btn.getAttribute("data-orig") || btn.textContent;
+    btn.setAttribute("data-orig", orig);
+    btn.textContent = label;
+    setTimeout(function () { btn.textContent = orig; }, 1400);
+  }
+
+  var buttons = Array.prototype.slice.call(document.querySelectorAll("button.copy-btn"));
+  buttons.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var id = btn.getAttribute("data-copy-target");
+      var el = document.getElementById(id);
+      if (!el) return;
+      var text = el.textContent;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () {
+          flash(btn, "Copied");
+        }, function () {
+          fallbackCopy(text, btn);
+        });
+      } else {
+        fallbackCopy(text, btn);
+      }
+    });
+  });
+})();
+</script>
+</body>
+</html>
