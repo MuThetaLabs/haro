@@ -172,6 +172,26 @@ __host__ __device__ constexpr inline void ggml_unused_vars_impl(Args&&...) noexc
 extern "C" {
 #endif
 
+#ifdef __APPLE__
+    GGML_API uint64_t ggml_ri739_encoded(bool reuse, uint64_t add);
+    struct ggml_ri753_scope { const char * pass; int64_t first; int64_t last; };
+    GGML_API struct ggml_ri753_scope ggml_ri753_scope_get(void);
+    GGML_API void ggml_ri753_scope_set(const char * pass, int64_t first, int64_t last);
+    GGML_API bool ggml_ri753_latch(uint64_t serial);
+    GGML_API bool ggml_ri753_failed(void);
+    GGML_API void ggml_ri753_reserve(uint64_t min_headroom);
+    GGML_API bool ggml_ri753_pressure(const char * phase, uint64_t required, bool report);
+#else
+    static inline bool ggml_ri753_failed(void) { return false; }
+    static inline bool ggml_ri753_pressure(const char * phase, uint64_t required, bool report) {
+        (void)phase; (void)required; (void)report; return true;
+    }
+#endif
+    // Install once during single-threaded startup, before loading any model.
+    typedef const char * (*ggml_ri739_lookup_fn)(const char *);
+    GGML_API void ggml_ri739_install(ggml_ri739_lookup_fn lookup);
+    GGML_API const char * ggml_ri739_option(const char * key);
+
     // Function type used in fatal error callbacks
     typedef void (*ggml_abort_callback_t)(const char * error_message);
 

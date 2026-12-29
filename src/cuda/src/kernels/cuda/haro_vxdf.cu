@@ -1,4 +1,4 @@
-// src/kernels/cuda/haro_vxdf.cu - Clean-room CUDA kernels for native VXDF v5 drafter inside Dflash2Drafter.
+// src/kernels/cuda/haro_vxdf.cu - Clean-room CUDA kernels for native DFlash2 v0.5 (VXDF v5) inside Dflash2Drafter.
 #include "haro/kernels/dflash2.hpp"
 
 #include <cuda_runtime.h>
@@ -43,7 +43,7 @@ __device__ __forceinline__ float vxdf_warp_max(float v) {
     return v;
 }
 
-// Vortex-D v0.6: exact full-logit partial (max, sum_exp) reduction over logits[row, 0..n-1] / cal_temp.
+// DFlash2 v0.6: exact full-logit partial (max, sum_exp) reduction over logits[row, 0..n-1] / cal_temp.
 // Grid: (rows, kVxdfLseBlocks=16), Block: 256 threads. Runs in ~4 us for 7 x 40,960 logits!
 __global__ void vxdf_lse_part_kernel(const float* __restrict__ logits, int n, float inv_t, float* __restrict__ lse_parts) {
     const int row = (int) blockIdx.x;

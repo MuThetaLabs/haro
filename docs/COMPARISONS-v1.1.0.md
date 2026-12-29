@@ -35,7 +35,7 @@ We do not publish synthetic or extrapolated competitor speeds. Current verified 
 
 - **Not apples-to-apples with stock `llama.cpp`:** `MIH1` requires `Haro Engine` (`MuThetaLabs/haro`), custom CUDA/Metal kernels, and `DFlash2` drafter weights.
 - **Narrower ecosystem:** Use `llama.cpp` if you want the widest model support and GGUF compatibility, `MLX` if you want native Python tooling on Apple Silicon, and `vLLM` if you run multi-GPU datacenter serving.
-- **Pending comparisons:** Live paired `MLX` / `Rapid-MLX` benchmarks on `16 GB` M4 and remaining M4 public quality evals remain pending (`Step 5` `LCB-175` finished `119/175 [68.00%]`; `hybrid_fast` `AIME-60` finished `54/60 [90.0%]`; M4 `AIME-60` finished `37/60 [61.67%]` official-int, `37/45` completed, `0` swap-outs).
+- **Pending comparisons:** Live paired `MLX` / `Rapid-MLX` benchmarks on `16 GB` M4 and remaining M4 public quality evals remain pending (`Pro-24GB (MIH1 kv=6)` `LCB-175` finished `119/175 [68.00%]`; `hybrid_fast` `AIME-60` finished `54/60 [90.0%]`; M4 `AIME-60` finished `37/60 [61.67%]` official-int, `37/45` completed, `0` swap-outs).
 
 ## Credits
 

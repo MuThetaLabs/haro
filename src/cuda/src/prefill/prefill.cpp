@@ -1016,6 +1016,9 @@ inline bool pf_dm16() {
     return on;
 }
 inline bool hc_upmix() {
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    if (haro::v095::ri708().upmix742) return true;
+#endif
     static const bool v = [] { const char* e = std::getenv("HARO_HC_UPMIX"); return e != nullptr && e[0] == '1'; }();
     return v;
 }
@@ -1126,13 +1129,20 @@ struct Alloc {
     bool spill = false, spilled = false;
     std::vector<void*>* owned = nullptr;
     template <typename T> T* take(size_t n, bool& ok) {
+        // HW_INVARIANT: guard + align in bytes before adding a borrowed view.
+        if (n>(UINT64_MAX-511)/sizeof(T)) { ok=false; failed_bytes=UINT64_MAX; return nullptr; }
         uint64_t bytes = ((uint64_t) n * sizeof(T) + 256 + 255) & ~255ull;
+        if (count_only && granule>0 && bytes>UINT64_MAX-(granule-1)) {
+            ok=false; failed_bytes=UINT64_MAX; return nullptr;
+        }
         if (count_only) {
             if (granule > 0) bytes = (bytes + granule - 1) / granule * granule;
+            if (bytes>UINT64_MAX-used) { ok=false; failed_bytes=UINT64_MAX; return nullptr; }
             used += bytes;
             return nullptr;
         }
-        if (base != nullptr && !spilled && used + bytes <= cap) {
+        if (bytes>UINT64_MAX-used) { ok=false; failed_bytes=UINT64_MAX; return nullptr; }
+        if (base != nullptr && !spilled && used<=cap && bytes<=cap-used) {
             T* p = (T*) (base + used);
             used += bytes;
             return p;
@@ -1825,6 +1835,7 @@ struct Prefill::Impl {
     cudaEvent_t kv_released = nullptr, kv_ready = nullptr;
     // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
     int device = -1;
+    int grid_x721 = INT32_MAX;  // HW_INVARIANT: measured once per CUDA stage before capture
     float* hand[2] = {};
     // HARO_HANDOFF_PIPE: per hand-off buffer, "the chunk's work is done" and one "landed" event per piece
     int hand_pieces = 0;
@@ -2440,12 +2451,30 @@ constexpr size_t GEMM_WS = 32u << 20;               // cuBLAS workspace
 // of the largest holds them all.  That is ~260 KB of the ~680 KB a prompt token cost - which is what lets a chunk
 // grow (every expert is streamed once per chunk, so a bigger chunk streams fewer bytes per token).  The sizes are
 // counted with the same `take` sequence `init` uses; a mismatch makes `init` fail with "do not fit", never overlap.
+// Alloc::take adds a 256 B guard even for aligned requests. Use a single
+// allocation for joined and split views. Its extra 64 floats preserve the
+// previous second guard, AB address and region size. Also used on relayout.
+static void views742(Alloc& a,size_t rows,bool& ok,float*& qkv,float*& z) {
+    qkv=z=nullptr;
+    if (!ok || !rows || rows>SIZE_MAX/size_t(C) || rows>SIZE_MAX/size_t(ZV)) { ok=false; return; }
+    if (C==8192 && ZV==4096) {
+        if (rows>(SIZE_MAX/sizeof(float)-64)/12288) { ok=false; return; }
+        qkv=a.take<float>(12288*rows+64,ok);
+        if (qkv && ok) z=qkv+8192*rows;
+    } else {
+        qkv=a.take<float>(rows*C,ok);
+        z=a.take<float>(rows*ZV,ok);
+    }
+}
 uint64_t gdn_set_bytes(size_t T) {
     Alloc a; a.count_only = true; bool ok = true;
-    a.take<float>(T * C, ok); a.take<float>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
+    float *qkv,*z;
+    views742(a,T,ok,qkv,z);
+    if (!ok) return UINT64_MAX;
+    a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
     a.take<float>(T * HV, ok); a.take<float>(T * C, ok); a.take<float>(T * ZV, ok);
     a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
-    return a.used;
+    return ok ? a.used : UINT64_MAX;
 }
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const haro::kernels::QsaShapes& s) {
@@ -3003,6 +3032,14 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     return haro::metal_engine::window_ensure(g, ss, ss.qsa_states[ss.qsa_primary()].max_cells, err);
 #endif
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
+    // HW_INVARIANT: the prompt arena and the QSA helpers share one compiled shape.
+    if (g.n_head!=kNHead || g.head_dim!=kHeadDim || g.ssm_value_dim!=ZV || chunk<=0 ||
+        uint64_t(chunk)>(SIZE_MAX-511)/(sizeof(float)*kQFull)) {
+        err="RI721 invalid QSA geometry or arena capacity"; return false;
+    }
+    if (haro::v095::ri708().pair_chunk>0 && chunk>haro::v095::ri708().pair_chunk) {
+        err="tar29 prefill exceeds the frozen Tmax"; return false;
+    }
     m.T = chunk; m.cs = (cudaStream_t) stream; m.stats = &stats_;
     if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || g.n_expert < 1 || ss.k != K) {
         err = "prefill: geometry differs from the artifact's"; return false;
@@ -3028,6 +3065,12 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         }
     }
     cudaGetDevice(&m.device);
+#if !defined(HARO_USE_HIP) && !defined(__HIPCC__) && !defined(HARO_GPU_METAL)
+    if (m.device<0 || cudaDeviceGetAttribute(&m.grid_x721,cudaDevAttrMaxGridDimX,m.device)!=cudaSuccess ||
+        m.grid_x721<kNHead) {
+        err="RI721 missing CUDA grid bound"; return false;
+    }
+#endif
     if (stage_le_ < 0) stage_le_ = g.n_layers;
     if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != (next_ != nullptr)) {
         err = "prefill: the stage's layer range is wrong";
@@ -3350,7 +3393,9 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.region_bytes = region;
         Alloc a;
         a.base = base; a.cap = region; a.owned = &m.owned;
-        m.qkv = a.take<float>(T * C, ok); m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
+        views742(a,T,ok,m.qkv,m.z);
+        if (!ok) return false;
+        m.ab = a.take<float>(T * 2 * HV, ok);
         m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.hbuf = a.take<float>(T * C, ok);
         m.y = a.take<float>(T * ZV, ok); m.y_h = a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
         Alloc b;
@@ -4526,7 +4571,7 @@ struct ColdTrace {
 };
 ColdTrace g_cold;
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
-                 std::string& err, int64_t ldy = 0, int64_t ldx = 0) {
+                 std::string& err, int64_t ldy = 0, int64_t ldx = 0, Gemm::Trace728* trace728=nullptr) {
 #if defined(HARO_MIH5_CUDA)
     if (w->fitq2_proj)
         return w->fitq2_proj->prompt(X, 1, nullptr, ldx, Y, ldy, T, gm.stream(), err);
@@ -4535,7 +4580,7 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
 #endif
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
     const bool ct = g_cold.begin();
-    gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx);
+    gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx, trace728);
     if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
     return true;
 }
@@ -4553,7 +4598,7 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
     if (w->hc_q8 && haro::v095::q8_requested() && !haro::v095::q8_on())
         haro::v095::trace("q8_prefill_native_hc", T, w->ne1);
     if (w->hc_q8 && haro::v095::q8_on()) {
-        if (!X_lo && gm.q8_direct(X,w->hc_q8,Y,T,w->ne1,w->ne0,ldy,ldx,!x_f16)) return true;
+        if (!X_lo && gm.q8_direct(X,w->hc_q8,Y,T,w->ne1,w->ne0,ldy,ldx,!x_f16)) { if (haro::v095::ri708().active()) ++haro::v095::ri708_trace().hc; return true; }
         if (!w->data) {
             // No retained BF16 copy. Acquire the legacy scratch only when direct dispatch declined.
             auto ref=*w;
@@ -4598,20 +4643,446 @@ namespace {
 enum PfPhase { kPfStart, kPfHc, kPfGdn, kPfQsa, kPfQsaIdx, kPfQsaSel, kPfQsaAttn, kPfRouter, kPfHostGroup, kPfGather,
                kPfWaitCopy, kPfDequant, kPfGemmGU, kPfGemmD, kPfCombine, kPfPle, kPfKvStage, kPfGdnConv, kPfGdnRec, kPfGdnOut, kPfHcWrite,
                kPfHcDown, kPfHcUp, kPfHcInj, kPfHcMix, kPfQsaIdxG, kPfQsaPrep,
-               kPfHotActivation, kPfHotWait, kPfHotCopy, kPfCount };
+               kPfHotActivation, kPfHotWait, kPfHotCopy, kPfShared, kPfInputQ8, kPfId, kPfTables, kPfStatus,
+               kPfPrefetch, kPfCompact, kPfInterior, kPfTail, kPfOdd716, kPfWait716, kPfGather716, kPfAppend716,
+               kPfFinal718,kPfFinalOdd718,kPfRoute718,kPfRetrieve718,kPfInd718,kPfStage718,kPfMerge718,kPfHot734,kPfCommit734,
+               kPfAb722,kPfConv722,kPfHistory722,kPfNorm722,kPfKh722,kPfReduce722,kPfOut722, kPfFused721, kPfPlain721, kPfExpand728, kPfSilu728, kPfQGate728, kPfSwi728, kPfScalar728, kPfCount };
 const char* const kPfNames[kPfCount] = {"embed+steps", "hc read", "gdn", "qsa proj", "qsa indexer", "qsa select",
                                         "qsa attn", "router+shared", "host grouping", "gather", "wait copy", "dequant",
                                         "gemm gate/up", "gemm down", "combine", "ple", "kv stage", "gdn conv+gates",
                                         "gdn recurrence", "gdn out proj", "hc write", "hc read: down+silu", "hc read: up", "hc read: inject", "hc read: mix", "qsa: indexer gemms", "qsa: norm/rope/kv append/q prep",
-                                        "hotpin swiglu","hotpin wait","hotpin upload"};
+                                        "hotpin swiglu","hotpin wait","hotpin upload","shared MLP","Q8 eligible",
+                                        "ID handoff","table upload","status wait","prefetch","Splat compression",
+                                        "Splat interior","Splat tail","odd v4","spill wait","spill gather","Splat append",
+                                        "final interior","final odd","tail router","tail gather","tail indirect","tail staged","tail merge","HMMA tail hot","tail commit",
+                                        "alpha beta","conv","history","QK L2","KH","score reduce","out norm","HC fused write","HC plain write","hc expand","hc silu","qsa gate","shared swiglu","shared scalar gate"};
+static inline bool ri519_prefill_prof_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("HARO_PREFILL_PHASE_PROF");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
 struct PfTimer {
-    bool on = std::getenv("HARO_PREFILL_TIMING") != nullptr;
+    bool detailed=haro::v095::ri708().phase!=0;
+    bool on=detailed || std::getenv("HARO_PREFILL_TIMING")!=nullptr || ri519_prefill_prof_enabled();
+    bool failed=false;
+    cudaStream_t timeline=nullptr;
+    uint64_t generation=0;
+    // Separate from the exclusive phase partition. These overlapping product
+    // diagnostics must never be added to the compute-stream timeline.
+    // Per-product snapshots follow the same event records as .
+    struct Decision742 {
+        unsigned mask=0;
+        long long gap=0;
+        unsigned long long readable=0,lease=0;
+        int mirror=0,pitch=0,up=0;
+    } di742,qz742;
+    struct Reasons742 {
+        unsigned long long tries=0, rejected=0, first[32]{}, all[32]{};
+        void record(unsigned m) {
+            ++tries;
+            if (!m) return;
+            ++rejected;
+            bool seen=false;
+            for (unsigned i=0;i<32;++i) if (m&(1u<<i)) {
+                ++all[i];
+                if (!seen) ++first[i];
+                seen=true;
+            }
+        }
+        void print(const char* family,const char* const* labels,unsigned n) const {
+            for (unsigned i=0;i<n;++i) if (all[i])
+                std::fprintf(stderr,"RI742_REJECT family=%s bit=%u reason=%s first=%llu all=%llu\n",
+                    family,i,labels[i],first[i],all[i]);
+        }
+    } di_reasons742,qz_reasons742;
+    unsigned long long up_calls742=0,up_rows742=0;
+    struct Product728 {
+        Gemm::Trace728 tm;
+        const char* family=nullptr;
+        int64_t layer=0,half=0,type=0,t=0,k=0,n=0,ldx=0,ldy=0;
+        unsigned long long gen=0;
+        bool joint=false;
+        Decision742 audit;
+    };
+    std::vector<Product728> products;
+    size_t active728=0;
+    double q8_by_parent[kPfCount]{};
+    long long qkv_calls=0, joined_gdn=0, joined_hc=0, gdn_rows=0, di_rows=0;
+    long long out_calls=0, ab_calls=0, qsa_calls=0, sh_calls=0, hc_down=0, hc_inj=0, hc_up=0;
+    long long qgate_calls=0, swi_calls=0, scalar_calls=0, expansions=0;
+    unsigned long long gen728=0;
+    struct Result728 { Product728 tag; float expand,wait,gemm; };
+    std::vector<Result728> done728;
+    bool reserve728(size_t layers) {
+        // HW_INVARIANT: one layer has at most 4 attention and 3 shared
+        // native projections, two BF16 gates, six HC products and a scalar. Recycle events only after an existing sync.
+        if (!detailed) return true;
+        const size_t limit=active728+16*layers;
+        while (products.size()<limit) {
+            products.emplace_back();
+            for (void*& ptr:products.back().tm.event) {
+                cudaEvent_t e=nullptr;
+                if (cudaEventCreate(&e)!=cudaSuccess) return false;
+                ptr=e;
+            }
+        }
+        const size_t edges=used+layers*48;
+        while (ev.size()<edges) {
+            cudaEvent_t e=nullptr;
+            if (cudaEventCreate(&e)!=cudaSuccess) return false;
+            ev.push_back(e); ph.push_back(0); legacy_ph.push_back(0);
+        }
+        return true;
+    }
+    Gemm::Trace728* tag728(int phase,int64_t l,const char* family,const core::WeightRef* w,
+                           int64_t rows,int64_t stride,bool joint=false) {
+        if (!detailed) return nullptr;
+        if (active728==products.size()) { failed=true; return nullptr; }
+        auto& p=products[active728++];
+        p.family=family; p.layer=l; p.half=phase==kPfShared;
+        p.audit=phase==kPfGdn ? qz742 : Decision742{};
+        p.type=w->native_type; p.t=rows; p.k=w->ne0; p.n=joint?12288:w->ne1;
+        p.ldx=stride>0?stride:p.k; p.ldy=p.n; p.gen=++gen728; p.joint=joint;
+        p.tm.slot=-1; p.tm.failed=false;
+        if (phase==kPfGdn) ++qkv_calls;
+        if (phase==kPfGdnOut) ++out_calls;
+        if (phase==kPfShared) ++sh_calls;
+        if (phase==kPfQsa) ++qsa_calls;
+        return &p.tm;
+    }
+    void bf_begin728(int64_t l,int half,const char* name,int64_t t,int64_t k,int64_t n,
+                     int64_t ldx,int64_t ldy,int scratch=-1) {
+        if (!detailed) return;
+        if (active728==products.size()) { failed=true; return; }
+        auto& p=products[active728++];
+        p.family=name; p.layer=l; p.half=half; p.type=30; // BF16 compute operand
+        p.audit=(k==8192 || k==256) ? di742 : Decision742{};
+        p.k=k; p.n=n; p.t=t; p.ldx=ldx; p.ldy=ldy; p.joint=n==260;
+        p.gen=++gen728; p.tm.slot=4+scratch; p.tm.failed=false;
+        p.tm.edge(3,timeline);
+    }
+    void bf_end728() {
+        if (detailed && !failed && active728) products[active728-1].tm.edge(4,timeline);
+    }
+    void fold728() {
+        for (size_t i=0;i<active728;++i) {
+            const auto& p=products[i];
+            Result728 r{p,0,0,0};
+            if (p.tm.failed) failed=true;
+            auto span=[&](int j,float& out) {
+                if (cudaEventElapsedTime(&out,(cudaEvent_t)p.tm.event[j],(cudaEvent_t)p.tm.event[j+1])!=cudaSuccess)
+                    failed=true;
+            };
+            if (p.tm.slot>=3) span(3,r.gemm);
+            else if (p.tm.slot>=0) {
+                span(0,r.expand);
+                if (p.tm.slot<2) span(2,r.wait);
+                span(3,r.gemm);
+            }
+            done728.push_back(r);
+        }
+        active728=0;
+    }
+    void report728(int64_t tokens,double d) const {
+        double side=0,exposed=0,serial=0,proj=0;
+        for (const auto& r:done728) {
+            const auto& b=r.tag;
+            const int slot=b.tm.slot;
+            if (slot==2) serial+=r.expand;
+            else side+=r.expand;
+            exposed+=r.wait; if (slot<3) proj+=r.gemm;
+            std::fprintf(stderr,"RI728_PRODUCT layer=%lld half=%lld family=%s type=%lld T=%lld K=%lld N=%lld "
+                "ldx=%lld ldy=%lld slot=%d gen=%llu route=%s joint=%d expansion_ms=%.9f wait_ms=%.9f gemm_ms=%.9f reject_mask=%u gap_B=%lld readable_B=%llu mirror=%d lease=%llu pitch=%d upmixed=%d\n",
+                (long long)b.layer,(long long)b.half,b.family,(long long)b.type,(long long)b.t,(long long)b.k,
+                (long long)b.n,(long long)b.ldx,(long long)b.ldy,slot>=3 ? slot-4 : slot,b.gen,
+                slot>=3?"bf16":slot<0?"alternate":slot==2?"serial":"side",int(b.joint),r.expand,r.wait,r.gemm,
+                b.audit.mask,b.audit.gap,b.audit.readable,b.audit.mirror,b.audit.lease,b.audit.pitch,b.audit.up);
+        }
+        const double qz=ms[kPfGdn]+q8_by_parent[kPfGdn],ab=ms[kPfAb722];
+        const double out=ms[kPfGdnOut]+q8_by_parent[kPfGdnOut];
+        const double qsa=ms[kPfQsa]+q8_by_parent[kPfQsa]+ms[kPfQGate728];
+        const double sh=ms[kPfShared]+q8_by_parent[kPfRouter]+ms[kPfSwi728]+ms[kPfScalar728];
+        const double di=ms[kPfExpand728]+ms[kPfHcDown]+ms[kPfSilu728]+ms[kPfHcInj];
+        const double wr=ms[kPfFused721]+ms[kPfPlain721];
+        const double rest=ms[kPfHc]+ms[kPfHcUp]+ms[kPfHcMix]+ms[kPfHcWrite];
+        std::fprintf(stderr,"RI728_PHASE tokens=%lld D_ms=%.9f D_qkv_z_ms=%.9f D_ab_ms=%.9f D_out_ms=%.9f "
+            "D_qsa_proj_ms=%.9f D_sh_mlp_ms=%.9f D_hc_di_ms=%.9f D_hc_write_ms=%.9f D_hc_rest_ms=%.9f D_residual_ms=%.9f "
+            "qkv_z_calls=%lld ab_calls=%lld out_calls=%lld qsa_proj_calls=%lld sh_mlp_calls=%lld hc_di_calls=%lld "
+            "hc_write_calls=%llu hc_up_calls=%lld expand_calls=%lld qsa_gate_calls=%lld swiglu_calls=%lld scalar_calls=%lld "
+            "qkvz_joined=%lld hc_joined=%lld qkvz_rows=%lld di_rows=%lld qkvz_saved_B=%lld hc_saved_B=%lld "
+            "qsa_gate_ms=%.9f swiglu_ms=%.9f scalar_ms=%.9f hc_expand_ms=%.9f hc_down_ms=%.9f hc_silu_ms=%.9f "
+            "hc_up_ms=%.9f hc_inj_ms=%.9f hc_mix_ms=%.9f hc_read_ms=%.9f hc_boundary_ms=%.9f "
+            "side_ms=%.9f serial_expand_ms=%.9f exposed_ms=%.9f native_product_ms=%.9f\n",
+            (long long)tokens,d,qz,ab,out,qsa,sh,di,wr,rest,d-(qz+ab+out+qsa+sh+di+wr+rest),
+            qkv_calls,ab_calls,out_calls,qsa_calls,sh_calls,hc_down+hc_inj,all721[0]+all721[1],
+            hc_up,expansions,qgate_calls,swi_calls,scalar_calls,joined_gdn,joined_hc,gdn_rows,di_rows,
+            4096LL*gdn_rows,16352LL*di_rows-131072LL*joined_hc,ms[kPfQGate728],ms[kPfSwi728],ms[kPfScalar728],
+            ms[kPfExpand728],ms[kPfHcDown],ms[kPfSilu728],ms[kPfHcUp],ms[kPfHcInj],ms[kPfHcMix],
+            ms[kPfHc],ms[kPfHcWrite],side,serial,exposed,proj);
+    }
+    // Per invocation, owned by the submitting thread. Profile both arms
+    // with identical event boundaries, count only dispatched reuse kernels.
+    unsigned long long calls721[2]{}, rows721[2]{}, all721[2]{};
+    void report721(int64_t n,bool enabled) const {
+        if (!detailed && !enabled) return;
+        std::fprintf(stderr,"RI721_HC tokens=%lld enabled=%d hc_write_reuse_calls=%llu "
+                     "fused_calls=%llu plain_calls=%llu fused_rows=%llu plain_rows=%llu "
+                     "all_fused=%llu all_plain=%llu requested_saved_B=%llu\n",
+                     (long long)n,int(enabled),calls721[1]+calls721[0],calls721[1],calls721[0],
+                     rows721[1],rows721[0],all721[1],all721[0],24576ull*(rows721[1]+rows721[0]));
+    }
+    bool write721(bool requested,bool ordinary,float* r,const float* bo,const float* inj,
+                  int64_t T,int64_t capacity,cudaStream_t stream,const core::WeightRef* wn,
+                  float* rs,uint16_t* image,uint16_t* low,int64_t stride,bool f16,std::string& err) {
+        const int fused=wn!=nullptr;
+        const float* w=wn ? (const float*)wn->data : nullptr;
+        const int64_t pitch=stride==0 ? D : stride;
+        if (T<1 || T>capacity || (wn && (!w || pitch<D || pitch>D+(hc_pad()?XN_PAD:0)))) {
+            err="RI721 invalid residual extent or pitch"; return false;
+        }
+        bool reuse=false;
+#if !defined(HARO_USE_HIP) && !defined(__HIPCC__) && !defined(HARO_GPU_METAL)
+        reuse=requested && ordinary && N==2048 && HC==4 && !low && !gr_unfused() &&
+              (!wn || pitch==D || (pitch==D+XN_PAD && !f16));
+#endif
+        if (reuse && !ri721_hc_views(r,bo,inj,HC,T,w,wn?rs:nullptr,wn?image:nullptr,
+                                     wn?pitch:0,wn && f16)) {
+            err="RI721 overlapping or invalid HC operands"; return false;
+        }
+        if (detailed) mark(wn ? kPfFused721 : kPfPlain721,stream);
+        // No retry after mutation. Use the original stream after the
+        // producer waits and finish before taps, steering or handoff.
+        if (wn) {
+            if (reuse) gr_write_norm_rs_reuse(r,bo,inj,HC,w,EPS,rs,image,T,stream,low,stride,f16);
+            else gr_write_norm_rs(r,bo,inj,HC,w,EPS,rs,image,T,stream,low,stride,f16);
+        } else if (reuse) gr_write_reuse(r,bo,inj,HC,T,stream);
+        else gr_write(r,bo,inj,HC,T,stream);
+        if (detailed) mark(kPfHcWrite,stream);
+        ++all721[fused];
+        if (reuse) { ++calls721[fused]; rows721[fused]+=T; }
+        return true;
+    }
+    Ri722Meter gdn722;
+    Ri722Meter* gdn_meter() {
+        if (!detailed && !haro::v095::ri708().active()) return nullptr;
+        if (detailed) {
+            gdn722.owner=this;
+            gdn722.edge=[](void* ptr,Ri722Meter::Part part) {
+                auto& x=*static_cast<PfTimer*>(ptr);
+                const int ids[]={kPfConv722,kPfHistory722,kPfNorm722,kPfKh722,kPfReduce722,kPfOut722};
+                x.mark(ids[part],x.timeline);
+            };
+        }
+        return &gdn722;
+    }
+    void report722(int64_t n) const {
+        if (!gdn722.calls) return;
+        const auto& a=gdn722;
+        std::fprintf(stderr,"RI722_GDN tokens=%lld layers=%lld rows=%lld max_t=%lld last_t=%lld "
+            "state_fmt=%d conv_mode=%d fused=%lld fused_rows=%lld serial=%lld "
+            "kh_warp=%lld kh_stock=%lld kh_delayed=%lld scored_rows=%lld tiles=%lld "
+            "barriers_per_cta_sum=%lld requested_saved_B=%lld prof=%d\n",
+            (long long)n,a.calls,a.rows,a.max_t,a.last_t,a.state_fmt,a.conv_mode,a.fused,a.fused_rows,
+            a.serial,a.warp,a.stock,a.delayed,a.scored,a.tiles,a.barriers,32768LL*a.fused_rows,int(detailed));
+    }
+    haro::kernels::Ri716Meter counters;
+    using Part716=haro::kernels::Ri716Meter;
+    // One sticky device word per private prefill, never per tile.
+    // Optional page counts use the same copies on both instrumented arms.
+    struct Lease723 { haro::kernels::HaroSplatKvState* slot; uint64_t generation; };
+    std::vector<Lease723> leases723;
+    bool open723(cudaStream_t cs,size_t chunks,int64_t layers,std::string& err) {
+        const auto& policy=haro::v095::ri708();
+        if (!policy.hmma723 && !(detailed && policy.pair_plan)) return true;
+        cudaStreamCaptureStatus capture{};
+        if (cudaStreamIsCapturing(cs,&capture)!=cudaSuccess || capture!=cudaStreamCaptureStatusNone) {
+            err="RI723 requires private direct prefill, no replay of captured pointers"; return false;
+        }
+        if (layers<1 || chunks>(SIZE_MAX/sizeof(unsigned)-1)/Part716::ticket734/uint64_t(layers)) {
+            err="RI723 ledger overflow"; return false;
+        }
+        auto& m=counters;
+        m.room723=detailed ? chunks*size_t(layers) : 0;
+        const size_t bytes=(1+m.room723*Part716::ticket734)*sizeof(unsigned);
+        if (cudaMalloc((void**)&m.fault723,bytes)!=cudaSuccess ||
+            cudaMemsetAsync(m.fault723,0,bytes,cs)!=cudaSuccess) {
+            err="RI723 ledger allocation"; return false;
+        }
+        if (detailed) m.trace723=reinterpret_cast<int32_t*>(m.fault723+1);
+        return true;
+    }
+    bool retain723(haro::kernels::HaroSplatKvState& z,std::string& err) {
+        if (!haro::v095::ri708().hmma723 || !z.enabled || !z.cfg.page_router_host) return true;
+        for (auto& x:leases723) if (x.slot==&z) {
+            if (x.generation==z.page_generation) return true;
+            err="RI723 slot generation changed"; return false;
+        }
+        if (!z.page_generation || !z.d_counts || !z.hot_ring_k || !z.hot_ring_v ||
+            (z.cfg.sink_len && (!z.hot_sink_k || !z.hot_sink_v)) ||
+            (z.cfg.gdn_spillover && z.cfg.gdn_spill_pages>0 &&
+             (z.pr_spill_pages || z.pr_spill_vals || z.pr_surp_stats) &&
+             !(z.pr_spill_pages && z.pr_spill_vals && z.pr_surp_stats && z.pr_host_k_dev && z.pr_host_v_dev))) {
+            err="RI723 missing backing before append"; return false;
+        }
+        leases723.push_back({&z,z.page_generation});
+        return true;
+    }
+    bool close723(std::string& err) {
+        auto& m=counters;
+        if (!m.fault723) return true;
+        for (const auto& x:leases723) if (x.generation!=x.slot->page_generation) {
+            err="RI723 stale owner at fence"; return false;
+        }
+        std::vector<unsigned> status(1+Part716::ticket734*m.log723.size());
+        if (cudaMemcpy(status.data(),m.fault723,status.size()*sizeof(unsigned),cudaMemcpyDeviceToHost)!=cudaSuccess ||
+            status[0]!=0) {
+            err="RI723 invalid prefill, discard session. fault="+std::to_string(status[0]);
+            std::fprintf(stderr,"RI734_ROUTE attempted=%llu hot=%llu fault=%u discard=1\n",m.tries740,m.hot734,status[0]);
+            std::fprintf(stderr,"%s\n",err.c_str()); return false;
+        }
+        for (size_t i=0;i<m.log723.size();++i) {
+            const auto& a=m.log723[i];
+            const size_t stride=Part716::ticket734/2;
+            const unsigned* ids=status.data()+1+Part716::ticket734*i;
+            if (ids[0]>=stride || ids[stride]>=stride) { err="RI734 invalid page count"; return false; }
+            std::string line;
+            for (int h=0;h<2;++h) {
+                const auto* t=ids+h*stride;
+                line+=h?" ids1=":" ids0=";
+                if (!t[0]) line+="-";
+                for (unsigned j=1;j<=t[0];++j) {
+                    if (j>1) line+=",";
+                    line+=std::to_string(t[j]);
+                }
+            }
+            std::fprintf(stderr,"RI723_STAGE layer=%lld p0=%lld append=%lld interior=%lld fmt=Q%d pages0=%u pages1=%u%s\n",
+                (long long)a.layer,(long long)a.p0,(long long)a.append,(long long)a.rows,a.q3?3:4,
+                ids[0],ids[stride],line.c_str());
+        }
+        std::fprintf(stderr,"RI723_ROUTE on=%d calls=%llu q3_calls=%llu paired_rows=%llu odd_rows=%llu declined=%llu fault=0\n",
+            int(haro::v095::ri708().hmma723),m.calls723,m.q3calls723,m.rows723,m.odd723,m.declined723);
+        std::fprintf(stderr,"RI734_ROUTE quad=%llu pipe=%llu sync=%llu rn=%llu hot=%llu direct=%llu staged=%llu singleton=%llu declined=%llu fault=0\n",
+            m.quad734,m.pipe734,m.sync734,m.rn734,m.hot734,m.direct734,m.staged734,m.single734,m.declined734);
+        std::fprintf(stderr,"RI740_ROUTE attempted=%llu accepted=%llu pairs=%llu singleton_batches=%llu branch=%llu shape=%llu "
+            "shadow=%llu unsupported=%llu guard=%llu ns8=%llu ns16=%llu ns32=%llu ss=%llu v2=%llu v3=%llu indirect=%llu "
+            "legacy_split_ineligible_ss=%llu legacy=%llu tree=%llu lop3=%llu commits=%llu selector=%d fault=0\n",
+            m.tries740,m.hot734,m.pairs740,m.singleBatch740,m.branch740,m.shape740,m.shadow740,m.backend740,m.guard740,
+            m.ns740[0],m.ns740[1],m.ns740[2],m.ss740,m.v2740,m.v3740,m.direct734,m.splitSS740,m.legacy740,
+            m.tree740,m.lop740,m.commits740,int(m.version));
+        leases723.clear();
+        return true;
+    }
+    Part716* layer723(int64_t l,int64_t append) {
+        counters.layer723=l; counters.append723=append;
+        return meter();
+    }
+    Part716* meter() {
+        if (!detailed && !haro::v095::ri708().protected_prefill()) return nullptr;
+        if (detailed) {
+            counters.timer=this;
+            counters.edge=[](void* ptr,Part716::Part phase) {
+                auto& x=*static_cast<PfTimer*>(ptr);
+                const int phase_id[]={kPfInterior,kPfOdd716,kPfTail,kPfWait716,kPfGather716,kPfAppend716,
+                                      kPfFinal718,kPfFinalOdd718,kPfRoute718,kPfRetrieve718,kPfInd718,kPfStage718,kPfMerge718,kPfHot734,kPfCommit734};
+                x.mark(phase_id[phase],x.timeline);
+            };
+        }
+        return &counters;
+    }
+    // The last call is mixed. Final interior/odd are subsets of interior.
+    // Only routed phases contribute to tail_recent_ms. Never add aliases to Q.
+    double final_ms() const { return ms[kPfFinal718]+ms[kPfFinalOdd718]; }
+    double interior_ms() const { return ms[kPfInterior]+ms[kPfOdd716]+final_ms(); }
+    double recent_ms() const {
+        return ms[kPfTail]+ms[kPfRoute718]+ms[kPfRetrieve718]+ms[kPfInd718]+ms[kPfStage718]+ms[kPfMerge718]+ms[kPfHot734]+ms[kPfCommit734];
+    }
+    void report716() const {
+        if (!detailed && !haro::v095::ri708().protected_prefill()) return;
+        const auto& c=counters;
+        std::fprintf(stderr,"RI716_QSA_PAIR enabled=%d pairs=%llu odd_rows=%llu shared_slabs=%llu "
+            "v4_fallbacks=%llu interior_rows=%llu tail_rows=%llu staged=%llu restaged=%llu "
+            "shared_vectors=%llu prof=%d interior_ms=%.6f odd_ms=%.6f tail_ms=%.6f "
+            "version=%d min_ring=%d compact_ms=%.6f append_ms=%.6f wait_ms=%.6f gather_ms=%.6f "
+            "tail_split=%d final_calls=%llu final_rows=%llu final_pairs=%llu final_odd=%llu "
+            "indirect_rows=%llu staged_rows=%llu head2_rows=%llu peak_live=%lld peak_raw=%lld "
+            "tail_interior_ms=%.6f tail_recent_ms=%.6f route_ms=%.6f retrieve_ms=%.6f "
+            "indirect_ms=%.6f staged_ms=%.6f merge_ms=%.6f commit_ms=%.6f\n",
+            int(haro::v095::ri708().pair_on()),c.pairs,c.odd_rows,c.shared_slabs,c.v4_fallbacks,
+            c.interior_rows,c.tail_rows,c.staged,c.restaged,c.slot_reads,int(detailed),
+            detailed?interior_ms():-1.,detailed?ms[kPfOdd716]+ms[kPfFinalOdd718]:-1.,
+            detailed?recent_ms():-1.,c.version,c.min_ring==INT32_MAX?0:c.min_ring,
+            detailed?ms[kPfCompact]:-1.,detailed?ms[kPfAppend716]:-1.,
+            detailed?ms[kPfWait716]:-1.,detailed?ms[kPfGather716]:-1.,
+            int(haro::v095::ri708().tail_split),c.final_calls,c.final_rows,c.final_pairs,c.final_odd,
+            c.ind_rows,c.stage_rows,c.head2_rows,c.peak_live,c.peak_raw,
+            detailed?final_ms():-1.,detailed?recent_ms():-1.,
+            detailed?ms[kPfRoute718]:-1.,detailed?ms[kPfRetrieve718]:-1.,
+            detailed?ms[kPfInd718]:-1.,detailed?ms[kPfStage718]:-1.,
+            detailed?ms[kPfMerge718]:-1.,detailed?ms[kPfCommit734]:-1.);
+    }
+    struct Matrix {
+        int64_t k=0,n=0,type=0,calls=0,rows=0;
+        uint64_t native_bytes=0;
+        bool hc=false, q8=false, sibling=false;
+    };
+    std::map<std::pair<int64_t,std::string>,Matrix> matrices;
+    static bool raw_q8(const core::WeightRef* w) {
+        if (!w || !w->native_data || w->hc_q8 || w->native_type!=8 ||
+            w->ne0<=0 || w->ne0%32 || w->ne0>INT32_MAX || w->ne1<=0 || (w->ne1&1) || w->ne1>=248320 ||
+            w->native_bytes!=uint64_t(w->ne0/32)*34u*uint64_t(w->ne1)) return false;
+#if defined(HARO_MIH5_CUDA)
+        if (w->fitq2_proj || w->ordinary7) return false;
+#endif
+        return true;
+    }
+    void matrix(int64_t layer,const std::string& name,const core::WeightRef* w,int64_t rows,
+                bool hc=false,bool sibling=false) {
+        if (!detailed) return;
+        auto& m=matrices[{layer,name}];
+        m.native_bytes=w->native_bytes; m.k=w->ne0; m.n=w->ne1; m.type=w->native_type; ++m.calls; m.rows+=rows;
+        m.hc=hc; m.q8=!hc && raw_q8(w); m.sibling=sibling;
+    }
+    static void moe_edge(void* cookie,int state) {
+        auto& p=*static_cast<PfTimer*>(cookie);
+        p.mark(state==0?kPfHostGroup:state==1?kPfGemmGU:kPfStatus,p.timeline);
+    }
     std::vector<cudaEvent_t> ev;
     std::vector<int> ph;
     size_t used = 0;
     double ms[kPfCount] = {};
-    void mark(int phase, cudaStream_t s) {
-        if (!on) return;
+    // Keep the original parent attribution alongside the finer cuts.
+    std::vector<int> legacy_ph;
+    double legacy_ms[kPfCount]={};
+    static int parent(int phase) {
+        switch (phase) {
+        case kPfExpand728: return kPfHc;
+        case kPfSilu728: return kPfHcDown;
+        case kPfQGate728: return kPfQsa;
+        case kPfSwi728: case kPfScalar728: return kPfRouter;
+        case kPfFused721: case kPfPlain721: return kPfHcWrite;
+        case kPfAb722: return kPfGdn;
+        case kPfConv722: case kPfHistory722: case kPfNorm722: return kPfGdnConv;
+        case kPfKh722: case kPfReduce722: case kPfOut722: return kPfGdnRec;
+        case kPfShared: return kPfRouter;
+        case kPfId: case kPfTables: return kPfHostGroup;
+        case kPfStatus: return kPfGemmGU;
+        case kPfPrefetch: return kPfQsa;
+        case kPfAppend716: return kPfQsaPrep;
+        case kPfFinal718: case kPfFinalOdd718: case kPfRoute718: case kPfRetrieve718:
+        case kPfInd718: case kPfStage718: case kPfMerge718: case kPfHot734: case kPfCommit734:
+        case kPfOdd716: case kPfWait716: case kPfGather716:
+        case kPfCompact: case kPfInterior: case kPfTail: return kPfQsaAttn;
+        default: return phase;
+        }
+    }
+    void mark(int phase, cudaStream_t s, int source=-1) {
+        if (!on || failed) return;
+        if (detailed) {
+            if (used && timeline!=s) { failed=true; return; }
+            timeline=s;
+        }
         // a mark in the phase already running adds nothing to the totals (the gaps are charged to the earlier mark's
         // phase either way), but every event record is a submission of its own under WDDM (~80 us on a 6900 XT,
         // Windows 11): compute() marks "dequant" once per expert, which put ~16 records per MMQ group on the stream
@@ -4619,29 +5090,209 @@ struct PfTimer {
         if (haro::prefill::timer_mark_repeats(ph.data(), used, phase)) return;
         if (used == ev.size()) {
             cudaEvent_t e = nullptr;
-            cudaEventCreate(&e);
+            if (cudaEventCreate(&e)!=cudaSuccess) { failed=true; return; }
             ev.push_back(e);
             ph.push_back(0);
+            if (detailed) legacy_ph.push_back(0);
         }
+        if (detailed) legacy_ph[used]=parent(source<0?phase:source);
         ph[used] = phase;
-        cudaEventRecord(ev[used], s);
+        if (cudaEventRecord(ev[used],s)!=cudaSuccess) { failed=true; return; }
         ++used;
     }
     // every recorded mark has completed (the stream was synchronized): charge the gaps, keep the last mark
     void fold() {
         if (!on || used < 2) return;
+        if (detailed) fold728();
         for (size_t i = 0; i + 1 < used; ++i) {
             float t = 0.0f;
-            if (cudaEventElapsedTime(&t, ev[i], ev[i + 1]) == cudaSuccess) ms[ph[i]] += t;
+            if (cudaEventElapsedTime(&t,ev[i],ev[i+1])==cudaSuccess) {
+                ms[ph[i]]+=t;
+                if (detailed && ph[i]==kPfInputQ8) q8_by_parent[legacy_ph[i]]+=t;
+                if (detailed) legacy_ms[legacy_ph[i]]+=t;
+            }
+            else failed=true;
         }
         std::swap(ev[0], ev[used - 1]);
         std::swap(ph[0], ph[used - 1]);
+        if (detailed) std::swap(legacy_ph[0],legacy_ph[used-1]);
         used = 1;
     }
+    // Adjacent boundaries on one compute stream form a partition. H charges
+    // exposed stalls only. Side-stream work overlapped by another phase is
+    // never added again. sub-timers are diagnostic, not additive.
+    bool emit708(int64_t n_tok) const {
+        if (!detailed) return true;
+        if (failed || !used) return false;
+        double d=0,q=0,g=0,e=0,h=0,x=0,total=0;
+        for (int i=0;i<kPfCount;++i) {
+            total+=ms[i];
+            switch (i) {
+            case kPfExpand728: case kPfSilu728: case kPfQGate728: case kPfSwi728: case kPfScalar728:
+            case kPfHc: case kPfHcDown: case kPfHcUp: case kPfHcInj: case kPfHcMix:
+            case kPfFused721: case kPfPlain721:
+            case kPfHcWrite: case kPfGdn: case kPfGdnOut: case kPfQsa: case kPfShared:
+            case kPfInputQ8: case kPfAb722: d+=ms[i]; break;
+            case kPfConv722: case kPfHistory722: case kPfNorm722:
+            case kPfKh722: case kPfReduce722: case kPfOut722:
+            case kPfGdnConv: case kPfGdnRec: g+=ms[i]; break;
+            case kPfQsaIdx: case kPfQsaIdxG: case kPfQsaSel: case kPfQsaAttn:
+            case kPfQsaPrep: case kPfKvStage: case kPfCompact: case kPfPrefetch:
+            case kPfFinal718: case kPfFinalOdd718: case kPfRoute718: case kPfRetrieve718:
+            case kPfInd718: case kPfStage718: case kPfMerge718: case kPfHot734: case kPfCommit734:
+            case kPfOdd716: case kPfWait716: case kPfGather716: case kPfAppend716:
+            case kPfInterior: case kPfTail: q+=ms[i]; break;
+            case kPfRouter: case kPfGather: case kPfDequant: case kPfGemmGU:
+            case kPfGemmD: case kPfHotActivation: case kPfCombine: e+=ms[i]; break;
+            case kPfHostGroup: case kPfWaitCopy: case kPfHotWait: case kPfHotCopy:
+            case kPfId: case kPfTables: case kPfStatus: h+=ms[i]; break;
+            default: x+=ms[i]; break;
+            }
+        }
+        long long bytes=0, eligible=0, siblings=0, hc=0;
+        for (const auto& item:matrices) {
+            const auto& m=item.second;
+            const long long b=m.q8 ? 34LL*(m.k/32)*m.n : 0;
+            bytes+=b; eligible+=m.q8; siblings+=m.q8 && m.sibling; hc+=m.hc;
+            std::fprintf(stderr,"RI708_MATRIX layer=%lld name=%s K=%lld N=%lld type=%lld hc=%d "
+                "eligible=%d sibling=%d native_bytes=%llu q8_bytes=%lld calls=%lld rows=%lld\n",
+                (long long)item.first.first,item.first.second.c_str(),(long long)m.k,(long long)m.n,
+                (long long)m.type,int(m.hc),int(m.q8),int(m.sibling),(unsigned long long)m.native_bytes,b,(long long)m.calls,(long long)m.rows);
+        }
+        report728(n_tok,d);
+        std::fprintf(stderr,"RI708_PHASE tokens=%lld D_ms=%.9f Q_ms=%.9f G_ms=%.9f E_ms=%.9f H_ms=%.9f "
+            "X_ms=%.9f total_ms=%.9f q8_ms=%.9f id_ms=%.9f grouping_ms=%.9f tables_ms=%.9f status_ms=%.9f "
+            "prefetch_ms=%.9f interior_ms=%.9f tail_ms=%.9f compact_ms=%.9f "
+            "tail_interior_ms=%.9f tail_recent_ms=%.9f tail_interior_rows=%llu tail_recent_rows=%llu "
+            "D_qkv_z_ms=%.9f D_ab_ms=%.9f D_out_ms=%.9f G_gate_ms=%.9f G_conv_ms=%.9f "
+            "G_hist_ms=%.9f G_l2_ms=%.9f G_prep_ms=%.9f G_kh_ms=%.9f G_reduce_ms=%.9f G_norm_ms=%.9f "
+            "kh_warp=%lld kh_stock=%lld kh_delayed=%lld matrices=%zu eligible=%lld sibling_q8=%lld q8_bytes=%lld hc=%lld "
+            "HC_ms=%.9f HC_fused_ms=%.9f HC_plain_ms=%.9f hc_write_reuse_calls=%llu Q_hmma_calls=%llu Q_int_ms=%.9f Q_tail_ms=%.9f Q_hmma_4q_calls=%llu Q_hmma_tail_calls=%llu Q_hot_ms=%.9f Q_cold_path_ms=%.9f Q_commit_ms=%.9f\n",
+            (long long)n_tok,d,q,g,e,h,x,total,ms[kPfInputQ8],ms[kPfId],ms[kPfHostGroup],ms[kPfTables],
+            ms[kPfStatus],ms[kPfPrefetch],interior_ms(),recent_ms(),ms[kPfCompact],
+            final_ms(),recent_ms(),counters.final_rows,counters.tail_rows,
+            ms[kPfGdn]+q8_by_parent[kPfGdn],ms[kPfAb722],ms[kPfGdnOut]+q8_by_parent[kPfGdnOut],ms[kPfGdnConv],ms[kPfConv722],ms[kPfHistory722],
+            ms[kPfNorm722],ms[kPfGdnRec],ms[kPfKh722],ms[kPfReduce722],ms[kPfOut722],
+            gdn722.warp,gdn722.stock,gdn722.delayed,
+            matrices.size(),eligible,siblings,bytes,hc,ms[kPfFused721]+ms[kPfPlain721],
+            ms[kPfFused721],ms[kPfPlain721],calls721[0]+calls721[1],counters.calls723,interior_ms(),
+            recent_ms(),counters.quad734,counters.hot734,ms[kPfHot734],
+            ms[kPfInd718]+ms[kPfStage718],ms[kPfCommit734]);
+        return true;
+    }
+    void emit_ri519(int64_t n_tok) const {
+        if (!ri519_prefill_prof_enabled()) return;
+        double total = 0.0;
+        for (double v : ms) total += v;
+        const auto* compat=detailed ? legacy_ms : ms;
+        const double dense_hc = compat[kPfHc] + compat[kPfHcWrite] + compat[kPfHcDown] + compat[kPfHcUp] + compat[kPfHcInj] + compat[kPfHcMix] + compat[kPfQsa];
+        const double gdn = compat[kPfGdn] + compat[kPfGdnConv] + compat[kPfGdnRec] + compat[kPfGdnOut];
+        const double moe = compat[kPfRouter] + compat[kPfHostGroup] + compat[kPfGather] + compat[kPfWaitCopy] + compat[kPfDequant] +
+                           compat[kPfGemmGU] + compat[kPfGemmD] + compat[kPfCombine] + compat[kPfHotActivation] + compat[kPfHotWait] + compat[kPfHotCopy];
+        const double qsa_splat = compat[kPfQsaIdx] + compat[kPfQsaIdxG] + compat[kPfQsaSel] + compat[kPfQsaAttn] + compat[kPfQsaPrep] + compat[kPfKvStage];
+        const double ac_hc_dense = moe + qsa_splat + dense_hc;
+        const double inv = total > 0.0 ? (100.0 / total) : 0.0;
+        std::fprintf(stderr, "[ri519_prefill_prof] tok=%lld total_ms=%.2f dense_hc_pct=%.2f gdn_pct=%.2f moe_pct=%.2f qsa_splat_pct=%.2f ac_hc_dense_pct=%.2f\n",
+                     (long long) n_tok, total, dense_hc * inv, gdn * inv, moe * inv, qsa_splat * inv, ac_hc_dense * inv);
+    }
     ~PfTimer() {
+        // No rollback image exists for recurrent layers. Refuse reuse after
+        // failure until session reset advances the generation and clears KV.
+        for (auto& x:leases723) if (x.slot->page_generation==x.generation) {
+            x.slot->host_cold_end=-1;
+            x.slot->page_generation=0;
+        }
+        if (counters.fault723) cudaFree(counters.fault723);
+        for (auto& p:products) for (void* e:p.tm.event) if (e) cudaEventDestroy((cudaEvent_t)e);
         for (cudaEvent_t e : ev) cudaEventDestroy(e);
     }
 };
+
+// Compare byte extents without forming unchecked end pointers.
+static bool separated728(const void* a,uint64_t na,const void* b,uint64_t nb) {
+    const auto x=uintptr_t(a), y=uintptr_t(b);
+    return a && b && na<=UINTPTR_MAX-x && nb<=UINTPTR_MAX-y &&
+           (x<=y ? na<=y-x : nb<=x-y);
+}
+static bool ordinary728(const core::WeightRef* w) {
+    if (!w || w->q8_scale) return false;
+#if defined(HARO_MIH5_CUDA)
+    if (w->fitq2_proj || w->ordinary7) return false;
+#endif
+    return true;
+}
+static bool native728(const core::WeightRef* w,int64_t width) {
+    if (!ordinary728(w) || !w->native_data || w->hc_q8 || w->ne0!=2048 || w->ne1!=width) return false;
+    const uint64_t bytes=w->native_type==8 ? 34*64 : w->native_type==13 ? 176*8 : 0;
+    return bytes && w->native_bytes==bytes*width;
+}
+
+// Class 0 prompt leases are ordered by events on the device. Serialize
+// the host wait -> expansion -> last reader -> record sequence per device.
+struct Lease742 {
+    std::unique_lock<std::mutex> lock;
+    unsigned long long gen=0;
+    bool acquire() {
+        if (!haro::v095::ri708().di728) return true;
+        static std::mutex mu[64]; // HW_INVARIANT: NativeDense device-slot table
+        static unsigned long long serial[64]{};
+        int d=-1;
+        if (cudaGetDevice(&d)!=cudaSuccess || d<0 || d>=64) return false;
+        lock=std::unique_lock<std::mutex>(mu[d]);
+        gen=++serial[d];
+        return true;
+    }
+};
+struct Projection708 {
+    const core::WeightRef* w;
+    float* y;
+    const char* name;
+    bool active;
+};
+
+// One call is one producer lifetime. Ineligible siblings remain native and
+// cannot overwrite the shared scratch until every packed projection is done.
+template<size_t Count>
+bool dense708(PfTimer& pt,int phase,Gemm& gm,const core::LayerView& layer,int64_t l,
+              const uint16_t* x,int64_t rows,int64_t stride, const Projection708 (&ops)[Count],
+              std::string& err) {
+    const auto stream=static_cast<cudaStream_t>(gm.stream());
+    const bool share=Count>=2 && haro::v095::ri708().shared;
+    Gemm::View708 group[Count];
+    bool candidate[Count]{};
+    size_t count=0;
+    const auto gen=share ? ++pt.generation : 0;
+    for (size_t j=0;j<Count;++j) {
+        const auto& a=ops[j];
+        if (!a.active) continue;
+        if (pt.detailed) pt.matrix(l,a.name,a.w,rows,false,Count>=2);
+        candidate[j]=(share || pt.detailed) && PfTimer::raw_q8(a.w);
+        if (share && candidate[j])
+            group[count++]={x,a.w->native_data,a.y,gm.stream(),l,rows,int64_t(a.w->ne1),
+                            int64_t(a.w->ne0),stride,gen,false,int(a.w->native_type)};
+    }
+    int sent=0;
+    if (count>=2) {
+        if (pt.detailed) pt.mark(kPfInputQ8,stream,phase);
+        const auto capacity=gm.scratch_elems();
+        if (capacity>0 && uint64_t(capacity)<=SIZE_MAX/2)
+            sent=gm.q8_group(group,count,size_t(capacity)*sizeof(uint16_t));
+        if (sent<0) { err="RI708 shared pack or projection failed"; return false; }
+        if (!sent) ++haro::v095::ri708_trace().declined;
+    }
+    for (size_t j=0;j<Count;++j) {
+        const auto& a=ops[j];
+        if (!a.active || (sent && candidate[j])) continue;
+        if (pt.detailed) pt.mark(candidate[j]?kPfInputQ8:phase,stream,phase);
+        auto* dispatch=haro::v095::ri708().active()?&haro::v095::ri708_trace():nullptr;
+        const auto prior=dispatch?dispatch->cublas:0;
+        if (!native_proj(gm,a.w,x,a.y,rows,layer.name(a.name),err,0,
+                         Count>=2?0:stride,pt.tag728(phase,l,a.name,a.w,rows,Count>=2?0:stride))) return false;
+        if (dispatch && dispatch->cublas>prior) ++dispatch->projected;
+    }
+    if (pt.detailed) pt.mark(phase,stream);
+    return true;
+}
 
 // One owner per prompt. A layer owns the runtime submission lock from
 // lookup until its last read and any prefetch have joined the compute stream.
@@ -5307,6 +5958,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // force_chunk is for this run only: taken before any early return can leave it to the next one
     const int64_t forced = hand_in_ == nullptr ? std::exchange(force_chunk_, 0) : 0;
     const bool forced_single = force_single_, forced_planned = force_planned_;
+    if (n<0) { err="RI721 negative prefill length"; return false; }
+    if (!n) return true;
     Impl& m = *impl_;
     const core::OnDevice on_device(m.device);
     // the stall report asks this stream (the one the waits below block on) whether its work is done (#5718 follow-up)
@@ -5383,7 +6036,29 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         return false;
     }
     const int64_t planned_C = forced > 0 ? 0 : plan_chunk(n);
-    const int64_t C = forced > 0 ? forced : planned_C > 0 ? planned_C : m.T;
+    if (pos0<0 || pos0>INT32_MAX || n<0 || n>INT32_MAX-pos0) {
+        err="RI716 prompt exceeds signed position ABI"; return false;
+    }
+    int64_t C = forced > 0 ? forced : planned_C > 0 ? planned_C : m.T;
+    // A borrower or resumed slot may have a different usable span.
+    // Replan before the first mutation. Never seal early or replay advanced GDN.
+    for (int j=0;j<ss.qsa_alloc;++j) {
+        const auto& z=ss.qsa_states[ss.qsa_ord0+j].splat;
+        if (!z.enabled) continue;
+        const int64_t unit=z.cfg.page_router_host?64:z.cfg.chunk_size;
+        const int64_t carry=z.cfg.page_router_host ? pos0-z.host_cold_end : 0;
+        const int64_t room=int64_t(z.cfg.hot_cap)-std::max<int64_t>(carry,int64_t(z.cfg.recent_len)+unit-1);
+        if (std::min(n,C)>room) {
+            if (room<=0 || forced>0 || hand_in_) {
+                err="RI718 append needs a fresh prefill plan"; return false;
+            }
+            std::fprintf(stderr,"RI718_REPLAN old=%lld new=%lld\n",(long long)C,(long long)room);
+            C=room;
+        }
+    }
+    if (C<=0 || C>m.T || std::min(C,n)>m.grid_x721/kNHead) {
+        err="RI721 invalid active row capacity"; return false;
+    }
     if (planned_C > 0 && C < std::min(n, m.T)) log_plan(n, C, stage_count());
     const bool single_chunk = hand_in_ == nullptr ? (forced > 0 ? forced_single : n <= C) : single_chunk_;
     // a read the pipe chunked takes no CPU share: its chunks overlap on the stages by design, and which stage won the
@@ -5425,8 +6100,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             (m.wt->find("blk.1.ple_value.weight") != nullptr && (m.wt->find("blk.1.ple_value.weight")->ordinary7 != nullptr || m.wt->find("blk.1.ple_value.weight")->fitq2_proj != nullptr))) &&
                            m.region_bytes / ((uint64_t) (3 * haro::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
-    auto ple_gather = [&m, &ss, tokens, n, prev0, C](int64_t c0, int buf, std::string& e) -> bool {
-        const int64_t T = std::min(C, n - c0);
+    // HW_INVARIANT: C is the allocated physical tile, including grid and
+    // hot-ring bounds. Never straddle a larger logical chunk boundary.
+    const auto tile692=[C,n,logical=logical692_](int64_t at) {
+        const int64_t room=logical>C ? logical-at%logical : C;
+        return std::min({room,C,n-at});
+    };
+    if (haro::v095::ri708().hmma723 || (pt.detailed && haro::v095::ri708().pair_plan)) {
+        size_t chunks=0;
+        for (int64_t i=0;i<n;) {
+            const int64_t width=tile692(i);
+            if (width<1) { err="RI723 invalid physical tile"; return false; }
+            i+=width; ++chunks;
+        }
+        if (!pt.open723(cs,chunks,g.n_layers,err)) return false;
+    }
+    auto ple_gather = [&m, &ss, tokens, n, prev0, tile692](int64_t c0, int buf, std::string& e) -> bool {
+        const int64_t T = tile692(c0);
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         for (int64_t t = 0; t < T; ++t) {
@@ -5469,7 +6159,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         for (size_t i = 0; i < tap_local_.size(); ++i) tap_slot[(size_t) tap_local_[i]] = (int) i;
     }
 #endif
-    for (int64_t c0 = 0; c0 < n; c0 += C) {
+    for (int64_t c0=0;c0<n;c0+=tile692(c0)) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         // the first stage: end the run before this chunk (every chunk before it is handed on; the caller's drain
         // waits for the later stages to read them)
@@ -5486,7 +6176,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                          (long long) n, (long long) stage_lb_, (long long) stage_le_, ms);
             std::fflush(stderr);
         }
-        const int64_t T = std::min(C, n - c0), p0 = pos0 + c0;
+        const int64_t T = tile692(c0), p0 = pos0 + c0;
+        // Check all destination layers before writing the first row.
+        {
+            for (int j=0;j<ss.qsa_alloc;++j) {
+                auto& z=ss.qsa_states[ss.qsa_ord0+j].splat;
+                if (!pt.retain723(z,err)) return false;
+                if (!haro::kernels::ri716_fits(z,z.host_cold_end,p0,T,m.T)) {
+                    err="RI716 unsafe full append before mutation, replan prefill";
+                    return false;
+                }
+            }
+        }
         // A fused layout carved with a tail (relayout's `tail`, loan_rules.hpp) holds MMQ's rows for that many tokens of a
         // chunk below the stream floor: a longer one would overrun GU / H / Xq / Hq (an illegal access, or a hang).  The
         // lend sizes the tail from the segment, so this is the clean error for anything that drifts from it.
@@ -5513,6 +6214,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const int64_t tap_t0 = 0, tap_rows = 0;
 #endif
         ++stats_.chunks;
+        if (!pt.reserve728(size_t(LE-LB))) { err="RI728 event allocation"; return false; }
         pt.mark(kPfStart, cs);
         const auto tsetup = Clock::now();
         // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
@@ -5680,13 +6382,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     return false;
                 }
             }
-            if (c0 + C < n) {
+            if (c0 + T < n) {
                 // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
                 if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
                     err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
-                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + C, b = ple_buf ^ 1] {
+                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + T, b = ple_buf ^ 1] {
                     haro::aux_cpus::pin_current_thread();
                     return ple_gather(c1, b, ple_next_err);
                 });
@@ -6223,12 +6925,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
                                       *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                 if (!wn || !wd || !wu || !wi) return false;
+                if (pt.detailed) {
+                    pt.mark(kPfExpand728,cs);
+                    pt.matrix(l,sd,wd,T,true);
+                    pt.matrix(l,su,wu,T,true);
+                    pt.matrix(l,si,wi,T,true);
+                }
                 // HARO_HC_Q8 without a bf16 copy: this path's GEMMs read bf16, so the matrices are dequantized per half
                 core::WeightRef wd_q8, wu_q8;
+                Lease742 lease742;
+                struct HcLease728 {
+                    void* st;
+                    bool down=false,up=false;
+                    void release() {
+                        if (down) core::NativeDense::hc_bf16_release(st,0,0);
+                        if (up) core::NativeDense::hc_bf16_release(st,1,0);
+                        down=up=false;
+                    }
+                    ~HcLease728() { release(); }
+                } lease728{m.cs};
                 if (!haro::v095::q8_on() && !wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
+                    if (!lease742.acquire()) { err="RI742 invalid prompt device"; return false; }
                     wd_q8 = *wd; wu_q8 = *wu;
                     wd_q8.data = core::NativeDense::hc_bf16_view(*wd, m.cs, 0, 0);
                     wu_q8.data = core::NativeDense::hc_bf16_view(*wu, m.cs, 1, 0);
+                    lease728.down=wd_q8.data!=nullptr;
+                    lease728.up=wu_q8.data!=nullptr;
+                    if (pt.detailed) pt.expansions+=2;
                     if (!wd_q8.data || !wu_q8.data) { err = "prefill: the Q8_0 hyper-connection projections could not be dequantized"; return false; }
                     wd = &wd_q8; wu = &wu_q8;
                 }
@@ -6243,6 +6966,70 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 pt.mark(kPfHcDown, cs);   // HARO_PREFILL_TIMING: the hyper-connection read's parts on their own lines (norm stays on "hc read")
                 bool hcd = false;
                 bool hdown = false;
+                // HW_INVARIANT: only the 4x2048/256 BF16 layout. The
+                // upmix is the next owner of gated on exactly this stream.
+                const bool requestDI=haro::v095::ri708().di728;
+                auto& ad=pt.di742;
+                ad={};
+                ad.lease=lease742.gen;
+                ad.pitch=int(ldx);
+                ad.readable=wi->data && wi->resident ? wi->bytes : 0;
+                ad.mirror=wi->hc_q8!=nullptr;
+                if (requestDI) {
+                    // The canonical arena descriptor is authoritative. hc_q8 is a separate
+                    // 34,816 B decode image, never a source for the 65,536 B BF16 append.
+                    unsigned mask=0;
+                    if (!(lease728.down)) mask|=1u<<0; // down_lease
+                    if (!(lease728.up)) mask|=1u<<1; // up_lease
+                    if (!(HC==4 && LR==256 && D==8192)) mask|=1u<<2; // geometry
+                    if (!(T>0 && T<=m.T && m.T<=INT32_MAX)) mask|=1u<<3; // rows
+                    if (!(!m.f16_io && !xf16)) mask|=1u<<4; // input
+                    if (!(!m.xn16_lo && !m.lo16_lo && !m.mixed_bf_lo)) mask|=1u<<5; // dual
+                    if (!(!gr_unfused())) mask|=1u<<6; // unfused
+                    if (!(ldx==D)) mask|=1u<<7; // pitch
+                    if (!(!pf_hcdown() && !hcd_exact())) mask|=1u<<8; // alternate
+                    if (!(!kva_run && !kva.capture)) mask|=1u<<9; // capture
+                    if (!(!lora_rt_ && !haro::kernels::cvec().covers(l))) mask|=1u<<10; // modifier
+                    if (!(!haro::v095::q8_on())) mask|=1u<<11; // q8
+                    if (!(!haro::v095::ri708().shared)) mask|=1u<<12; // shared
+                    if (!(m.gemm.stream()==m.cs && m.cs==cs)) mask|=1u<<13; // stream
+                    if (!(ordinary728(wd) && ordinary728(wi) && ordinary728(wu))) mask|=1u<<14; // ordinary
+                    if (!(wd->kind==core::WeightKind::Bf16InF32 && wd->ne0==D && wd->ne1==LR && wd->elements==D*LR)) mask|=1u<<15; // down
+                    if (!(wi->kind==core::WeightKind::Bf16InF32 && !wi->quantized() && !wi->q8_scale)) mask|=1u<<16; // format
+                    if (!(wi->ne0==D && wi->ne1==HC && wi->elements==D*HC)) mask|=1u<<17; // shape
+                    if (!(wi->resident && wi->data && wi->bytes>=65536 && !(uintptr_t(wi->data)&1u))) mask|=1u<<18; // canonical
+                    if (!(!wi->hc_q8 || separated728(wi->data,65536,wi->hc_q8,34816))) mask|=1u<<19; // mirror_alias
+                    if (!(core::NativeDense::hc_di728_fits(wd->data,4259840))) mask|=1u<<20; // capacity
+                    if (!(separated728(wd->data,4259840,wu->data,4194304))) mask|=1u<<21; // up_alias
+                    if (!(separated728(wd->data,4259840,wi->data,65536) && separated728(wu->data,4194304,wi->data,65536))) mask|=1u<<22; // source_alias
+                    if (!(separated728(m.gated,1040ull*T,m.xn16,16384ull*T))) mask|=1u<<23; // xn16_alias
+                    if (!(separated728(m.gated,1040ull*T,m.lo16,512ull*T))) mask|=1u<<24; // lo16_alias
+                    if (!(separated728(m.gated,1040ull*T,m.inj,16ull*T))) mask|=1u<<25; // inj_alias
+                    if (!(separated728(m.gated,1040ull*T,m.R,32768ull*T))) mask|=1u<<26; // R_alias
+                    if (!(separated728(m.gated,1040ull*T,m.grs,16ull*T))) mask|=1u<<27; // grs_alias
+                    if (!(separated728(m.gated,1040ull*T,m.mixed,8192ull*T))) mask|=1u<<28; // mixed_alias
+                    if (!(separated728(m.gated,1040ull*T,m.mixed_h,4096ull*T))) mask|=1u<<29; // mixed_h_alias
+                    if (!(separated728(m.gated,1040ull*T,m.mixed_bf,4096ull*T))) mask|=1u<<30; // mixed_bf_alias
+                    if (!(separated728(m.lo16,512ull*T,m.inj,16ull*T))) mask|=1u<<31; // lo_inj_alias
+                    ad.mask=mask;
+                    pt.di_reasons742.record(mask);
+                }
+                const bool di728=requestDI && !ad.mask;
+                if (pt.detailed) ++pt.hc_down;
+                if (di728) {
+                    auto* image=const_cast<uint16_t*>(static_cast<const uint16_t*>(wd->data));
+                    if (cudaMemcpyAsync(image+D*LR,wi->data,65536,cudaMemcpyDeviceToDevice,cs)!=cudaSuccess) {
+                        err="RI728 injection append failed"; return false;
+                    }
+                    pt.bf_begin728(l,half,"hc_joint",T,D,260,D,260,0);
+                    m.gemm.bf16(m.xn16,image,m.gated,T,LR+HC,D);
+                    pt.bf_end728();
+                    if (pt.detailed) pt.mark(kPfSilu728,cs);
+                    ri728_extract(m.gated,m.lo16,m.inj,T,cs);
+                    hcd=true;
+                    ++pt.joined_hc; pt.di_rows+=T;
+                } else {
+                pt.bf_begin728(l,half,"hc_down",T,D,LR,ldx,LR,lease728.down?0:-1);
                 if (!(wd->hc_q8 && haro::v095::q8_on()) && wd->q8_scale == nullptr && ldx != D && !pf_hcdown()) {   // not with HARO_HC_REQ8's int8 rows   // HARO_HCD_EXACT: the exact-order down kernel when hipBLASLt would take 1176 / 1177
                     hdown = wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR &&
                             m.gemm.bf16_hcd_exact(m.xn16, ldx, (const uint16_t*) wd->data, m.lo, T, LR, D);
@@ -6257,8 +7044,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     hcd = true;
                 }
                 if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                pt.bf_end728();
+                if (pt.detailed) pt.mark(kPfSilu728,cs);
                 gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
+                }
+                if (pt.detailed) ++pt.hc_up;
                 pt.mark(kPfHcUp, cs);
+                pt.bf_begin728(l,half,"hc_up",T,LR,D,LR,D,lease728.up?1:-1);
                 bool upmixed = false;
                 // on the FP16 prompt path (m.f16_io) lo16 holds FP16 bits (act16) and gr_upmix reads it on the FP16 matrix-core builtin (g_act_f16)
                 if (!(wu->hc_q8 && haro::v095::q8_on()) && wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
@@ -6288,8 +7080,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                 }
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
-                pt.mark(kPfHcInj, cs);
+                if (upmixed && haro::v095::ri708().upmix742) {
+                    ++pt.up_calls742;
+                    pt.up_rows742+=T;
+                }
+                if (pt.detailed && !pt.failed && pt.active728)
+                    pt.products[pt.active728-1].audit.up=upmixed ? (haro::v095::ri708().upmix742?2:1) : 0;
+                pt.bf_end728();
+                if (!hcd) { pt.mark(kPfHcInj, cs); if (pt.detailed) ++pt.hc_inj; }
+                if (!hcd) pt.bf_begin728(l,half,"hc_inject",T,D,HC,ldx,HC);
                 if (!hcd && !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                if (!hcd) pt.bf_end728();
                 pt.mark(kPfHcMix, cs);
                 if (upmixed) {
                 } else if (gr_unfused()) {
@@ -6299,10 +7100,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                              m.mixed_bf_lo);
                 }
 
-                if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
-                    core::NativeDense::hc_bf16_release(m.cs, 0, 0);
-                    core::NativeDense::hc_bf16_release(m.cs, 1, 0);
-                }
+                lease728.release(); // after upmix and the last read of the appended BF16 image
+                if (lease742.lock.owns_lock()) lease742.lock.unlock();
 #if defined(HARO_HAVE_DFLASH2)
                 if (tap_block_input_ && half == 0 && tap_rows > 0 && tap_slot[(size_t) l] >= 0)
                     haro::kernels::df2_tap_rows(m.mixed + (size_t) tap_t0 * N, tap_dev_ + (size_t) tap_slot[(size_t) l] * N,
@@ -6319,17 +7118,80 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfGdn, cs);
                     float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
                     float* conv = state + core::gdn_state_s_u32(g);
-                    if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
                     // KVA: the gate projection feeds only the output normalization, which a state-only layer skips
                     // (HARO_KVA_GDN_NORM=1 keeps the full recurrence as the A/B control for the state-only one)
                     static const bool kva_gdn_norm = [] {
                         const char* v = std::getenv("HARO_KVA_GDN_NORM");
                         return v != nullptr && std::atoi(v) != 0;
                     }();
-                    if ((!kva_state_only || kva_gdn_norm) &&
-                        !native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
+                    const auto& policy728=haro::v095::ri708();
+                    constexpr int64_t qWidth728=haro::core::kCompiledGeometry.ssm_conv_channels; // C here denotes the chunk length
+                    const bool scored728=ss.qsa_alloc>0 && ss.qsa_states[ss.qsa_primary()].splat.enabled &&
+                        ss.qsa_states[ss.qsa_primary()].splat.cfg.gdn_spillover;
+                    // TC split has an embedded unpitched Z reader. A scored
+                    // recurrence cannot enter TC. Check the actual buffer.
+                    float* const early728=policy728.qkvz728 && scored728 ?
+                        pf_gdn_surp_scratch((size_t)T) : nullptr;
+                    const char* tc728=policy728.qkvz728 ? std::getenv("HARO_GDN_TC") : nullptr;
+                    auto& aq=pt.qz742;
+                    aq={};
+                    aq.gap=(long long)(uintptr_t(m.z)-uintptr_t(m.qkv))-(long long)(32768ull*m.T);
+                    aq.readable=wqkv->native_bytes+wg->native_bytes;
+                    if (policy728.qkvz728) {
+                        unsigned mask=0;
+                        if (!(early728 || !tc728 || !std::atoi(tc728))) mask|=1u<<0; // tc
+                        if (!(!policy728.shared)) mask|=1u<<1; // shared
+                        if (!(!haro::v095::q8_on())) mask|=1u<<2; // q8
+                        if (!(!kva_state_only && !kva_run && !kva.capture)) mask|=1u<<3; // state
+                        if (!(!lora_rt_)) mask|=1u<<4; // lora
+                        if (!(!m.f16_io && !m.mixed_bf_lo)) mask|=1u<<5; // input
+                        if (!(N==2048 && qWidth728==8192 && ZV==4096)) mask|=1u<<6; // geometry
+                        if (!(T>0 && T<=m.T && m.T<=INT32_MAX)) mask|=1u<<7; // rows
+                        if (!(m.mixed_h && m.qkv && m.z)) mask|=1u<<8; // input_view
+                        if (!(m.gemm.stream()==m.cs && m.cs==cs)) mask|=1u<<9; // stream
+                        if (!(m.gemm.scratch_elems()>=2048LL*12288)) mask|=1u<<10; // scratch
+                        if (!(native728(wqkv,8192))) mask|=1u<<11; // qkv
+                        if (!(native728(wg,4096))) mask|=1u<<12; // z
+                        if (!(wqkv->native_type==wg->native_type)) mask|=1u<<13; // type
+                        if (!(uintptr_t(m.z)-uintptr_t(m.qkv)==4ull*qWidth728*m.T)) mask|=1u<<14; // gap
+                        if (!(separated728(m.qkv,49152ull*T,m.ab,256ull*T))) mask|=1u<<15; // ab_alias
+                        if (!(separated728(m.qkv,49152ull*T,m.mixed_h,4096ull*T))) mask|=1u<<16; // x_alias
+                        if (!(separated728(m.qkv,49152ull*T,m.hbuf,32768ull*T))) mask|=1u<<17; // h_alias
+                        if (!(!std::getenv("HARO_PF_W16_CACHE_MIB"))) mask|=1u<<18; // cache
+                        if (!(ri728_views_ok())) mask|=1u<<19; // consumer
+                        if (!(m.region==reinterpret_cast<uint8_t*>(m.qkv) && m.region_bytes>=49152ull*m.T+512)) mask|=1u<<20; // region
+                        if (!(separated728(wqkv->native_data,wqkv->native_bytes,wg->native_data,wg->native_bytes))) mask|=1u<<21; // weights
+                        aq.mask=mask;
+                        pt.qz_reasons742.record(mask);
+                    }
+                    const bool qz728=policy728.qkvz728 && !aq.mask;
+                    aq.pitch=qz728 ? 12288 : int(qWidth728);
+                    const float* z728=qz728 ? m.qkv+qWidth728 : m.z;
+                    if (qz728) {
+                        if (pt.detailed) {
+                            pt.matrix(l,"attn_qkv.weight",wqkv,T,false,true);
+                            pt.matrix(l,"attn_gate.weight",wg,T,false,true);
+                            if (wqkv->native_type==8) pt.mark(kPfInputQ8,cs,kPfGdn);
+                        }
+                        if (!m.gemm.qkvz728(m.mixed_h,wqkv->native_type,wqkv->native_data,wg->native_data,
+                                m.qkv,T,pt.tag728(kPfGdn,l,"qkv_z",wqkv,T,N,true))) {
+                            err="RI728 joined QKV/Z submission failed"; return false;
+                        }
+                        ++pt.joined_gdn; pt.gdn_rows+=T;
+                    } else {
+                    const Projection708 gdn_inputs[]={{wqkv,m.qkv,"attn_qkv.weight",true},
+                        {wg,m.z,"attn_gate.weight",!kva_state_only || kva_gdn_norm}};
+                    if (!dense708(pt,kPfGdn,m.gemm,v,l,m.mixed_h,T,N,gdn_inputs,err)) return false;
+                    }
+                    if (pt.detailed) pt.ab_calls+=m.mixed_bf_lo ? 4 : 2;
+                    if (pt.detailed) pt.mark(kPfAb722,cs);
+                    auto* const meter722=kva_state_only ? nullptr : pt.gdn_meter();
+                    pt.bf_begin728(l,half,"ssm_alpha",T,N,HV,N,2*HV);
                     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                    pt.bf_end728();
+                    pt.bf_begin728(l,half,"ssm_beta",T,N,HV,N,2*HV);
                     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                    pt.bf_end728();
                     pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
@@ -6340,12 +7202,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
                                                               (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, m.cs, ld_y);
 #endif
-                    if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                    if (!fused_gdn) ri722_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs, meter722,qz728);
                     pt.mark(kPfGdnRec, cs);
                     float* gdn_surp = nullptr;
                     if (ss.qsa_alloc > 0 && ss.qsa_states[ss.qsa_primary()].splat.enabled &&
                         ss.qsa_states[ss.qsa_primary()].splat.cfg.gdn_spillover) {
-                        gdn_surp = pf_gdn_surp_scratch((size_t) T);
+                        gdn_surp = early728 ? early728 : pf_gdn_surp_scratch((size_t) T);
                         if (gdn_surp != nullptr && (l == LB || core::is_qsa_layer(g, l - 1))) {
                             cudaMemsetAsync(gdn_surp, 0, (size_t) T * sizeof(float), m.cs);
                         }
@@ -6354,11 +7216,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     } else if (kva_state_only && !kva_gdn_norm)   // KVA: the recurrence without the output normalization
                         gdn_recurrence_state_only(state, m.hbuf, m.gate, m.beta, m.y, T, m.cs, gdn_surp);
                     else
-                        gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
-                                       ld_y, gdn_surp);
+                        ri722_recurrence(state, m.hbuf, m.gate, m.beta, z728, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
+                                         ld_y, gdn_surp, meter722,qz728);
                     pt.mark(kPfGdnOut, cs);
                     if (!kva_state_only)   // KVA: the out projection feeds only the residual write and the MoE half
-                        if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
+                        {
+                            const Projection708 single[]={{wo,m.bo,"ssm_out.weight",true}};
+                            if (!dense708(pt,kPfGdnOut,m.gemm,v,l,m.y_h,T,ld_y,single,err)) return false;
+                        }
                     ++gdn_index;
                     if (kva_state_only) {
                         // the layer consumed no expert: its stream entries must still be released, or the issuer
@@ -6378,13 +7243,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           *wiqn = need(v, "indexer.q_norm.weight", err),
                                           *wikn = need(v, "indexer.k_norm.weight", err);
                     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
-                    pt.mark(kPfQsa, cs);
+                    const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    if (wq->ne0!=N || wq->ne1!=kQFull || wo->ne0!=kQW || wo->ne1!=N ||
+                        m.g->n_head!=kNHead || m.g->head_dim!=kHeadDim || T<1 ||
+                        !ri721_qsa_views(m.Qf,m.q,m.attn,m.attn_h,T,m.T,ld_a,ZV+(pf_pad()?ZV_PAD:0))) {
+                        err="RI721 invalid Q/O projection or live split/gate spans"; return false;
+                    }
+                    pt.mark(pt.detailed ? kPfPrefetch : kPfQsa, cs);
                     if (st.splat.enabled && !kva_state_only)
                         haro::kernels::splat_prefetch_begin(m.cold_pf, st.splat, p0, T, m.cs, m.copy);
-                    if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
-                    if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
-                    // KVA: the query projections have no consumer when only the KV/indexer state advances
-                    if (!kva_state_only && !native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                    if (pt.detailed) pt.mark(kPfQsa,cs);
+                    const Projection708 qsa_inputs[]={{wk,m.Kc,"attn_k.weight",true},
+                        {wv,m.Vc,"attn_v.weight",true},{wq,m.Qf,"attn_q.weight",!kva_state_only}};
+                    if (!dense708(pt,kPfQsa,m.gemm,v,l,m.mixed_h,T,N,qsa_inputs,err)) return false;
                     if (lora_rt_ != nullptr) {
                         lora_rt_->apply_prefill_f16((int) l, haro::kernels::LoraTarget::K, m.mixed_h, (int) N, m.Kc, (int) kKvW, (int) T, m.cs);
                         lora_rt_->apply_prefill_f16((int) l, haro::kernels::LoraTarget::V, m.mixed_h, (int) N, m.Vc, (int) kKvW, (int) T, m.cs);
@@ -6420,7 +7291,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         } else haro::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table, &st), st.host,
                                                             core::qsa_kv_format(st),
                                                             (p0 + s.page_size - 1) / s.page_size, s, m.cs);
-                        pt.mark(kPfQsa, cs);
+                        pt.mark(pt.detailed ? kPfQsaPrep : kPfQsa, cs);
                         pf_step("reading the prompt (batched, step sync): the K/V staged from RAM at layer", l);
                     }
                     // #579 #613 (HIP, opt-in A/B, HARO_KV_HOST_DMA=1): the append writes the staging pool and the
@@ -6438,7 +7309,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const haro::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
                     if (st.splat.enabled) {
                         const float* gdn_surp = st.splat.cfg.gdn_spillover ? pf_gdn_surp_scratch((size_t) T) : nullptr;
+                        if (pt.detailed) pt.mark(kPfAppend716,cs);
                         haro::kernels::haro_splat_kv_append_batch_cuda(st.splat, m.Kc, m.Vc, p0, T, m.cs, gdn_surp);
+                        if (pt.detailed) pt.mark(kPfQsaPrep,cs);
                     } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
                         // streamed: each half writes its part of the host copy and of the staging pool
                         haro::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
@@ -6496,25 +7369,28 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     }
                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
-                    if (qsa_fuse_nr() && st.kv_tqt > 0 && kHeadDim == 256) {
-                        rms_rope_tqt_rot128_rows(m.Qf, kNHead * 2 * kHeadDim, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, haro::kernels::rope_scaling(), m.cs);
-                    } else {
-                        if (qsa_fuse_nr()) {
-                            rms_rope_rows(m.Qf, kNHead * 2 * kHeadDim, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, haro::kernels::rope_scaling(), m.cs);
+                    // state-only has no Qf or query-index producer.
+                    if (!kva_state_only) {
+                        if (qsa_fuse_nr() && st.kv_tqt > 0 && kHeadDim == 256) {
+                            rms_rope_tqt_rot128_rows(m.Qf, kNHead * 2 * kHeadDim, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, haro::kernels::rope_scaling(), m.cs);
                         } else {
-                            split_q(m.Qf, m.q, T, m.cs);
-                            rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, m.cs);
-                            rope(m.q, T, kNHead, kHeadDim, kQW, p0, haro::kernels::rope_scaling(), m.cs);
+                            if (qsa_fuse_nr()) {
+                                rms_rope_rows(m.Qf, kNHead * 2 * kHeadDim, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, haro::kernels::rope_scaling(), m.cs);
+                            } else {
+                                split_q(m.Qf, m.q, T, m.cs);
+                                rms_rows(m.q, (const float*) wqn->data, T * kNHead, kHeadDim, kHeadDim, EPS, m.cs);
+                                rope(m.q, T, kNHead, kHeadDim, kQW, p0, haro::kernels::rope_scaling(), m.cs);
+                            }
+                            if (st.kv_tqt > 0) haro::kernels::tqt_rot128_fwd_cuda(m.q, m.q, T * kNHead, m.cs);
+                            else if (st.kv_rot) haro::kernels::fwht256_inplace_cuda(m.q, T * kNHead, m.cs);
                         }
-                        if (st.kv_tqt > 0) haro::kernels::tqt_rot128_fwd_cuda(m.q, m.q, T * kNHead, m.cs);
-                        else if (st.kv_rot) haro::kernels::fwht256_inplace_cuda(m.q, T * kNHead, m.cs);
-                    }
-                    if (st.lsa_rank == 0 && !st.splat.enabled) {
-                        if (qsa_fuse_nr()) {
-                            rms_rope_rows(m.q_idx, kIdxQW, kIdxK, m.q_idx, kIdxQW, (const float*) wiqn->data, T, kIdxQHeads, kIdxK, EPS, p0, haro::kernels::rope_scaling(), m.cs);
-                        } else {
-                            rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.cs);
-                            rope(m.q_idx, T, kIdxQHeads, kIdxK, kIdxQW, p0, haro::kernels::rope_scaling(), m.cs);
+                        if (st.lsa_rank == 0 && !st.splat.enabled) {
+                            if (qsa_fuse_nr()) {
+                                rms_rope_rows(m.q_idx, kIdxQW, kIdxK, m.q_idx, kIdxQW, (const float*) wiqn->data, T, kIdxQHeads, kIdxK, EPS, p0, haro::kernels::rope_scaling(), m.cs);
+                            } else {
+                                rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.cs);
+                                rope(m.q_idx, T, kIdxQHeads, kIdxK, kIdxQW, p0, haro::kernels::rope_scaling(), m.cs);
+                            }
                         }
                     }
                     // the indexer appends, token by token; then scores + selection for many queries at once:
@@ -6558,16 +7434,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     if (st.splat.enabled) {
                         pt.mark(kPfQsaAttn, cs);
-                        const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                         const int64_t splat_end = prompt_end_ >= 0 ? prompt_end_ : pos0 + n;   // A12: the prompt's end
                         const bool splat_tail = st.splat.cfg.pr_fair_head ? (p0 + T + 1024 >= splat_end) : (p0 + T >= splat_end);
                         haro::kernels::haro_splat_kv_prefill_attn_cuda(
                             st.splat, m.q, p0, T, splat_tail, s, m.attn, m.cs,
-                            m.attn_scratch, m.steps_dev, (int) haro::kernels::kStepCount, 8, &m.cold_pf);
+                            m.attn_scratch, m.steps_dev, (int) haro::kernels::kStepCount, 8, &m.cold_pf, pt.layer723(l,T));
+                        if (pt.detailed) pt.mark(kPfCompact,cs);
                         haro::kernels::haro_splat_kv_compress_ready_cuda(st.splat, p0 + T, m.cs);
-                        pt.mark(kPfQsa, cs);
-                        gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
-                        if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
+                        if (pt.detailed) { pt.mark(kPfQGate728,cs); ++pt.qgate_calls; }
+                        else pt.mark(kPfQsa,cs);
+                        gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a ? ld_a : kQW);
+                        {
+                        if (pt.detailed) pt.mark(kPfQsa,cs);
+                            const Projection708 single[]={{wo,m.bo,"attn_output.weight",true}};
+                            if (!dense708(pt,kPfQsa,m.gemm,v,l,m.attn_h,T,ld_a,single,err)) return false;
+                        }
                         if (lora_rt_ != nullptr)
                             lora_rt_->apply_prefill_f16((int) l, haro::kernels::LoraTarget::O, m.attn_h, (int) (ld_a > 0 ? ld_a : (kNHead * kHeadDim)), m.bo, (int) N, (int) T, m.cs);
                         ++qsa_index;
@@ -6772,7 +7653,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
                     // V dequantized from its q4_0 blocks to fp16 at gather)
                     static const bool old_attn = std::getenv("HARO_PROMPT_ATTN_OLD") != nullptr;
-                    const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && st.kv_tqt == 0 && qsa_fuse_gate() &&
                                        haro::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
                                                                                     m.attn_h, ld_a > 0 ? ld_a : ZV, T, m.cs);
@@ -6809,10 +7689,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     } else {
                         if (st.kv_tqt > 0) haro::kernels::tqt_rot128_inv_cuda(m.attn, m.attn, T * kNHead, m.cs);
                         else if (st.kv_rot || st.kv_hybrid) haro::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, m.cs);
-                        pt.mark(kPfQsa, cs);
-                        if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
+                        if (pt.detailed && !gated) { pt.mark(kPfQGate728,cs); ++pt.qgate_calls; }
+                        else pt.mark(kPfQsa,cs);
+                        if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a ? ld_a : kQW);
                     }
-                    if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
+                    {
+                        if (pt.detailed) pt.mark(kPfQsa,cs);
+                        const Projection708 single[]={{wo,m.bo,"attn_output.weight",true}};
+                        if (!dense708(pt,kPfQsa,m.gemm,v,l,m.attn_h,T,ld_a,single,err)) return false;
+                    }
                     if (lora_rt_ != nullptr)
                         lora_rt_->apply_prefill_f16((int) l, haro::kernels::LoraTarget::O, m.attn_h, (int) (ld_a > 0 ? ld_a : (kNHead * kHeadDim)), m.bo, (int) N, (int) T, m.cs);
                     ++qsa_index;
@@ -6909,19 +7794,30 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     // the shared expert and its scalar gate
                     auto shared_expert = [&]() -> bool {
-                        if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err)) return false;
-                        if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err)) return false;
+                        if (pt.detailed) pt.mark(kPfShared,cs);
+                        const Projection708 shared_inputs[]={{wsg,m.sgate,"ffn_gate_shexp.weight",true},
+                            {wsu,m.sup,"ffn_up_shexp.weight",true}};
+                        if (!dense708(pt,kPfShared,m.gemm,v,l,m.mixed_h,T,N,shared_inputs,err)) return false;
                         if (lora_rt_ != nullptr) {
                             lora_rt_->apply_prefill_f16((int) l, haro::kernels::LoraTarget::SharedGate, m.mixed_h, (int) N, m.sgate, (int) kFF, (int) T, m.cs);
                             lora_rt_->apply_prefill_f16((int) l, haro::kernels::LoraTarget::SharedUp, m.mixed_h, (int) N, m.sup, (int) kFF, (int) T, m.cs);
                         }
+                        if (pt.detailed) { pt.mark(kPfSwi728,cs); ++pt.swi_calls; }
                         swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
-                        if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err)) return false;
+                        {
+                            if (pt.detailed) pt.mark(kPfShared,cs);
+                            const Projection708 single[]={{wsd,m.shared,"ffn_down_shexp.weight",true}};
+                            if (!dense708(pt,kPfShared,m.gemm,v,l,m.sh_h,T,0,single,err)) return false;
+                        }
                         if (lora_rt_ != nullptr)
                             lora_rt_->apply_prefill_f16((int) l, haro::kernels::LoraTarget::SharedDown, m.sh_h, (int) kFF, m.shared, (int) N, (int) T, m.cs);
                         if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
+                        if (pt.detailed) { pt.mark(kPfScalar728,cs); pt.scalar_calls+=m.mixed_bf_lo ? 2 : 1; }
+                        pt.bf_begin728(l,half,"shared_scalar",T,N,1,N,1);
                         m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
                         if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, 1.0f);
+                        pt.bf_end728();
+                        if (pt.detailed) pt.mark(kPfShared,cs);
                         return true;
                     };
                     // QQ-03: MIH1 overlay prefill path: 100% routed MoE experts from MihRuntime (TQT-c2 + optional Lloyd-Max residual)
@@ -6936,7 +7832,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     } else
 #endif
                     if (mih_ != nullptr && mih_->active()) {
-                        pt.mark(kPfHostGroup, cs);
+                        pt.mark(pt.detailed ? kPfId : kPfHostGroup, cs);
                         const bool grp_mapped = m.grp_host != nullptr;
                         int32_t* ids_h = grp_mapped ? m.grp_host : m.ids_host.data();
                         int32_t* slot_h = grp_mapped ? m.grp_host + m.grp_tk : m.slot_host.data();
@@ -6951,6 +7847,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             err = "prefill: MIH1 routed ids download failed";
                             return false;
                         }
+                        if (pt.detailed) pt.fold(); // ID download just synchronized the stream
                         pt.mark(kPfRouter, cs);
                         if (!shared_expert()) return false;
                         pt.mark(kPfHostGroup, cs);
@@ -6966,6 +7863,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         } else
 #endif
                         {
+                        // HW_INVARIANT: host slot, src, offset and count are signed int32.
+                        if (haro::kernels::mih::ri690_options().active() &&
+                            (K!=8 || T<=0 || T>m.T || T>INT32_MAX/K ||
+                            (grp_mapped && (m.grp_tk<size_t(T*K) || m.grp_n<3*m.grp_tk)))) {
+                            err="RI690 invalid route workspace"; return false;
+                        }
                         const bool compact = haro::v095::compact_on() && K == 8;
                         std::vector<float> cw;
                         std::vector<uint8_t> widths;
@@ -7007,6 +7910,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             slot_h[(size_t) i] = p;
                             src_h[(size_t) p] = (int32_t) (i / K);
                         }
+                        if (pt.detailed) pt.mark(kPfTables,cs);
                         if (grp_mapped) {
                             copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);
                             copy_i32(m.src_dev, m.grp_dev + 2 * m.grp_tk, r_off, m.cs);
@@ -7026,6 +7930,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             const uint64_t* so = mih_->slot_offsets() + static_cast<size_t>(l) * 256u;
                             mih1_hp_map_buf.mapped_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(disp.base_layer_dev));
                             for (int ei = 0; ei < 256; ++ei) mih1_hp_map_buf.addr[ei] = baddr + so[ei];
+                            // A mapped host pointer and a temporarily staged miss are not permanent VRAM slots.
+                            if (haro::kernels::mih::ri690_options().active()) {
+                                mih1_hp_map_buf.ri708_full=true;
+                                for (uint32_t ei=0; ei<uint32_t(disp.n_experts); ++ei) {
+                                    const auto slot=mih_->mih1_hotpin().slot_of(uint32_t(l),ei);
+                                    const auto* ptr=slot<0 ? nullptr : mih_->hotpin_global_slot_dev_ptr(slot);
+                                    if (!ptr || reinterpret_cast<uintptr_t>(ptr)!=mih1_hp_map_buf.addr[ei]) {
+                                        mih1_hp_map_buf.ri708_full=false;
+                                        break;
+                                    }
+                                }
+                            }
                             if (mih_->mih1_dma_stage_active() && disp.base_layer_host != nullptr) {
                                 // Only bulk-prestage for a single batched launch when ALL cold misses fit without ring wrap!
                                 uint32_t n_cold_ord = 0u;
@@ -7058,7 +7974,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (v == nullptr || v[0] == '\0') return 128;   // short prompts: the grouped pass, not the expert GEMMs
                             return std::max<int64_t>(0, std::min<int64_t>(1024, std::atoi(v)));
                         }();
-                        const int64_t mih_pf_grp_max_t = (mih_grouped_max_t_ >= 0) ? mih_grouped_max_t_ : mih_pf_grp_max_t_env;
+                        // Explicit R2 wins even over a short-prompt or adaptive grouping override.
+                        const bool ri690=haro::kernels::mih::ri690_options().active();
+                        const int64_t mih_pf_grp_max_t=(ri690 || haro::kernels::mih::ri690_options().v3()) ? 0 :
+                            (mih_grouped_max_t_ >= 0 ? mih_grouped_max_t_ : mih_pf_grp_max_t_env);
+                        if (ri690 && (T<=0 || T>m.T || K!=8 || N!=2048 || kFF!=512 ||
+                            disp.res_tier || disp.is_5trit || compact || m.fused_bufs || !m.Xs || !m.Hh ||
+                            int64_t(r_off)!=T*K || size_t(r_off)*size_t(kFF2)*sizeof(float)>m.mih5_gu_bytes ||
+                            !(disp.kv==4 || disp.kv==5 || disp.kv==6 || disp.kv==8))) {
+                            err="RI690 unsupported MIH1 layout or incomplete row scratch";
+                            return false;
+                        }
                         bool ran_exact_grouped = false;
                         if (mih_->hotpin_fence().enabled &&
                             !hot550.prepare(mih_,l,LB==0 && LE==ri550::layers && !next_ && !hand_in_ && !m.pp && !helper_,
@@ -7167,8 +8093,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                         if (!ran_exact_grouped) {
-                            if ((haro::kernels::mih::haro_mih_mma_on() || (haro::v095::mih_on() && disp.kv==6)) && disp.res_tier == 0 && !disp.is_5trit &&
-                                (disp.kv == 4 || disp.kv == 5 || disp.kv == 6) && !order.empty()) {
+                            if ((ri690 || haro::kernels::mih::haro_mih_mma_on() || (haro::v095::mih_on() && disp.kv==6)) && disp.res_tier == 0 && !disp.is_5trit &&
+                                (disp.kv == 4 || disp.kv == 5 || disp.kv == 6 || (ri690 && disp.kv==8)) && !order.empty()) {
                                 pt.mark(kPfGemmGU, cs);
                                 if (haro::kernels::mih::mih_mma_v2_prefill_layer_cuda(
                                         disp, order.data(), static_cast<int64_t>(order.size()),
@@ -7176,8 +8102,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         m.mixed_h, m.src_dev, r_off,
                                         m.Xs, m.GU, m.Hh, m.Dm,
                                         m.dq_gu[0], static_cast<size_t>(kFF2) * static_cast<size_t>(N) * sizeof(uint16_t),
-                                        m.cs, T, mih1_hp_map ? mih1_hp_map : hot550.map()) != 0) {
+                                        m.cs, T, mih1_hp_map ? mih1_hp_map : hot550.map(),
+                                        pt.detailed ? &PfTimer::moe_edge : nullptr,&pt) != 0) {
                                     err = "prefill: MIH1 Mih-MMA v2 layer MoE failed";
+                                    if (ri690) err+=" RI690 layer="+std::to_string(l)+" chunk_pos="+
+                                        std::to_string(p0)+" tokens="+std::to_string(T)+" routed="+std::to_string(r_off);
                                     return false;
                                 }
                                 stats_.experts_resident += (int64_t) order.size();
@@ -9279,12 +10208,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           haro::kernels::cvec().mode, (const float*) wnn->data, EPS, m.grs, m.xn16,
                                           T, m.cs, m.xn16_lo, ldx, xf16);
                     normed = true;
-                } else if (wnn) {
-                    gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, m.cs,
-                                     m.xn16_lo, ldx, xf16);
-                    normed = true;
                 } else {
-                    gr_write(m.R, m.bo, m.inj, HC, T, m.cs);
+                    if (!pt.write721(hc_write_reuse_, !steered && !kva_run && !kva.capture,
+                                     m.R,m.bo,m.inj,T,m.T,m.cs,wnn,m.grs,m.xn16,m.xn16_lo,ldx,xf16,err)) return false;
+                    if (wnn) normed = true;
                 }
                 if (steered && !cv_fused)   // --control-vector-scaled
                     haro::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
@@ -9542,8 +10469,32 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                  "BF16 weights max |w| %.3f (%llu), FP16 GEMM outputs max |y| %.1f (%llu not finite)\n",
                          (long long) n, xm, xo, wy[0], wyo[0], wy[1], wyo[1]);
     }
+    if (pt.detailed || haro::v095::ri708().qkvz728 || haro::v095::ri708().di728)
+        std::fprintf(stderr,"RI728_ROUTE tokens=%lld qkvz=%d di=%d qkvz_joined=%lld hc_joined=%lld "
+            "qkvz_rows=%lld di_rows=%lld qkvz_saved_B=%lld hc_saved_B=%lld\n",
+            (long long)n,int(haro::v095::ri708().qkvz728),int(haro::v095::ri708().di728),
+            pt.joined_gdn,pt.joined_hc,pt.gdn_rows,pt.di_rows,
+            4096LL*pt.gdn_rows,16352LL*pt.di_rows-131072LL*pt.joined_hc);
+    if (pt.detailed || haro::v095::ri708().di728 || haro::v095::ri708().qkvz728 || haro::v095::ri708().upmix742) {
+        static const char* const qnames[]={"tc","shared","q8","state","lora","input","geometry","rows","input_view","stream","scratch","qkv","z","type","gap","ab_alias","x_alias","h_alias","cache","consumer","region","weights"};
+        static const char* const dnames[]={"down_lease","up_lease","geometry","rows","input","dual","unfused","pitch","alternate","capture","modifier","q8","shared","stream","ordinary","down","format","shape","canonical","mirror_alias","capacity","up_alias","source_alias","xn16_alias","lo16_alias","inj_alias","R_alias","grs_alias","mixed_alias","mixed_h_alias","mixed_bf_alias","lo_inj_alias"};
+        pt.di_reasons742.print("hc_di",dnames,sizeof(dnames)/sizeof(*dnames));
+        pt.qz_reasons742.print("qkvz",qnames,sizeof(qnames)/sizeof(*qnames));
+        std::fprintf(stderr,"RI742_ROUTE qkvz_attempts=%llu qkvz_rejected=%llu di_attempts=%llu di_rejected=%llu "
+            "upmix_opt=%d upmix_calls=%llu upmix_rows=%llu\n",pt.qz_reasons742.tries,pt.qz_reasons742.rejected,
+            pt.di_reasons742.tries,pt.di_reasons742.rejected,int(haro::v095::ri708().upmix742),pt.up_calls742,pt.up_rows742);
+    }
+    pt.report721(n,hc_write_reuse_);
+    pt.report722(n);
+    if (pt.detailed || haro::v095::ri708().protected_prefill()) {
+        if (cudaStreamSynchronize(cs)!=cudaSuccess) { err="RI716 completion failed, discard session"; return false; }
+        if (!pt.close723(err)) return false;
+        if (!pt.detailed) pt.report716();
+    }
     if (pt.on) {
         pt.fold();
+        if (!pt.emit708(n)) { err="RI708 incomplete CUDA event timeline"; return false; }
+        if (pt.detailed) pt.report716();
         double total = 0.0;
         for (double v : pt.ms) total += v;
         std::string line;
@@ -9555,6 +10506,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         std::fprintf(stderr, "haro prefill timing: %lld tokens, GPU timeline %.0f ms, wall %.0f ms, host staging %.0f ms:%s\n",
                      (long long) n, total, ms_since(t_start), stats_.ms_experts_host, line.c_str());
+        pt.emit_ri519((int64_t) n);
         std::fprintf(stderr, "haro prefill timing: host: chunk setup (PLE rows, the expert stream plan) %.0f ms, "
                              "waiting for each chunk %.0f ms, after each chunk (the draft layer, progress) %.0f ms, "
                              "PLE %.0f ms\n", host_setup_ms, host_sync_ms, host_chunk_ms, stats_.ms_ple);
@@ -9649,6 +10601,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 // the super-chunk's end, layer_major_mid() is true (the session state is the super-chunk's end: no checkpoint).
 namespace {
 const char* lm_env_text() {   // HARO_PREFILL_LAYER_MAJOR as set (nullptr: unset); the rule for unset is haro::prefill_layer_major_default
+    if (haro::kernels::mih::ri690_options().active() || haro::v095::ri708().requires_chunk_major() || haro::kernels::mih::ri690_options().v3()) return "0"; // explicit chunk-major CLI
     static const char* const e = std::getenv("HARO_PREFILL_LAYER_MAJOR");
     return e;
 }
@@ -9930,6 +10883,9 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
 
 // A layer split: every stage gets the same super-chunk (the smallest any of them fits), re-sized until they agree.
 int64_t Prefill::lm_prepare_chain(int64_t n, std::string& why) {
+    if (haro::kernels::mih::ri690_options().active() || haro::v095::ri708().requires_chunk_major() || haro::kernels::mih::ri690_options().v3()) {
+        why="RI690/698/708/722 requires chunk-major prefill"; return 0;
+    }
     // a later stage's hand_in_ still points at the last chunk a chunk-major prompt handed it (run_impl never clears it):
     // with no hand-off in flight that is stale, not in use (a short prompt first would otherwise turn layer-major off
     // for every later prompt)
@@ -10007,6 +10963,31 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     std::string why;
     if (hand_in_ != nullptr || !impl_) { err = "prefill: multi-prompt read declined (chunk hand-off in use)"; return false; }
     if (!tap_layers_.empty()) { err = "prefill: multi-prompt read declined (the DFlash2 prompt taps are for one prompt)"; return false; }
+    // (#879): decline BCO co-read when any target slot uses a compacted Splat-KV hot ring
+    // smaller than the prefill chunk (append wraps before compress_ready flushes live entries).
+    {
+        int64_t main_hot_cap = 0;
+        if (impl_->ss && impl_->ss->qsa_alloc > 0 && impl_->ss->qsa_states &&
+            impl_->ss->qsa_states[impl_->ss->qsa_ord0].splat.enabled) {
+            main_hot_cap = (int64_t) impl_->ss->qsa_states[impl_->ss->qsa_ord0].splat.cfg.hot_cap;
+        }
+        int64_t min_t = impl_->T;
+        for (Prefill* q = this; q != nullptr; q = q->next_) {
+            if (q->impl_ && q->impl_->T > 0 && q->impl_->T < min_t) min_t = q->impl_->T;
+        }
+        for (const Seg& sg : segs) {
+            for (const core::SessionState* sss : sg.stage_ss) {
+                if (sss && sss->qsa_alloc > 0 && sss->qsa_states &&
+                    sss->qsa_states[sss->qsa_ord0].splat.enabled) {
+                    const int64_t cap = (int64_t) sss->qsa_states[sss->qsa_ord0].splat.cfg.hot_cap;
+                    if (cap < min_t || (main_hot_cap > 0 && cap != main_hot_cap)) {
+                        err = "prefill: multi-prompt read declined (asym-pool Splat-KV hot_cap < chunk)";
+                        return false;
+                    }
+                }
+            }
+        }
+    }
     for (Prefill* q = this; q != nullptr; q = q->next_) q->lm_force_ = true;
     struct ForceOff { Prefill* h; ~ForceOff() { for (Prefill* q = h; q != nullptr; q = q->next_) q->lm_force_ = false; } } force_off{this};
     if (lm_prepare_chain(total, why) <= 0) { err = "prefill: multi-prompt read declined: " + why; return false; }
@@ -10032,10 +11013,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const Seg& sg = segs[i];
         return (size_t) depth < sg.stage_ss.size() && sg.stage_ss[(size_t) depth] != nullptr ? sg.stage_ss[(size_t) depth] : m.ss;
     };
+    if (segs.empty()) return true;
     core::SessionState* ssp = ss_of(0);
     const bool multi = segs.size() > 1;
     int64_t n = 0;                       // all the prompts' tokens
-    for (const Seg& sg : segs) n += sg.n;
+    for (const Seg& sg : segs) {
+        if (sg.n<0 || sg.n>INT64_MAX-n) { err="RI721 invalid segment size"; return false; }
+        n+=sg.n;
+    }
+    if (!n) return true;
     const int64_t pos0 = segs[0].pos0;   // (only the progress line's)
     const auto t_start = Clock::now();
     const cudaStream_t cs = (cudaStream_t) m.cs;
@@ -10072,6 +11058,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     int64_t tsub = m.T;
     if (lm_force_)
         for (const Prefill* q = this; q != nullptr; q = q->next_) tsub = std::min(tsub, q->impl_->T);
+    if (tsub<=0 || S<=0) { err="RI721 empty LM arena"; return false; }
     std::vector<std::vector<LmSub>> supers_own;
     const std::vector<std::vector<LmSub>>* supers_p = &supers_own;
     std::vector<std::vector<LmSub>> one_given;
@@ -10102,12 +11089,45 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         if (!cur.empty()) supers_own.push_back(std::move(cur));
     }
     const std::vector<std::vector<LmSub>>& supers = *supers_p;
+    {
+        for (const auto& super:supers) for (const auto& sb:super) {
+            if (size_t(sb.seg)>=segs.size() || sb.T<=0 || sb.T>m.T || sb.T>m.grid_x721/kNHead ||
+                sb.c0<0 || sb.c0>segs[sb.seg].n || sb.T>segs[sb.seg].n-sb.c0 ||
+                sb.t0<0 || sb.t0>S || sb.T>S-sb.t0) {
+                err="RI721 invalid layer-major subchunk"; return false;
+            }
+        }
+        // Simulate each owner's completed-page mirror across the actual
+        // sub-chunk cuts. Do not charge a session for another slot's rows.
+        for (size_t i=0;i<segs.size();++i) {
+            auto* dest=ss_of(i);
+            const auto& seg=segs[i];
+            if (seg.pos0<0 || seg.pos0>INT32_MAX || seg.n<0 || seg.n>INT32_MAX-seg.pos0) {
+                err="RI716 invalid segment"; return false;
+            }
+            for (int j=0;j<dest->qsa_alloc;++j) {
+                auto& z=dest->qsa_states[dest->qsa_ord0+j].splat;
+                if (!pt.retain723(z,err)) return false;
+                if (!z.enabled || !z.cfg.page_router_host) continue;
+                int64_t c=z.host_cold_end;
+                for (const auto& super:supers) for (const auto& sb:super) if (size_t(sb.seg)==i) {
+                    if (sb.c0<0 || sb.c0>seg.n || sb.T>seg.n-sb.c0 ||
+                        !haro::kernels::ri716_fits(z,c,seg.pos0+sb.c0,sb.T,m.T)) {
+                        err="RI716 unsafe sub-chunk before mutation"; return false;
+                    }
+                    const int64_t d=seg.pos0+sb.c0+sb.T-c-z.cfg.recent_len;
+                    if (d>=64) c+=d/64*64;
+                }
+            }
+        }
+    }
     std::vector<std::pair<int, int>> flat;   // every sub-chunk in order: (super-chunk, sub-chunk)
     for (size_t si = 0; si < supers.size(); ++si)
         for (size_t c = 0; c < supers[si].size(); ++c) flat.push_back({(int) si, (int) c});
     std::vector<int64_t> flat_base(supers.size(), 0);
     for (size_t si = 1; si < supers.size(); ++si) flat_base[si] = flat_base[si - 1] + (int64_t) supers[si - 1].size();
     auto sub_at = [&](int64_t gi) -> const LmSub& { return supers[(size_t) flat[(size_t) gi].first][(size_t) flat[(size_t) gi].second]; };
+    if (!pt.open723(cs,flat.size(),g.n_layers,err)) return false;
     const std::array<int32_t, 2> prev_none{-1, -1};
     (void) prev_none;
     std::vector<std::array<int32_t, 2>> prev0s = prevs;
@@ -10856,7 +11876,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
                 } else if (l > LB) {   // (a later stage's first layer: the stage before wrote layer LB - 1)
                     // the previous layer's experts: the hyper-connection write of its FFN half
-                    gr_write(m.R, acc, m.inj, HC, T, cs);
+                    if (!pt.write721(hc_write_reuse_, !haro::kernels::cvec().covers(l-1),
+                                     m.R,acc,m.inj,T,m.T,cs,nullptr,nullptr,nullptr,m.xn16_lo,0,false,err)) return false;
                     if (haro::kernels::cvec().covers(l - 1))
                         haro::kernels::cvec_apply(m.R, l - 1, T, D, nullptr, 0, nullptr, 0, false, cs);
 #if defined(HARO_HAVE_DFLASH2)
@@ -11015,7 +12036,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     // HARO_HC_Q8 without a bf16 copy (0.2.2's run_impl): this path's GEMMs read bf16, so the matrices
                     // are dequantized per half
                     core::WeightRef wd_q8, wu_q8;
+                    Lease742 lease742;
                     if (!haro::v095::q8_on() && !wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
+                        if (!lease742.acquire()) { err="RI742 invalid prompt device"; return false; }
                         wd_q8 = *wd; wu_q8 = *wu;
                         wd_q8.data = core::NativeDense::hc_bf16_view(*wd, cs, 0, 0);
                         wu_q8.data = core::NativeDense::hc_bf16_view(*wu, cs, 1, 0);
@@ -11038,6 +12061,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
                         core::NativeDense::hc_bf16_release(cs, 0, 0);
                         core::NativeDense::hc_bf16_release(cs, 1, 0);
+                        if (lease742.lock.owns_lock()) lease742.lock.unlock();
                     }
 #if defined(HARO_HAVE_DFLASH2)
                     if (tap_on && tap_block_input_ && half == 0 && tap_slot[(size_t) l] >= 0) {
@@ -11099,6 +12123,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                               *wiqn = need(v, "indexer.q_norm.weight", err),
                                               *wikn = need(v, "indexer.k_norm.weight", err);
                         if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+                        const int64_t ld_a = 0;
+                        if (wq->ne0!=N || wq->ne1!=kQFull || wo->ne0!=kQW || wo->ne1!=N ||
+                            m.g->n_head!=kNHead || m.g->head_dim!=kHeadDim || T<1 ||
+                            !ri721_qsa_views(m.Qf,m.q,m.attn,m.attn_h,T,m.T,ld_a,ZV+(pf_pad()?ZV_PAD:0))) {
+                            err="RI721 invalid Q/O projection or live split/gate spans"; return false;
+                        }
                         pt.mark(kPfQsa, cs);
                         if (st.splat.enabled)
                             haro::kernels::splat_prefetch_begin(m.cold_pf, st.splat, p0, T, cs, m.copy);
@@ -11142,7 +12172,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (st.splat.enabled) {
                             const float* gdn_surp_lm = st.splat.cfg.gdn_spillover ? pf_gdn_surp_scratch((size_t) S) : nullptr;
                             if (gdn_surp_lm) gdn_surp_lm += t0;
+                            if (pt.detailed) pt.mark(kPfAppend716,cs);
                             haro::kernels::haro_splat_kv_append_batch_cuda(st.splat, m.Kc, m.Vc, p0, T, cs, gdn_surp_lm);
+                            if (pt.detailed) pt.mark(kPfQsaPrep,cs);
                         } else if (st.kv_hybrid) {
                             // streamed: each half writes its part of the host copy and of the staging pool
                             haro::kernels::fwht256_inplace_cuda(m.Vc, T * 2, cs);
@@ -11219,10 +12251,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             const bool splat_tail = st.splat.cfg.pr_fair_head ? (p0 + T + 1024 >= splat_end) : (p0 + T >= splat_end);
                             haro::kernels::haro_splat_kv_prefill_attn_cuda(
                                 st.splat, m.q, p0, T, splat_tail, s, m.attn, cs,
-                                m.attn_scratch, m.steps_dev, (int) haro::kernels::kStepCount, 8, &m.cold_pf);
+                                m.attn_scratch, m.steps_dev, (int) haro::kernels::kStepCount, 8, &m.cold_pf, pt.layer723(l,T));
+                            if (pt.detailed) pt.mark(kPfCompact,cs);
                             haro::kernels::haro_splat_kv_compress_ready_cuda(st.splat, p0 + T, cs);
                             pt.mark(kPfQsa, cs);
-                            gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
+                            gate_attn(m.attn, m.Qf, m.attn_h, T, cs, kQW);
                             if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
                             if (lora_rt_ != nullptr)
                                 lora_rt_->apply_prefill_f16((int) l, haro::kernels::LoraTarget::O, m.attn_h, (int) (kNHead * kHeadDim), m.bo, (int) N, (int) T, cs);
@@ -11300,7 +12333,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             if (st.kv_tqt > 0) haro::kernels::tqt_rot128_inv_cuda(m.attn, m.attn, T * kNHead, cs);
                             else if (st.kv_rot || st.kv_hybrid) haro::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, cs);
                             pt.mark(kPfQsa, cs);
-                            if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
+                            if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs, kQW);
                         }
                         if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
                         if (lora_rt_ != nullptr)
@@ -11371,8 +12404,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (!wnn) return false;
                     }
                     if (wnn) {
-                        gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, cs,
-                                         m.xn16_lo);
+                        if (!pt.write721(hc_write_reuse_, true, m.R,m.bo,m.inj,T,m.T,cs,wnn,
+                                         m.grs,m.xn16,m.xn16_lo,0,false,err)) return false;
                         normed = true;
                     } else {
                         gr_write(m.R, m.bo, m.inj, HC, T, cs);
@@ -11430,6 +12463,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
     }
+    if (!pt.close723(err)) return false;
     stats_.ms_total += ms_since(t_start);
     std::fprintf(stderr, "haro prefill: layer-major (layers %lld..%lld): %lld tokens in %lld super-chunk(s) of up to %lld (R in %s, %lld MiB VRAM free before), "
                          "%lld expert blobs streamed (%.1f MB), %lld resident, %lld expert groups (%lld on the FP16 path, %lld fused); %.0f ms (host: "
@@ -11439,8 +12473,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                  lb.r_dev ? "VRAM" : "pinned RAM", (long long) lb.free_mib,
                  (long long) lm_streamed, (double) lm_bytes / 1e6, (long long) lm_resident, (long long) lm_groups,
                  (long long) lm_groups_f16, (long long) lm_groups_fz, ms_since(t_start), ms_attn, ms_experts, ms_wait_a, ms_host_tables);
+    pt.report721(n,hc_write_reuse_);
+    if (!pt.detailed) pt.report716();
     if (pt.on) {
         pt.fold();
+        if (!pt.emit708(n)) { err="RI708 incomplete layer-major event timeline"; return false; }
+        if (pt.detailed) pt.report716();
         double total = 0.0;
         for (double x : pt.ms) total += x;
         std::string line;
@@ -11452,6 +12490,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
         std::fprintf(stderr, "haro prefill timing (layer-major): %lld tokens, GPU timeline %.0f ms:%s\n",
                      (long long) n, total, line.c_str());
+        pt.emit_ri519((int64_t) n);
     }
     return true;
 }

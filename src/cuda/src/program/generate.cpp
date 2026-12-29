@@ -1,3 +1,7 @@
+#include <initializer_list>
+#include <limits>
+#include <utility>
+#include <thread>
 #include "haro/core/v095_policy.hpp"
 #include "haro/core/v096_policy.hpp"
 #if defined(HARO_MIH5_CALIBRATION)
@@ -166,6 +170,7 @@
 #include "haro/core/dflash2.hpp"
 #include "haro/core/draft_cap.hpp"
 #endif
+#include "haro/prefill/kernels.hpp"
 #include "haro/prefill/gemm.hpp"
 #include "haro/prefill/kva.hpp"
 #include "haro/prefill/kva_floor.hpp"
@@ -177,6 +182,21 @@
 #if defined(HARO_PREFILL_MMQ)
 #include "haro/prefill/moe_mmq.hpp"
 #endif
+
+// opt-in adaptive K*(C) multi-stream draft width scheduler (strictly OFF by default).
+static inline int haro_ri501_adaptive_k_of_c(int active_c, int max_ctx_tok, bool vram_resident_kv, int base_cap) {
+    (void) max_ctx_tok;
+    if (base_cap <= 0) return 0;
+    if (!vram_resident_kv) {
+        if (active_c <= 1) return (base_cap < 6 ? base_cap : 6);
+        if (active_c == 2 || active_c == 3) return (base_cap < 4 ? base_cap : 4);
+        if (active_c == 4) return (base_cap < 3 ? base_cap : 3);
+        return 0;
+    }
+    if (active_c <= 1) return base_cap;
+    if (active_c <= 12) return (base_cap < 4 ? base_cap : 4);
+    return (base_cap < 3 ? base_cap : 3);
+}
 #include "haro/core/native_dense.hpp"
 #include "haro/core/haro_trunk_overlay.hpp"
 #include "haro/program/adapt_decay.hpp"
@@ -813,6 +833,217 @@ bool resident_stage_swaps(haro::core::FileExpertSource& src, const std::vector<i
     return true;
 }
 
+// CAP-004. A calibrated rate is not an upper bound on a scheduling
+// pause. Only the separately supplied, workload-specific worst times qualify.
+namespace ri698 {
+using U = std::uint64_t;
+constexpr U umax = (std::numeric_limits<U>::max)();
+inline U ceil_div(U x, U y) { return x/y + (x%y != 0); } // y > 0
+inline bool madd(U& a, U b, U c) {
+    if (b && c > (umax-a)/b) return false;
+    a += b*c;
+    return true;
+}
+
+inline bool decimal(const std::string& s,U& out) {
+    if (s.empty()) return false;
+    U v=0;
+    for (unsigned char c:s) {
+        if (c<'0' || c>'9' || v>(umax-(c-'0'))/10) return false;
+        v=v*10+(c-'0');
+    }
+    out=v;
+    return true;
+}
+struct Settings {
+    bool on=false;
+    int shortlist=-1;
+    U J=500, commits=0, decode=0, cap=umax, manual=0, reserve=0;
+    std::string width;
+    std::vector<std::pair<U,U>> bounds;
+    bool bound(const std::string& arg) {
+        const auto i=arg.find(':');
+        U t=0,ns=0;
+        if (i==std::string::npos || !decimal(arg.substr(0,i),t) ||
+            !decimal(arg.substr(i+1),ns) || !t || !ns) return false;
+        for (const auto& b:bounds) if (b.first==t) return false;
+        bounds.emplace_back(t,ns);
+        return true;
+    }
+    U budget(U c) const {
+        if (c<2) return umax;
+        U span=0,pause=0;
+        if (!commits || !decode || !madd(span,commits,1000000000ULL) ||
+            !madd(pause,J,1000000ULL) || span/120<=decode) return 0;
+        return (std::min)(span/120-decode,pause);
+    }
+    U upper(U t) const {
+        // Each record certifies ALL pieces through width b.first, tails
+        // included, under this exact scheduling, device and session profile.
+        U ns=0;
+        for (const auto& b:bounds) if (t<=b.first && (!ns || b.second<ns)) ns=b.second;
+        return ns;
+    }
+};
+struct Fit {
+    const char* id;
+    U solo, b, A, tile, spill, alpha, l2;
+    bool cuda_mih=true;
+    std::vector<std::pair<U,U>> points; // width, rate in 0.01 token/s
+    Fit(const char* tag,U anchor,U base,U repeated,U wave,U quadratic,
+        std::initializer_list<std::pair<U,U>> rates)
+        :id(tag),solo(anchor),b(base),A(repeated),tile(wave),spill(0),alpha(quadratic),
+         l2(wave ? 6ull<<20 : 64ull<<20),points(rates) {}
+    bool chunk_ns(U x, U sm, U& ns) const {
+        if (!x) { ns=0; return true; }
+        U waste=0;
+        if (tile) {
+            // HW_INVARIANT for the modeled CUDA ABI and SM property.
+            if (!cuda_mih || x>2147483647ULL/8 || !sm || sm>4294967295ULL)
+                return false;
+            U bins[4]={};
+            constexpr U strips[]={128,64,32,16}, split[]={96,48,20,1};
+            // Reproduce tar28 v3 buckets. Replace with the active plan
+            // when the kernel changes. No limit on the number of strips.
+            for (U side=0; side<2; ++side) {
+                U e=side ? 8*(x%32) : 256-8*(x%32);
+                U m=x/32+side;
+                bins[0]+=e*(m/128);
+                m%=128;
+                for (int i=0;i<4;++i) while (m>=split[i]) {
+                    bins[i]+=e;
+                    m-=(std::min)(m,strips[i]);
+                }
+            }
+            U padded=0;
+            for (int i=0;i<4;++i) {
+                U d=i ? 64 : 32;
+                U waves=4*ceil_div(32*bins[i],sm)+(64/d)*ceil_div(d*bins[i],sm);
+                if (!madd(padded,strips[i]*sm,waves)) return false;
+            }
+            if (padded<1536*x) return false;
+            waste=padded-1536*x;
+        }
+        U ps=A, qx=0;
+        if (!madd(ps,b,x) || !madd(ps,tile,waste) ||
+            (l2 && x>l2/4096 && !madd(ps,spill,x)) ||
+            !madd(qx,alpha,x) || !madd(ps,qx,x)) return false;
+        ns=ceil_div(ps,1000);
+        return ns!=0;
+    }
+
+
+    bool cost(U t,U sm,U& ns) const {
+        if (!t) { ns=0; return true; }
+        for (const auto& pt:points) if (pt.first==t) {
+            U num=0;
+            if (!pt.second || !madd(num,t,100000000000ULL)) return false;
+            ns=ceil_div(num,pt.second);
+            return true;
+        }
+        return chunk_ns(t,sm,ns);
+    }
+};
+
+// Table 2. These are probe points, never hard maxima. The 86I
+// software fault point is not qualified. No smooth extrapolation past it.
+inline const Fit* calibration(int sm_arch,int kv,bool integer,U tier,U length) {
+    static const Fit i("86I",12288,228149165,26021743346ULL,17692,406,
+        {{1024,389390},{1536,394290},{2048,419650},{2560,426670},{3072,402620},
+         {4096,416920},{6144,420250},{8192,422050},{12288,430480}});
+    static const Fit h("86H",16384,241470070,26172262951ULL,16288,252,
+        {{1024,369500},{1536,376700},{2048,398750},{2560,404990},{3072,382840},
+         {4096,396120},{6144,398620},{8192,399680},{12288,407900},{16384,409740},{32768,397940}});
+    static const Fit b("89B",3072,327106664,309095116603ULL,0,0,
+        {{512,107930},{1024,157070},{1536,184490},{2048,214770},{3072,233785}});
+    static const Fit bl("89B256",3072,308153463,325515672926ULL,0,0,
+        {{1024,160180},{1536,190050},{2048,216150},{3072,240700}});
+    static const Fit p("89P",3072,317370894,464175806802ULL,0,0,
+        {{1024,129650},{1536,160290},{2048,186130},{3072,209480}});
+    static const Fit p12("89P12",3072,439918304,512677943877ULL,0,0,
+        {{512,69120},{1024,108180},{2048,142900},{3072,163090}});
+    static const Fit p8("89P8",2048,469367497,680167677349ULL,0,0,
+        {{512,55520},{1024,89000},{2048,123740}});
+    if (sm_arch==86 && kv==6) return integer ? &i : &h;
+    if (sm_arch!=89 || integer) return nullptr;
+    // Both serving and generate read n-1 prompt rows before the first
+    // verify step. Pick the 256K calibration there, still cost exactly L.
+    if (kv==5) return length>=262144-1 ? &bl : &b;
+    if (kv==6) return tier==8 ? &p8 : tier==12 ? &p12 : &p;
+    return nullptr;
+}
+struct Choice {
+    U t=0,score=0,upper=0,bytes=0;
+};
+struct Plan {
+    Settings cfg;
+    int arch=0, kv=0;
+    bool integer=false;
+    U sm=0, grid_y=0,tier=0,streams=1,nominal=0,guard=0,physical=0;
+    U free_now=0,workspace=0,allocated=0,capacity=0,overlay_free=0;
+    // EMPIRICAL_WALL: haro-laptop--cap004-012-023-80w, c004_* stderr
+    // free_vram after overlay (MiB) and results.json peak_vram_gib (0.01 GiB).
+    // Price additional bytes, not a limit on T. Charge the upper rounding
+    // endpoints to avoid treating a simulated 12.30 or 8.41 GiB as a fit.
+    U observed_growth(U t) const {
+        if (arch!=89 || kv!=6 || (tier!=8 && tier!=12)) return 0;
+        const U cents=tier==8 ? (t==512 ? 767 : t==1024 ? 815 : t==2048 ? 841 : 0) :
+                      (t==512 ? 1131 : t==1024 ? 1177 : t==2048 ? 1205 : t==3072 ? 1230 : 0);
+        if (!cents) return 0;
+        const U base=(16ull<<30)-((tier==8 ? 9981ull : 5847ull)<<20);
+        const U peak=ceil_div((2*cents+1)*(1ull<<30),200);
+        return peak>base ? peak-base : 0;
+    }
+    const Fit* fit(U L) const { return calibration(arch,kv,integer,tier,L); }
+    template<class Quote>
+    Choice choose_prefill_chunk(U F,U w,U q,U L,U ceiling,Quote exact) const {
+        Choice best;
+        const Fit* f=fit(L);
+        const U budget=cfg.budget(streams);
+        if (!f || !L || !budget || !sm || !grid_y) return best;
+        auto consider=[&](U t) {
+            // HW_INVARIANT: y grid on the live device and signed top-8 row ABI.
+            if (!t || t>L || t>ceiling || t>cfg.cap || t>grid_y || t>2147483647ULL/8) return;
+            const U growth=observed_growth(t);
+            if (growth) {
+                const U outside=physical>nominal ? physical-nominal : 0;
+                if (overlay_free<outside || growth>overlay_free-outside) return;
+            }
+            const U room=F/t;
+            if (w>room || q>(room-w)/t) return;
+            const U pause=streams<2 ? 0 : cfg.upper(t);
+            if (streams>=2 && (!pause || pause>budget)) return;
+            U full=0,score=0;
+            if (!f->cost(t,sm,full) || !f->cost(L%t,sm,score) || !madd(score,L/t,full)) return;
+            if (!score || (best.t && (score>best.score || (score==best.score && t>=best.t)))) return;
+            const U quote=exact(t);
+            if (!quote || quote>F) return;
+            best={t,score,pause,quote};
+        };
+        if (cfg.manual) consider((std::min)(L,cfg.manual));
+        else {
+            for (const auto& pt:f->points) consider(pt.first);
+            // Short prompt or an explicit auto:N below the measured grid.
+            // A one-piece tail is allowed only within the same workspace and SLA.
+            const U small=(std::min)(L,cfg.cap);
+            if (small<f->points.front().first) consider(small);
+        }
+        return best;
+    }
+    void report(const char* phase,U L,const Choice& x) const {
+        const Fit* f=fit(L);
+        using B=unsigned long long;
+        std::fprintf(stderr,
+            "RI698_PREFILL mode=%s C=%llu L=%llu free_vram_B=%llu chosen=%llu solo_anchor=%llu "
+            "phase=%s arch=%d kv=%d sms=%llu net_B=%llu charge_B=%llu reserve_B=%llu nominal_B=%llu "
+            "capacity=%llu score_ns=%llu allowed_ns=%llu pause_ns=%llu explicit=%llu overlay_free_B=%llu growth_B=%llu\n",
+            f?f->id:"unqualified",B(streams),B(L),B(free_now),B(x.t),B(f?f->solo:0),phase,arch,kv,B(sm),
+            B(workspace),B(x.bytes),B(guard),B(nominal),B(capacity),B(x.score),
+            B(cfg.budget(streams)),B(x.upper),B(cfg.manual),B(overlay_free),B(observed_growth(x.t)));
+    }
+};
+} // namespace 
+
 struct Options {
     std::string pack = "pack/full";
     std::vector<int64_t> tokens;      // the prompt, PRE-TOKENIZED
@@ -893,8 +1124,10 @@ struct Options {
     std::string splat_gdn_spillover = "off"; ///< GDN-to-Splat High-Surprise Spillover (`--splat-gdn-spillover off|on`, default off)
     std::string splat_fair_head = "off";     ///< Fair Per-Head Round-Robin + Clean mu_k + Stratified Spillover (`--splat-fair-head off|on`)
     std::string splat_cold_nope = "off";     ///< Arm B Cold-NoPE 192-dim (`--splat-cold-nope off|on`)
-    std::string splat_v2 = "off";          ///< RI-582 v2_i4 Clamped Quadrupole (`--splat-v2 off|on|0|1`, default off)
-    int splat_topk_pages = 0;              ///< RI-594 `--splat-topk-pages N` (4..128; 0 = env/default 32)
+    std::string splat_v2 = "off";          ///< v2_i4 Clamped Quadrupole (`--splat-v2 off|on|0|1`, default off)
+    int splat_topk_pages = 0;              ///< `--splat-topk-pages N` (4..128; 0 = env/default 32)
+    int splat_sink_len = 0;                ///< `--splat-sink-len N` (64..256; 0 = default 64)
+    int splat_recent_len = 0;              ///< `--splat-recent-len N` (512..2048; 0 = default 512)
     std::string tier;                        ///< Auto-per-tier ATH defaults (`--tier auto|8gb|12gb|16gb|24gb|96gb`, empty = legacy CLI)
     bool profile_takt = false;             ///< Per-gear Takt-Time & Binding-Constraint profiler (`--profile-takt` / HARO_TAKT_TRACE=1)
     bool mih_5trit = false;            ///< Live MIH2 1.729 bpw 5-trit/byte online repack (`--mih-5trit` / HARO_MIH_5TRIT=1)
@@ -1049,7 +1282,9 @@ struct Options {
     /// `--vram-reserve-later-mib N`: the reserve on a layer split's later cards (default: the same as the first).
     /// A card that drives no display needs less than the one the monitors are on.
     int vram_reserve_later_mib = -1;
+    bool hc_write_reuse = false;
     /// Plan v0.3 P5: batched prompt processing in chunks of this many tokens (0 = the token path).
+    ri698::Settings adaptive;
     int64_t prefill_chunk = 0;
     /// `--prefill auto`: the largest chunk (up to 8192) whose buffers the expert cache can lend.  A chunk of
     /// stream_all_min tokens or more (1024 by default) streams every expert the GPU does not hold once, routed or not
@@ -1206,6 +1441,13 @@ struct Options {
     int64_t prompt_cache_every = 16384;
     bool prompt_cache_tail = false;   // optional extra checkpoint at an existing near-tail chunk boundary
     bool prompt_cache_spread = false;   ///< --prompt-cache-spread: keep checkpoints spread back from the end, not the latest
+    std::string gdn_state_mode = "auto";  ///< --gdn-state-mode auto|fp32|bf16|q8 (default auto)
+    bool tile_slots=false, screen_all=false, trace692=false, workspace692=false;
+    int screen_k=0;
+    int64_t logical692=0;
+    int batch_df2_max_x = 0;  ///< F05 --batch-df2-max-x N (0 = tier/env default)
+    std::string batch_prefill_policy;  ///< --batch-prefill-policy interleave|drain (empty = env/default interleave)
+    float splat_certified_tail_eps = 0.0f;  ///< --splat-certified-tail-eps [0.0..0.25] (default 0.0 = off)
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;
@@ -1254,8 +1496,9 @@ struct Options {
     int lookup_max_t = -1;
     /// --lookup-sizes A,B,.. : the lookup window sizes above the MTP's (default with --lookup-max-t N: MTP+1, MTP+2, N)
     std::string lookup_sizes;
+    std::string mih_imma_logits; // optional per-request binary first-logit diagnostic
     std::string mih_overlay;           ///< QQ-03: MIH1 or MIH5 binary overlay path (--mih-overlay / HARO_MIH_OVERLAY)
-    std::string fitq2_dir;             ///< RI-562: native FITQ 2.0 checkpoint directory (--fitq2 / HARO_FITQ2)
+    std::string fitq2_dir;             ///<: native FITQ 2.0 checkpoint directory (--fitq2 / HARO_FITQ2)
     std::string mih_tier;              ///< QQ-03: MIH1 tier: base|res1|res2lm|res3lm (--mih-tier / HARO_MIH_TIER)
     std::string pin_experts_json;      ///< : --pin-experts-json PATH (or HARO_PIN_EXPERTS_JSON)
     std::vector<std::string> lora_args;          ///< --lora [NAME=]PATH[:SCALE][,...] (or HARO_LORA)
@@ -1275,7 +1518,7 @@ struct Options {
     /// --draft dflash2 --draft-model PACK (opt-in, CUDA / HIP): the DFlash2 block drafter for Qwen3.8-Flash-Next (tools/dflash2_pack.py) drafts instead
     /// of the MTP layer, which is not loaded (--draft-fallback mtp loads it too, as the fallback).  Needs --mtp DIR (its draft_vocab.bin), --spec, --draft-model and a native pack; DFlash2 that cannot start is an error unless the fallback is mtp.
     std::string draft, draft_model;
-    /// --draft-vxdf FILE: native VXDF v4/v5 (Vortex-D / Eolo) 5-layer mixed Q4_0/Q8_0 drafter + T_OPT T=8 tree verifier
+    /// --draft-vxdf FILE: native VXDF v4/v5 (DFlash2) 5-layer mixed Q4_0/Q8_0 drafter + T_OPT T=8 tree verifier
     bool cow_shared_attn = false;
     int splat_vram_reserve_mib = -1;
     std::string audio_shard;
@@ -1294,6 +1537,7 @@ struct Options {
     bool draft_mtp_spec_set = false;   ///< --draft-mtp-spec was given: it is also the window the MTP runs when --draft dflash2 falls back to it (the wider --spec was for DFlash2)
     double draft_mtp_min_p = -1.0;   ///< --draft-mtp-min-p P: the MTP requests' --spec-min-p under --draft auto (-1 = --spec-min-p)
     int draft_cap = 0;   ///< --draft-cap N: the widest verify window with --draft dflash2 (0 = by card class, see where the drafter loads)
+    bool adaptive_k_of_c = false;   ///< --adaptive-k-of-c 0|1: opt-in adaptive K*(C) draft width scheduler (default 0)
     std::string draft_tap = "block-input";   ///< --draft-tap block-input|block-output|prev-output (default: block-input for Qwen4 DFlash2)
     /// A control vector on the residual stream (haro/kernels/cvec.hpp), with llama.cpp's flags: the
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
@@ -1304,7 +1548,7 @@ struct Options {
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
     /// Laptop r85 All-Winners opt-in flags (ALL strictly default OFF / 0 for 512/512 parity)
     haro::kernels::r85::R85Config r85;
-    /// Laptop r87 Sealed 4-Pillar Vortex-D opt-in flags (ALL strictly default OFF / 0 for 512/512 parity)
+    /// Laptop r87 Sealed DFlash2 verification opt-in flags (ALL strictly default OFF / 0 for 512/512 parity)
     haro::vortex4::HaroVortex4PillarConfig vortex4;
     /// Laptop r96 Sealed Part-B Pack + r97 Per-Expert Hot-VRAM Pinning + r98 L2/WideM/Unbound (ALL default OFF)
     haro::core::umf_v2::UmfV2Config umf_v2;
@@ -1315,7 +1559,7 @@ struct Options {
     haro::core::l2_pin::L2PinConfig l2_pin;
     haro::core::unbound_ctx::UnboundCtxGateConfig unbound_gate;
     bool widem_dense = false;
-    /// Laptop r99 Sealed Packs (RI-425 FP8 lm_head, RI-420/428 Engram+Bloom, RI-424 GraphCond, RI-431 Power, RI-432 IO; ALL default OFF)
+    /// Laptop r99 Sealed Packs (FP8 lm_head, Engram+Bloom, GraphCond, Power, IO; ALL default OFF)
     bool fp8_lmhead = false;
     haro::core::engram_bloom::EngramBloomConfig engram_bloom;
     haro::core::graph_cond_spec::GraphCondSpecConfig graph_cond_spec;
@@ -1323,48 +1567,49 @@ struct Options {
     haro::core::io_prof::IoProfConfig io_prof;
     haro::kernels::BvhCullConfig bvh_cull;
     haro::core::MihRuntime::WaveguideConfig waveguide;
-    /// Laptop r103: RI-442 fused Residual+RMSNorm & real HMPJ v1 Mimir projection (strictly default-OFF)
+    /// Laptop r103: fused Residual+RMSNorm & real HMPJ v1 Mimir projection (strictly default-OFF)
     bool fused_res_rmsnorm = false;
     std::string engram_proj_path;
-    /// Laptop r104: RI-457 Vortex-D T=2 confidence-gated parallel remasking (strictly default-OFF)
+    /// Laptop r104: DFlash2 T=2 confidence-gated parallel remasking (strictly default-OFF)
     bool vortex_t2_remask = false;
     float vortex_t2_plock = 0.85f;
-    /// Laptop r105/r106: RI-457 Option B Parallel Top-2 Branch Tree with budgeted <=8-node trim (strictly default-OFF)
+    /// Laptop r105/r106: Option B Parallel Top-2 Branch Tree with budgeted <=8-node trim (strictly default-OFF)
     bool vortex_tree2 = false;
     int vortex_tree2_max_nodes = 8;
     float vortex_tree2_pfork = 0.85f;
-    /// Laptop r106/r107: RI-449/RI-450 r3 Native sm_89 FP8 e4m3 + 2:4 QMMA.SP (strictly default-OFF)
+    /// Laptop r106/r107: r3 Native sm_89 FP8 e4m3 + 2:4 QMMA.SP (strictly default-OFF)
     bool df2_fp8_24 = false;
     bool dense_fp8_24 = false;
     bool dense_fp8_24_qkv_only = false;
     int dense_fp8_24_skip_layers = 0;
-    /// Laptop r107: RI-454 Native zero-PyTorch BF16 reference contract (strictly default-OFF, 0 B when off)
+    /// Laptop r107: Native zero-PyTorch BF16 reference contract (strictly default-OFF, 0 B when off)
     std::string native_bf16_dir;
     std::string ple_mmap_dir;
     bool bf16_ref_selftest = false;
-    /// Haro v13: RI-359 Tri-Modal LOP3.LUT VAD & Mimir v3.1 HENG v2 tau_g (strictly default-OFF)
+    /// Haro v13: Tri-Modal LOP3.LUT VAD & Mimir v3.1 HENG v2 tau_g (strictly default-OFF)
     bool trimodal_vad = false;
     float mimir_tau_g = 0.25f;
     std::string heng_v2_selftest_path;
-    /// Haro v13 r3: RI-460 + RI-454 r2 + RI-461 + RI-462 (strictly default-OFF, 0 B when OFF)
+    /// Haro v13 r3: r2 + (strictly default-OFF, 0 B when OFF)
     bool kv_fp16_tail = false;
     int kv_fp16_tail_len = 1024;
     bool train_selftest = false;
     bool bf16_stream_selftest = false;
     bool quant_selftest = false;
     bool kv_tail_selftest = false;
-    /// Haro v13 r4: RI-465 Adaptive Top-P MoE Expert Skipping (strictly default-OFF)
+    /// Haro v13 r4: Adaptive Top-P MoE Expert Skipping (strictly default-OFF)
     bool moe_topp_skip = false;
     float moe_topp_thresh = 0.90f;
     int moe_topp_kmin = 4;
     bool moe_topp_selftest = false;
-    /// Haro v13 r6: RI-472 Slot-Indirect Fixed-Bucket Batch Graph (strictly default-OFF, 0 B when OFF)
+    /// Haro v13 r6: Slot-Indirect Fixed-Bucket Batch Graph (strictly default-OFF, 0 B when OFF)
     bool indirect_batch_graph = false;
     int batch_graph_cap = 0;
     bool indirect_graph_selftest = false;
     /// Haro v13 r7: VM r114 converged Host-KV CoDA cache & L2::evict_first hint (strictly default-OFF)
     int host_kv_coda = 0;    // 0=off, 1=on, 2=auto
     int l2_evict_first = -1; // -1=env/default(0), 0=off, 1=on
+    int splat_evict_first = 0; // -L2 streaming L2::evict_first hint for cold Host-RAM Splat-KV gather (default 0)
 };
 
 void usage() {
@@ -1493,9 +1738,9 @@ void usage() {
                  "  --vram-elastic       --serve (#533, opt-in, NVIDIA): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
                  "                       give VRAM back to other programs between requests and take it back later\n"
-                 "  --batch N / --slots N  --serve (opt-in): up to N requests decode together in batch slots (2..8\n"
-                 "                       normally; --batch-mtp waves more through eight-row windows),\n"
-                 "                       each slot with its own session (VRAM like the main one); docs/BATCHING.md\n"
+                 "  --batch N / --slots N  --serve with N independent sessions. With --batch-tile-slots 1,\n"
+                 "                       memory determines admission. Each CUDA dispatch uses a compiled row window.\n"
+                 "                       Without tiling ordinary serial slots must fit one window.\n"
                  "  --batch-mtp          --batch (opt-in, needs --mtp and --spec): each slot also verifies one MTP proposal per\n"
                  "                       window (HARO_BATCH_MTP=1 does the same); works on one GPU and on a layer split (the\n"
                  "                       slot drafters sit on the last stage's GPU; not with --batch-groups); needs VRAM per slot\n"
@@ -1525,6 +1770,30 @@ void usage() {
                  "  --lookup-max-t N     prompt-lookup windows up to N (<= 16) tokens (default 12 on one GPU in the 8-row CUDA build, not Metal; 0 = off);\n"
                  "                       copy-heavy edits gain, each extra window size costs a graph (~20-35 MiB of VRAM)\n"
                  "  --lookup-sizes A,B   the lookup window sizes past the MTP's (default: MTP+1, MTP+2 and N)\n"
+                 "  --mih-imma-resident-only 0|1  require the full layer in VRAM for routed IMMA (tier default 0)\n"
+                 "  --dense-shared-pack 0|1       share Q8_1 activations for sibling Q8_0 projections (default 0)\n"
+                 "  --v095-q8-imma 0|1            original v095 Q8 switch (default 0)\n"
+                 "  --v095-q8-approx 0|1          allow v095 approximate activations (default 0)\n"
+                 "  --gdn-kh-warp 0|1             ordered FP32 paired KH with scored full prefill (tier default 1 on sm86/89)\n"
+                 "  --gdn-conv-fuse 0|1           fuse mode-0 convolution and Q/K L2 (default 0, selects mode 0)\n"
+                 "  --gdn-conv-mode 0|1|2         control path override (--tier auto on sm86/89: 2 unless fused)\n"
+                 "  --hc-write-reuse 0|1           reuse block output across four HC streams (tier default 1 for CUDA L2 in (0,16 MiB])\n"
+                 "  --gate24v16-selftest           check both QSA head counts, pitches and guards, then exit\n"
+                 "  --hc-reuse-selftest            include HC bit, guard and resource checks, then exit\n"
+                 "  --gdn-kh-warp-selftest        check state, history, partials, scores and outputs and exit\n"
+                 "  --prefill-wy-score 0|1        ordered GDN score comparator (default 0)\n"
+                 "  --mih-imma-mode off|gu|both  indexed MIH1 prefill. both uses A8/128 DOWN (tier auto at >=90%% residency)\n"
+                 "  --mih-imma-min-m N          positive expert-row threshold (tier default 16, calibrated v2 48)\n"
+                 "  --mih-imma-profile 0|1      instrument an HMMA control, separate from --mih-imma-mode\n"
+                 "  --mih-imma-kv5-copy 0|1     aligned MIH1 KV5 GU/DOWN integer M64 loads only (default 0)\n"
+                 "  --mih-imma-logits PREFIX    save first-window FP32 logits from --serve to PREFIX.request\n"
+                 "  --gdn-qkvz-strided 0|1         one FP16 projection with strided QKV/Z views (default 0)\n"
+                 "  --hc-di-bf16 0|1               combine BF16 HC down and injection (default 0)\n"
+                 "  --dense-prefill-selftest               check both dense projections, consumers and resources, then exit\n"
+                 "  --hc-upmix-opt 0|1            stage four-channel norm and scales in CUDA HC upmix (default 0)\n"
+                 "  --qsa-scaleshift 0|1          override the staged v2 ScaleShift choice for controlled comparisons\n"
+                 "  --qsa-attend-ns 8|16|32      select an instantiated split scratch layout for A/B\n"
+                 "  --qsa-attend-v3 0|1          select NS8 v3 or staged v2 for A/B (default auto)\n"
                  "  --mih-overlay PATH   MIH1, resident MIH5 v1 or MIH6 v2 overlay for routed MoE experts (also HARO_MIH_OVERLAY)\n"
                  "  --fitq2 DIR          native FITQ 2.0 checkpoint directory (also HARO_FITQ2 or --mih-overlay DIR)\n"
                  "  --approx             use MIH6 HMMA for 3+ hits (HARO_MIH6_FP32=1 overrides)\n"
@@ -1543,7 +1812,7 @@ void usage() {
                  "  --mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)\n"
                  "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
                  "                       and loads no MTP layer (--draft-fallback mtp keeps it as the fallback) (opt-in, Flash-Next, CUDA / HIP)\n"
-                 "  --draft-vxdf FILE    load native VXDF v4/v5 (Vortex-D / Eolo) 5L mixed Q4_0/Q8_0 drafter with 0-byte shared target lm_head + T_OPT T=8 tree verifier\n"
+                 "  --draft-vxdf FILE    load native VXDF v4/v5 (DFlash2) 5L mixed Q4_0/Q8_0 drafter with 0-byte shared target lm_head + T_OPT T=8 tree verifier\n"
                  "  --trunk-overlay FILE apply native BF16 trunk-only delta safetensors overlay onto dense Q8_0 + ssm_alpha/beta BF16 tensors (+0 B VRAM, 0 MoE/Vision/router touched)\n"
                  "  --draft-fallback mtp|none  with --draft dflash2 (default none): none = the MTP layer is not loaded at all, DFlash2 is the only drafter and a DFlash2 that cannot start is an error;\n"
                  "                       mtp = load both, the MTP drafts if DFlash2 cannot start (--draft auto always loads both)\n"
@@ -1552,6 +1821,8 @@ void usage() {
                  "  --draft auto         (serve) both drafters stay current; a request picks one: draft=mtp|dflash2, else --draft-rule df2|mtp|learn;\n"
                  "                       MTP requests use --draft-mtp-spec N (default 4) and --draft-mtp-min-p P\n"
                  "  --draft-cap N        the widest verify window with --draft dflash2 (default by card: 8 on Strix Halo / iGPU and on Blackwell cc 12.0 with 48 GB or more, 6 on other Blackwell, --spec as given elsewhere)\n"
+                 "  --adaptive-k-of-c 0|1  opt-in adaptive K*(C) multi-stream draft width scheduler (default 0)\n"
+                 "  --batch-prefill-policy interleave|drain  batch prompt-read policy (default interleave; CLI overrides HARO_BATCH_PREFILL_POLICY)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
@@ -1559,6 +1830,12 @@ void usage() {
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
+                 "  --prefill-auto-v2 0|1   single-device MIH1 policy (default off). --prefill N wins. For 3090 IMMA add --mih-imma-mode both.\n"
+                 "  --prefill-stall-budget-ms J   pause ceiling (default 500 ms). For concurrent reads also provide:\n"
+                 "  --prefill-commits N --prefill-decode-ns D --prefill-pause-bound-ns T:NS (repeatable)\n"
+                 "                        measured worst decode time for N commits/stream and worst pause through T rows\n"
+                 "  --draft-shortlist-k K  DFlash2 rows, default 24576. 0 or 248320 uses the full head\n"
+                 "  --cnd-auto-threads-v2 0|1   one worker on partial laptop tiers unless explicitly set (default off)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
                  "                       the largest chunk up to 8192 whose buffers the expert cache can lend;\n"
                  "                       auto:16384 / auto:32768 (or HARO_PREFILL_AUTO_MAX) allow bigger ones\n"
@@ -1699,77 +1976,107 @@ void usage() {
                  "  --lop3-kv-scorer 0|1 All-Winners #2: sm_89 zero-spill LOP3.LUT 0xC5 KV page bit-plane scorer (default 0)\n"
                  "  --lop3-coda-sticky 0|1 All-Winners #2: sm_89 zero-spill LOP3.LUT 0xEB sticky page mask (default 0)\n"
                  "  --lop3-2bit-bilinear 0|1 All-Winners #2: sm_89 zero-spill LOP3.LUT 2x2 bilinear page pruner (default 0)\n"
-                 "  --splat-v2 off|on|0|1 RI-582 v2_i4 clamped quadrupole Splat-KV index (default off, 0 new env vars)\n"
-                 "  --splat-topk-pages N   RI-594 Splat-KV router_topk_pages override (4..128, default 32)\n"
+                 "  --splat-v2 off|on|0|1 v2_i4 clamped quadrupole Splat-KV index (default off, 0 new env vars)\n"
+                 "  --splat-evict-first 0|1 -L2 streaming L2::evict_first hint for cold Host-RAM Splat-KV gather (default 0)\n"
+                 "  --splat-topk-pages N   Splat-KV router_topk_pages override (4..128, default 32)\n"
                  "  --mih-dual-codec-hot-k N All-Winners #3: Zipfian dual-codec top-K hot experts pinned in VRAM (default 0 = off)\n"
                  "  --haro-asym-pool 0|1 All-Winners #3: 0-ULP asymmetric slot KV pool preserving 950 MiB Vision BF16 floor (default 0)\n"
-                 "  --vortex-lop3-mask 0|1 4-Pillar Vortex-D: 1-cycle PTX LOP3.LUT (0x80/0xC5/0xEB) + VE-188-A1 bonus-token OOB guard (default 0)\n"
-                 "  --vortex-entropy-b 0|1 4-Pillar Vortex-D: VE-188-A2 monotonic entropy-gated B(H) in {16,15,8,4,2} clamped to --spec/--draft-cap (default 0)\n"
-                 "  --vortex-moe-union 0|1 4-Pillar Vortex-D: Hot-K MoE expert-union verify coalescer tracking raw vs coalesced experts (default 0)\n"
-                 "  --vortex-ze-mze 0|1|2  4-Pillar Vortex-D: RI-362 fixed-PRNG-tape ZE (1) / MZE (2) deterministic coupling for T > 0 (default 0)\n"
-                 "  --haro-umf-dma 0|1     Part-B RI-411: zero-copy pinned ring async H2D DMA manager with ABA/torn/CRC/dual-dirty guards (default 0)\n"
-                 "  --haro-moe-lookahead 0|1 Part-B RI-413: ping-pong Bank A/B Layer L+1 cold-expert lookahead prefetch scheduler (default 0)\n"
-                 "  --haro-expert-heat 0|1 Part-B RI-366b: per-session Shadow-LRU cold-expert VRAM hot cache with hysteresis & drift reversion (default 0)\n"
+                 "  --splat-sink-len N     Splat-KV pinned sink tokens (64..256; 0 = default 64)\n"
+                 "  --splat-recent-len N   Splat-KV resident recent tokens (512..2048; 0 = default 512)\n"
+                 "  --vortex-lop3-mask 0|1 DFlash2 verification: 1-cycle PTX LOP3.LUT (0x80/0xC5/0xEB) + VE-188-A1 bonus-token OOB guard (default 0)\n"
+                 "  --vortex-entropy-b 0|1 DFlash2 verification: VE-188-A2 monotonic entropy-gated B(H) in {16,15,8,4,2} clamped to --spec/--draft-cap (default 0)\n"
+                 "  --vortex-moe-union 0|1 DFlash2 verification: Hot-K MoE expert-union verify coalescer tracking raw vs coalesced experts (default 0)\n"
+                 "  --vortex-ze-mze 0|1|2  DFlash2 verification: fixed-PRNG-tape ZE (1) / MZE (2) deterministic coupling for T > 0 (default 0)\n"
+                 "  --haro-umf-dma 0|1     zero-copy pinned ring async H2D DMA manager with ABA/torn/CRC/dual-dirty guards (default 0)\n"
+                 "  --haro-moe-lookahead 0|1 ping-pong Bank A/B Layer L+1 cold-expert lookahead prefetch scheduler (default 0)\n"
+                 "  --haro-expert-heat 0|1 per-session Shadow-LRU cold-expert VRAM hot cache with hysteresis & drift reversion (default 0)\n"
                  "  --haro-expert-hotpin 0|1 Laptop r97: per-expert hot-VRAM pinning across all 40 layers replacing whole-layer eviction (default 0)\n"
-"  --haro-mih1-hotpin 0|1   RI-554 MIH1 partial-VRAM per-expert Heat-LRU residency (default auto ON for partial-VRAM, env HARO_MIH1_HOTPIN)\n"
-                 "  --cnd-cpu-threads N      RI-586/RI-590 CND Split-MoE P-core CPU threads (default auto: 0 all-VRAM, 2 <=16GiB, 4 >16GiB; 0 disables)\n"
-                 "  --cnd-max-ta N           RI-586/RI-590 CND Split-MoE max tokens per cold group claimed by CPU (default auto: 1 <=16GiB, 2 >16GiB)\n"
-                 "  --cnd-mirror-gib F       RI-586/RI-590 CND Split-MoE Q4/Q8 mirror cap in GiB (default auto: free_ram - 6 GiB)\n"
-                 "  --cnd-mirror-fmt F       RI-586/RI-590 CND Split-MoE mirror format: q4|q8 (default q4)\n"
+"  --haro-mih1-hotpin 0|1   MIH1 partial-VRAM per-expert Heat-LRU residency (default auto ON for partial-VRAM, env HARO_MIH1_HOTPIN)\n"
+                 "  --hotpin-freeze 0|1      freeze mih1_hotpin swaps after initial profile load while keeping hit/miss stats (default 0, env HARO_HOTPIN_FREEZE)\n"
+                 "  --cnd-cpu-threads N      CND Split-MoE P-core CPU threads (default auto: 0 all-VRAM, 1 partial; 0 disables)\n"
+                 "  --cnd-max-ta N           CND Split-MoE max tokens per cold group claimed by CPU (default auto: 1 <=16GiB, 2 >16GiB)\n"
+                 "  --cnd-mirror-gib F       CND Split-MoE Q4/Q8 mirror cap in GiB (default auto: free_ram - 6 GiB)\n"
+                 "  --cnd-mirror-fmt F       CND Split-MoE mirror format: q4|q8 (default q4)\n"
                  "  --haro-hotpin-profile P  Optional expert-profile .bin override for --haro-expert-hotpin (default: reuse --expert-profile)\n"
                  "  --haro-hotpin-keep-free-mib N  VRAM headroom reserved by --haro-expert-hotpin (default 1536, env HARO_HOTPIN_KEEP_FREE_MIB)\n"
-                 "  --haro-l2-pin-mib N      Laptop r98 RI-421: L2 hardware persist window in MiB + .L2::evict_first cold loads (default 0)\n"
-                 "  --haro-widem-dense 0|1   Laptop r98 RI-377/380/354: Wide-M kCtaM=64/128 Dense MoE-to-Dense MMA + LOP3/PRMT/SHF/REDUX (default 0)\n"
-                 "  --haro-splat-threshold-tok N  Laptop r98 RI-419: keep full_index <= N tokens, switch to Splat-Tree Q4 > N live (default 0)\n"
-                 "  --haro-unbound-splat-ctx N  Haro v13 r5 RI-470: switch full_index -> splat_tree_q4 at live_ctx >= N (env HARO_UNBOUND_SPLAT_CTX, default 0 = legacy)\n"
-                 "  --haro-fp8-lmhead 0|1    Laptop r99 RI-425: sm_89 rowwise FP8 e4m3 lm_head for F16/BF16/Q8_0 (skips smaller Q5_K; default 0)\n"
-                 "  --haro-engram-path P     Laptop r99 RI-420/428: Host-RAM INT8 Engram table gated by L2 LOP3.LUT Bloom (default empty = off)\n"
-                 "  --haro-engram-gate F     Laptop r99 RI-420: Engram gated residual multiplier (default 0.0 = exact identity)\n"
-                 "  --haro-engram-bloom-mib N  Laptop r99 RI-428: power-of-two Bloom size in MiB [1..16] (default 2)\n"
-                 "  --haro-graph-cond-spec 0|1 Laptop r99 RI-424: CUDA 12.4+/13.0 cudaGraphCondTypeWhile speculative loop (default 0)\n"
-                 "  --haro-power-router 0|1  Laptop r99 RI-431: phase-aware silicon unit gating router (default 0)\n"
-                 "  --haro-power-cap-w W     Laptop r99 RI-431: target power cap in watts (e.g. 80 Laptop / 250 VM; default 0 = off)\n"
-                 "  --haro-io-prof 0|1       Laptop r99 RI-432: 8-hop GPU I/O transaction profiler (default 0)\n"
-                 "  --haro-bvh-cull 0|1      Laptop r101 RI-427: 2-level macro-block BVH LOP3.LUT 0x3A cull (default 0)\n"
-                 "  --haro-waveguide-hops N  Laptop r102 RI-445: 40-layer MoE corridor async prefetch hops 0..4 (default 0)\n"
+                 "  --haro-l2-pin-mib N      L2 hardware persist window in MiB + .L2::evict_first cold loads (default 0)\n"
+                 "  --haro-widem-dense 0|1   Wide-M kCtaM=64/128 Dense MoE-to-Dense MMA + LOP3/PRMT/SHF/REDUX (default 0)\n"
+                 "  --haro-splat-threshold-tok N  keep full_index <= N tokens, switch to Splat-Tree Q4 > N live (default 0)\n"
+                 "  --haro-unbound-splat-ctx N  switch full_index -> splat_tree_q4 at live_ctx >= N (env HARO_UNBOUND_SPLAT_CTX, default 0 = legacy)\n"
+                 "  --haro-fp8-lmhead 0|1    sm_89 rowwise FP8 e4m3 lm_head for F16/BF16/Q8_0 (skips smaller Q5_K; default 0)\n"
+                 "  --haro-engram-path P     Host-RAM INT8 Engram table gated by L2 LOP3.LUT Bloom (default empty = off)\n"
+                 "  --haro-engram-gate F     Engram gated residual multiplier (default 0.0 = exact identity)\n"
+                 "  --haro-engram-bloom-mib N  power-of-two Bloom size in MiB [1..16] (default 2)\n"
+                 "  --haro-graph-cond-spec 0|1 CUDA 12.4+/13.0 cudaGraphCondTypeWhile speculative loop (default 0)\n"
+                 "  --haro-power-router 0|1  phase-aware silicon unit gating router (default 0)\n"
+                 "  --haro-power-cap-w W     target power cap in watts (e.g. 80 Laptop / 250 VM; default 0 = off)\n"
+                 "  --haro-io-prof 0|1       8-hop GPU I/O transaction profiler (default 0)\n"
+                 "  --gdn-state-mode M     GDN recurrent state mode: auto|fp32|bf16|q8 (locks FP32 at C>=16; default auto)\n"
+                 "  --batch-slot-runs 0|1   Group contiguous recorded decode rows per slot (default 1)\n"
+                 "  --batch-tile-slots 0|1   Use memory admission and round-robin CUDA row windows\n"
+                 "  --splat-prefill-uncap 0|1   Screen all old centroid tiles (page router off)\n"
+                 "  --splat-prefill-chunks K   Screened K including two recent chunks (K>=2)\n"
+                 "  --batch-window-trace 0|1   Report effective workspace, slot and proposal counts\n"
+                 "  --batch-df2-max-x N    F05 override HARO_BATCH_DF2_MAXX cap (0 = tier/env default)\n"
+                 "  --splat-certified-tail-eps F  tail-mass certified early-stop eps [0.0..0.25] (default 0.0 = off)\n"
+                 "  --haro-bvh-cull 0|1      2-level macro-block BVH LOP3.LUT 0x3A cull (default 0)\n"
+                 "  --haro-waveguide-hops N  40-layer MoE corridor async prefetch hops 0..4 (default 0)\n"
                  "  --haro-waveguide-table P Path to calibrated HWGV v1 640 KiB waveguide table (default empty = off)\n"
+                 "  --dma-mode-a 0|1         Mode A: same-layer async cold DMA overlap over 48-slot ring (default 0, env HARO_DMA_MODE_A)\n"
                  "  --haro-waveguide-dump P  Optional HWTJ v1 dump path for real router calibration trajectories (default empty)\n"
-                 "  --haro-fused-res-rmsnorm 0|1 Laptop r103 RI-442: 1-warp/row float4 fused Residual+RMSNorm kernel (default 0)\n"
+                 "  --haro-fused-res-rmsnorm 0|1 1-warp/row float4 fused Residual+RMSNorm kernel (default 0)\n"
                  "  --haro-engram-proj P     Laptop r103: HMPJ v1 Mimir projection matrix [d_model, dim_e] (default empty = off)\n"
-                 "  --haro-vortex-t2-remask 0|1 Laptop r104 RI-457: Vortex-D T=2 confidence-gated lop3 remasking (default 0)\n"
-                 "  --haro-vortex-t2-plock P Laptop r104 RI-457: Vortex-D T=2 lock probability threshold (default 0.85)\n"
-                 "  --haro-vortex-tree2 0|1  Laptop r105/r106 RI-457 Option B: Parallel Top-2 Branch Tree via lop3/ballot (default 0)\n"
+                 "  --haro-vortex-t2-remask 0|1 DFlash2 T=2 confidence-gated lop3 remasking (default 0)\n"
+                 "  --haro-vortex-t2-plock P DFlash2 T=2 lock probability threshold (default 0.85)\n"
+                 "  --haro-vortex-tree2 0|1  Option B: Parallel Top-2 Branch Tree via lop3/ballot (default 0)\n"
                  "  --haro-vortex-tree2-max-nodes N  Laptop r106: max tree nodes 4..16 (default 8)\n"
                  "  --haro-vortex-tree2-pfork P      Laptop r105/r106: fork slot when top-1 prob < P (default 0.85)\n"
                  "  --haro-df2-fp8-24 0|1    Backward-compat alias for --haro-vortex-fp8-24 (default 0)\n"
-                 "  --haro-vortex-fp8-24 0|1 Haro v13: Vortex-D FP8 e4m3+2:4 QMMA.SP (default 0)\n"
-                 "  --haro-trimodal-vad 0|1  Haro v13 RI-359: unified Tri-Modal LOP3.LUT VAD (default 0)\n"
+                 "  --haro-vortex-fp8-24 0|1 Haro v13: DFlash2 FP8 e4m3+2:4 QMMA.SP (default 0)\n"
+                 "  --haro-trimodal-vad 0|1  unified Tri-Modal LOP3.LUT VAD (default 0)\n"
                  "  --haro-mimir-tau-g F     Haro v13 Mimir v3.1: HENG v2 hard-threshold gate tau_g (default 0.25)\n"
                  "  --haro-heng-v2-selftest P Haro v13: zero-GPU CPU HENG v2 .mim parser self-test (exits 0 on pass)\n"
-                 "  --haro-dense-fp8-24 0|1  Laptop r106/r107 RI-449/450: target dense QSA FP8 e4m3+2:4 QMMA.SP (default 0)\n"
+                 "  --haro-dense-fp8-24 0|1  target dense QSA FP8 e4m3+2:4 QMMA.SP (default 0)\n"
                  "  --haro-dense-fp8-24-qkv-only 0|1   Laptop r107: vision-safe Q/K/V-only dense FP8 2:4 (default 0)\n"
                  "  --haro-dense-fp8-24-skip-layers N  Laptop r107: skip QSA layers l < N for dense FP8 2:4 (default 0)\n"
-                 "  --native-bf16-dir DIR    Laptop r107 RI-454: native sharded BF16 safetensors dir (default empty = off)\n"
-                 "  --ple-mmap-dir DIR       Laptop r107 RI-454: CPU-mmap PLE safetensors dir, 0 B VRAM (default empty = off)\n"
-                 "  --haro-bf16-ref-selftest Laptop r107 RI-454: zero-GPU CPU contract self-test (exits 0 on pass)\n"
-                 "  --haro-kv-fp16-tail 0|1  Haro v13 r3 RI-462: rolling FP16 KV precision tail (+20 MiB, default 0)\n"
-                 "  --haro-kv-fp16-tail-len N Haro v13 r3 RI-462: rolling FP16 KV tail length tokens (default 1024)\n"
-                 "  --haro-train-selftest    Haro v13 r3 RI-460: zero-PyTorch CUDA trainer self-test\n"
-                 "  --haro-bf16-stream-selftest Haro v13 r3 RI-454 r2: BF16 stream + HSH1 self-test\n"
-                 "  --haro-quant-selftest    Haro v13 r3 RI-461: FWHT-32 + LDLQ MIH1 quant self-test\n"
-                 "  --haro-kv-tail-selftest  Haro v13 r3 RI-462: rolling FP16 KV tail self-test\n"
-                 "  --haro-moe-topp-skip 0|1 Haro v13 r4 RI-465: adaptive Top-P MoE expert skipping (default 0)\n"
-                 "  --haro-moe-topp-thresh F Haro v13 r4 RI-465: Top-P threshold (default 0.90; >=1.0 forces k=8)\n"
-                 "  --haro-moe-topp-kmin N   Haro v13 r4 RI-465: min kept experts 1..8 (default 4)\n"
-                 "  --haro-moe-topp-selftest Haro v13 r4 RI-465: adaptive Top-P MoE self-test (exits 0 on pass)\n"
-                 "  --haro-indirect-batch-graph 0|1 Haro v13 r6 RI-472: slot-indirect 256B table + bounded batch-graph cap (default 0)\n"
-                 "  --haro-batch-graph-cap N Haro v13 r6 RI-472: explicit LRU cap on captured batch graphs (0 = legacy/auto)\n"
-                 "  --haro-indirect-graph-selftest Haro v13 r6 RI-472: slot-indirect batch graph self-test (exits 0 on pass)\n"
+                 "  --native-bf16-dir DIR    native sharded BF16 safetensors dir (default empty = off)\n"
+                 "  --ple-mmap-dir DIR       CPU-mmap PLE safetensors dir, 0 B VRAM (default empty = off)\n"
+                 "  --haro-bf16-ref-selftest zero-GPU CPU contract self-test (exits 0 on pass)\n"
+                 "  --haro-kv-fp16-tail 0|1  rolling FP16 KV precision tail (+20 MiB, default 0)\n"
+                 "  --qsa-shadow-probe 0|1   zero-DMA prev-step QSA page hit-rate probe vs 17/128 break-even (default 0, env HARO_QSA_SHADOW_PROBE)\n"
+                 "  --haro-kv-fp16-tail-len N rolling FP16 KV tail length tokens (default 1024)\n"
+                 "  --haro-train-selftest    zero-PyTorch CUDA trainer self-test\n"
+                 "  --haro-bf16-stream-selftest r2: BF16 stream + HSH1 self-test\n"
+                 "  --haro-quant-selftest    FWHT-32 + LDLQ MIH1 quant self-test\n"
+                 "  --haro-kv-tail-selftest  rolling FP16 KV tail self-test\n"
+                 "  --haro-moe-topp-skip 0|1 adaptive Top-P MoE expert skipping (default 0)\n"
+                 "  --haro-moe-topp-thresh F Top-P threshold (default 0.90; >=1.0 forces k=8)\n"
+                 "  --haro-moe-topp-kmin N   min kept experts 1..8 (default 4)\n"
+                 "  --haro-moe-topp-selftest adaptive Top-P MoE self-test (exits 0 on pass)\n"
+                 "  --haro-indirect-batch-graph 0|1 slot-indirect 256B table + bounded batch-graph cap (default 0)\n"
+                 "  --haro-batch-graph-cap N explicit LRU cap on captured batch graphs (0 = legacy/auto)\n"
+                 "  --haro-indirect-graph-selftest slot-indirect batch graph self-test (exits 0 on pass)\n"
+                 "  --splat-copy-draft 0|1   opt-in 1M pre-halo 32-page unique-11 K_copy=7 drafting (default 0, env HARO_SPLAT_COPY_DRAFT)\n"
                  "  --haro-cow-shared-attn 0|1  Shared prefix QSA or Splat attention (default 0)\n"
                  "  --haro-splat-vram-reserve-mib N  Explicit discovery floor (>=256 MiB, default unchanged)\n"
                  "  --audio-shard FILE   optional HAF1 native companion for --serve --vision\n"
-                 "  --host-kv-coda auto|on|off|0|1 Haro v13 r7 RI-358b: lossless VRAM CoDA prefix-reuse cache for Host-KV (default 0)\n"
-                 "  --l2-evict-first 0|1           Haro v13 r7 RI-380B: L2::evict_first streaming cache hint on cold Host-KV (default 0)\n"
+                 "  --host-kv-coda auto|on|off|0|1 lossless VRAM CoDA prefix-reuse cache for Host-KV (default 0)\n"
+                 "  --l2-evict-first 0|1           L2::evict_first streaming cache hint on cold Host-KV (default 0)\n"
+                 "  --qsa-hmma-interior 0|1       approximate Splat v4 interiors on sm_86/89 (explicit 1 selects 2Q unless 4Q requested)\n"
+                 "  --qsa-hmma-selftest           test both HMMA decoders against scalar v4 and FP64, then exit\n"
+                 "  --qsa-hmma-4q 0|1             two query pairs share a 34-key panel (tier auto on supported Splat, 0 disables implicit HMMA)\n"
+                 "  --qsa-hmma-vpipe 0|1          2Q asynchronous hot V slices (default 0)\n"
+                 "  --qsa-hmma-vsync 0|1          2Q synchronous V control, same layout (default 0)\n"
+                 "  --qsa-hmma-rn-pack 0|1        pair RN packing (defaults to resolved 4Q)\n"
+                 "  --qsa-hmma-tail 0|1           approximate full hot prefill tail (default 0)\n"
+                 "  --qsa-hmma-v2-selftest        test all HMMA variants and exit\n"
+                 "  --qsa-pair-interior 0|1        pair adjacent host Splat v4 interiors (default 0)\n"
+                 "  --qsa-pair-plan 0|1            use identical safe ring sizing and guards for the v4 control\n"
+                 "  --qsa-pair-selftest            run v4 vs paired FP32 canary tests and exit\n"
+                 "  --qsa-tail-split 0|1           routed split, keeps 4Q if selected, HMMA tail wins (default 0)\n"
+                 "  --qsa-v4-2 0|1                 isolated HPW=2 control with original routed path\n"
+                 "  --qsa-tail-selftest            check v4 seams and all split partials before a trial\n"
+                 "  --prefill-phase-prof 0|1       shares + exclusive phases and per-matrix Q8 ledger (default 0)\n"
             "  --tier auto|8gb|12gb|16gb|24gb|96gb  Apply verified ATH defaults for VRAM tier (explicit CLI flags override)\n");
 }
 
@@ -4001,12 +4308,20 @@ static bool g_deterministic = false;
 // the same switch): requests that arrive together are all read first and then decode in the same windows, so a
 // stream's rows never come from windows that ran beside another prompt's read (F4: the text then depended on the
 // admission order). The server under this switch also sends a lone request through a batch slot (no solo leg).
+static int g_batch_prefill_policy_cli = -1;  // -1=unset, 0=interleave, 1=drain
+static const char* haro_batch_prefill_policy_source() {
+    if (g_batch_prefill_policy_cli >= 0) return "cli";
+    const char* v = std::getenv("HARO_BATCH_PREFILL_POLICY");
+    if (v != nullptr && v[0] != '\0') return "env";
+    return "default";
+}
 static bool haro_batch_drain_policy() {
-    static const bool on = [] {
+    if (g_batch_prefill_policy_cli >= 0) return g_batch_prefill_policy_cli == 1;
+    static const bool env_on = [] {
         const char* v = std::getenv("HARO_BATCH_PREFILL_POLICY");
         return v != nullptr && std::strcmp(v, "drain") == 0;
     }();
-    return on;
+    return env_on;
 }
 // the longest wait for a queued admission's BGEN before the slots decode anyway (a lost BHOLD -1 cannot stall them)
 static int haro_batch_drain_hold_ms() {
@@ -4252,12 +4567,50 @@ int main(int argc, char** argv) {
     bool have_tokens = false;
     bool have_logits_stride = false;
     bool ram_keep_by_flag = false;
+    bool seen_hc_write_reuse=false;
+    bool ri690_named=false,ri690_legacy=false;
+    haro::kernels::mih::Ri690Options requested727{};
+    auto tier727=haro::core::TierId::None;
+    bool slot_runs727=true, dma727=false, balanced727=false, lite727=false;
+    int default_k727=24576, arch727=0;
+    int wire748=0;
+    bool shadow_tier748=false;
+    int64_t tmax727=0;
+    std::vector<std::string> seen727;
+    const auto cli3=[&](const char* name) {
+        return std::find(seen727.begin(),seen727.end(),name)!=seen727.end();
+    };
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> const char* {
             if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", what); std::exit(2); }
             return argv[++i];
         };
+        auto integer692 = [](const char* v, int low, int high) {
+            // HW_INVARIANT: counters, indices and CLI dimensions use signed int32.
+            int x=0;
+            if (!v || !*v) { std::fprintf(stderr,"missing decimal argument\n"); std::exit(2); }
+            for (;*v;++v) {
+                const int digit=*v-'0';
+                if (digit<0 || digit>9 || x>(high-digit)/10 || digit>high) {
+                    std::fprintf(stderr,"invalid or overflowing decimal argument\n"); std::exit(2);
+                }
+                x=10*x+digit;
+            }
+            if (x<low || x>high) { std::fprintf(stderr,"value out of range\n"); std::exit(2); }
+            return x;
+        };
+        // Record option tokens only, never the data consumed by next().
+        if (a.rfind("--",0)==0) {
+            if (cli3(a.c_str()) && (a.rfind("--mih-imma-",0)==0 || a.rfind("--gdn-",0)==0 ||
+                a.rfind("--hc-",0)==0 || a.rfind("--qsa-",0)==0 || a.rfind("--v095-",0)==0 || a=="--prefill" ||
+                a=="--prefill-auto-v2" || a=="--tier" || a=="--draft-shortlist-k" ||
+                a=="--cnd-cpu-threads" || a=="--batch-slot-runs" || a=="--batch-tile-slots" ||
+                a=="--batch-df2-max-x" || a=="--vram-reserve-mib" || a=="--dma-mode-a")) {
+                std::fprintf(stderr,"tar29: duplicate option %s\n",a.c_str()); return 2;
+            }
+            seen727.push_back(a);
+        }
         bool parsed = true;
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--gpu") { (void) next("--gpu"); }   // applied at startup, before any CUDA call
@@ -4347,6 +4700,8 @@ int main(int argc, char** argv) {
         else if (a == "--splat-cold-nope") o.splat_cold_nope = next("--splat-cold-nope");
         else if (a == "--splat-v2") o.splat_v2 = next("--splat-v2");
         else if (a == "--splat-topk-pages") o.splat_topk_pages = std::atoi(next("--splat-topk-pages"));
+        else if (a == "--splat-sink-len") o.splat_sink_len = std::atoi(next("--splat-sink-len"));
+        else if (a == "--splat-recent-len") o.splat_recent_len = std::atoi(next("--splat-recent-len"));
         else if (a == "--tier") o.tier = next("--tier");
         else if (a == "--profile-takt") o.profile_takt = true;
         else if (a == "--lexotomy-think-bias") o.lexotomy_think_bias = (float) std::atof(next("--lexotomy-think-bias"));
@@ -4453,18 +4808,58 @@ int main(int argc, char** argv) {
         else if (a == "--remote-expert-opt") o.remote_expert_opt = true;
         else if (a == "--expert-cache-remote-placement")
             o.expert_cache_remote_placement = next("--expert-cache-remote-placement");
-        else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib")); o.vram_reserve_given = true; }
+        else if (a == "--vram-reserve-mib") {
+            o.vram_reserve_mib = integer692(next("--vram-reserve-mib"),0,INT32_MAX); o.vram_reserve_given = true;
+            if (o.vram_reserve_mib>=0) o.adaptive.reserve=uint64_t(o.vram_reserve_mib)<<20;
+        }
         else if (a == "--vram-reserve-later-mib")
-            o.vram_reserve_later_mib = std::atoi(next("--vram-reserve-later-mib"));
+            o.vram_reserve_later_mib = integer692(next("--vram-reserve-later-mib"),0,INT32_MAX);
+        else if (a=="--dense-prefill-selftest") return haro::prefill::ri728_device_test();
+        else if (a=="--hc-upmix-opt" || a=="--qsa-scaleshift") {
+            const bool up=a=="--hc-upmix-opt";
+            const int bit=integer692(next(up ? "--hc-upmix-opt" : "--qsa-scaleshift"),0,1);
+            if (up) haro::v095::ri708().upmix742=bit!=0;
+            else haro::v095::ri708().ss740=bit;
+        }
+        else if (a=="--qsa-attend-ns") {
+            const int ns=integer692(next("--qsa-attend-ns"),8,32);
+            // HW_INVARIANT: tar29 has exactly three split/merge layouts and 32-way scratch.
+            if (ns!=8 && ns!=16 && ns!=32) {
+                std::fprintf(stderr,"--qsa-attend-ns requires 8, 16 or 32\n"); return 2;
+            }
+            haro::v095::ri708().splits740=ns;
+        }
+        else if (a=="--qsa-attend-v3")
+            haro::v095::ri708().v3740=integer692(next("--qsa-attend-v3"),0,1);
+        else if (a=="--gdn-qkvz-strided" || a=="--hc-di-bf16") {
+            const char* v=next(a=="--hc-di-bf16" ? "--hc-di-bf16" : "--gdn-qkvz-strided");
+            if (!v || (v[0]!='0' && v[0]!='1') || v[1]) return 2;
+            auto& policy=haro::v095::ri708();
+            (a=="--hc-di-bf16" ? policy.di728 : policy.qkvz728)=v[0]=='1';
+        }
+        else if (a == "--hc-write-reuse") {
+            if (seen_hc_write_reuse) return 2;
+            const char* v = next("--hc-write-reuse");
+            if (!v || (v[0]!='0' && v[0]!='1') || v[1]) return 2;
+            seen_hc_write_reuse=true;
+            o.hc_write_reuse=v[0]=='1';
+        }
+        else if (a=="--gate24v16-selftest" || a=="--hc-reuse-selftest")
+            return haro::prefill::ri721_device_test(a=="--hc-reuse-selftest");
         else if (a == "--prefill") {
             const std::string v = next("--prefill");
-            o.prefill_auto = v == "auto" || v.rfind("auto:", 0) == 0;
-            // #282: auto:N (N = 16384 or 32768) or HARO_PREFILL_AUTO_MAX lets auto take chunks above 8192
-            const char* env_max = std::getenv("HARO_PREFILL_AUTO_MAX");
-            const long long want_max = v.rfind("auto:", 0) == 0 ? std::atoll(v.c_str() + 5)
-                                     : (o.prefill_auto && env_max != nullptr ? std::atoll(env_max) : 8192);
-            o.prefill_auto_max = want_max >= 32768 ? 32768 : want_max >= 16384 ? 16384 : 8192;
-            o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
+            // HW_INVARIANT: logical positions use signed int64. Stripe only
+            // the physical launches, including auto:N, after selecting the device.
+            const bool limited727=v.rfind("auto:",0)==0;
+            ri698::U raw=0;
+            if (v!="auto" && (!ri698::decimal(limited727?v.substr(5):v,raw) ||
+                raw>INT64_MAX || (limited727 && !raw))) {
+                std::fprintf(stderr,"tar29 invalid prefill argument\n"); return 2;
+            }
+            o.adaptive.width=v;
+            o.prefill_auto=v=="auto";
+            o.prefill_auto_max=limited727 ? int64_t(raw) : 8192;
+            o.prefill_chunk=o.prefill_auto ? o.prefill_auto_max : int64_t(raw);
             {   // #1630: Windows HIP, RX 7900 XTX: a first long prompt at 8192-token chunks charged ~70 GB of commit and
                 // killed the engine; 7500 and below were flat.  A bare auto stops at 6144; a chunk the user names stays.
 #if defined(HARO_USE_HIP) && defined(_WIN32)
@@ -4472,22 +4867,19 @@ int main(int argc, char** argv) {
 #else
                 constexpr bool win_hip = false;
 #endif
-                const bool bare_auto = v == "auto" && !(o.prefill_auto && env_max != nullptr);
+                const bool bare_auto = v=="auto";
                 o.prefill_auto_bare = bare_auto && o.prefill_auto;
                 o.prefill_auto_cap = haro::platform::host_limits::auto_chunk_cap(win_hip, bare_auto && o.prefill_auto);
                 if (o.prefill_auto_cap > 0) o.prefill_chunk = std::min(o.prefill_chunk, o.prefill_auto_cap);
                 if (haro::platform::host_limits::warn_user_chunk(win_hip, bare_auto, o.prefill_chunk))
                     o.prefill_cap_warn = v;   // printed once the device is known (gfx1151 does not print it)
             }
-            // #2743: the prompt path launches kernels with one grid row per token of the chunk (the token embedding,
-            // the GDN q/k norm), and a grid's y is at most 65535.  --prefill 65536 read prompts up to 65536 tokens and
-            // stopped the engine at the first longer one ("iq_embed_rows: invalid argument").  auto stays at 32768.
-            constexpr int64_t kMaxChunk = 65280;   // the largest multiple of 256 under that limit
-            if (o.prefill_chunk > kMaxChunk) {
-                std::fprintf(stderr, "haro: --prefill %s: a prompt chunk is at most %lld tokens (one grid row per token, "
-                                     "#2743); using %lld\n", v.c_str(), (long long) kMaxChunk, (long long) kMaxChunk);
-                o.prefill_chunk = kMaxChunk;
-            }
+            // HW_INVARIANT #2743: grid.y <= 65535, pitch rounded to 256 tokens.
+            // Preserve the logical user chunk. Only its physical scratch is striped.
+            o.logical692=o.prefill_auto ? 0 : o.prefill_chunk;
+            o.workspace692=o.logical692>0;
+            constexpr int64_t gridTile692=(65535/256)*256;
+            o.prefill_chunk=std::min(o.prefill_chunk,gridTile692);
         }
         else if (a == "--prefill-pipe") o.prefill_pipe = std::max(0.0, std::atof(next("--prefill-pipe")));
         else if (a == "--no-split-rows") o.no_split_rows = true;
@@ -4497,8 +4889,8 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-until") o.prefill_until = std::atoll(next("--prefill-until"));
         else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
         else if (a == "--spec") o.spec = std::atoi(next("--spec"));
-        else if (a == "--batch") o.batch = std::atoi(next("--batch"));
-        else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
+        else if (a == "--batch") o.batch = integer692(next("--batch"),0,INT32_MAX);
+        else if (a == "--slots") o.batch = integer692(next("--slots"),0,INT32_MAX);   // the same as --batch
         else if (a == "--trim-stage-weights") { o.trim_stage_weights = true; o.trim_stage_flag = 1; }
         else if (a == "--batch-groups") {
             const char* bgv = next("--batch-groups");
@@ -4575,6 +4967,23 @@ int main(int argc, char** argv) {
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
         else if (a == "--short-read") { o.short_read = std::max(0LL, std::atoll(next("--short-read"))); o.short_read_set = true; }
+        else if (a == "--gdn-state-mode") o.gdn_state_mode = next("--gdn-state-mode");
+        else if (a=="--batch-slot-runs") slot_runs727=integer692(next("--batch-slot-runs"),0,1)!=0;
+        else if (a == "--batch-df2-max-x") o.batch_df2_max_x=integer692(next("--batch-df2-max-x"),0,INT32_MAX);
+        else if (a == "--batch-tile-slots") o.tile_slots=integer692(next("--batch-tile-slots"),0,1)!=0;
+        else if (a == "--splat-prefill-uncap") o.screen_all=integer692(next("--splat-prefill-uncap"),0,1)!=0;
+        else if (a == "--splat-prefill-chunks") o.screen_k=integer692(next("--splat-prefill-chunks"),2,INT32_MAX);
+        else if (a == "--batch-window-trace") o.trace692=integer692(next("--batch-window-trace"),0,1)!=0;
+        else if (a == "--batch-prefill-policy") {
+            o.batch_prefill_policy = next("--batch-prefill-policy");
+            if (o.batch_prefill_policy == "drain") g_batch_prefill_policy_cli = 1;
+            else if (o.batch_prefill_policy == "interleave") g_batch_prefill_policy_cli = 0;
+            else { std::fprintf(stderr, "haro: invalid --batch-prefill-policy '%s' (expected interleave|drain)\n", o.batch_prefill_policy.c_str()); return 1; }
+        }
+        else if (a == "--splat-certified-tail-eps") {
+            o.splat_certified_tail_eps = std::clamp((float) std::atof(next("--splat-certified-tail-eps")), 0.0f, 0.25f);
+            haro::kernels::haro_splat_kv_set_certified_tail_eps_override(o.splat_certified_tail_eps);
+        }
         else if (a == "--prefill-head-alias") o.prefill_head_alias = true;
         else if (a == "--pipeline-windows") o.pipeline_windows = std::max(0, std::min(2, std::atoi(next("--pipeline-windows"))));
         else if (a == "--no-trim-stage-weights") { o.trim_stage_weights = false; o.trim_stage_flag = 0; }
@@ -4600,11 +5009,40 @@ int main(int argc, char** argv) {
         else if (a == "--vortex-moe-union") o.vortex4.moe_union_enabled = std::atoi(next("--vortex-moe-union")) != 0 ? 1 : 0;
         else if (a == "--vortex-ze-mze") o.vortex4.ze_mze_mode = std::clamp(std::atoi(next("--vortex-ze-mze")), 0, 2);
         else if (a == "--haro-umf-dma") o.umf_v2.enabled = std::atoi(next("--haro-umf-dma")) != 0;
-        else if (a == "--haro-moe-lookahead") o.lookahead_l1.enabled = std::atoi(next("--haro-moe-lookahead")) != 0;
-        else if (a == "--haro-expert-heat") o.expert_heat.enabled = std::atoi(next("--haro-expert-heat")) != 0;
-        else if (a == "--haro-expert-hotpin") o.hotpin.enabled = std::atoi(next("--haro-expert-hotpin")) != 0;
-        else if (a == "--haro-mih1-hotpin") o.hotpin.mih1_hotpin_mode = (std::atoi(next("--haro-mih1-hotpin")) != 0) ? 1 : 0;
-        else if (a == "--cnd-cpu-threads") o.cnd.cpu_threads = std::atoi(next("--cnd-cpu-threads"));
+        else if (a == "--haro-moe-lookahead") o.lookahead_l1.enabled = integer692(next("--haro-moe-lookahead"),0,1) != 0;
+        else if (a == "--haro-expert-heat") o.expert_heat.enabled = integer692(next("--haro-expert-heat"),0,1) != 0;
+        else if (a == "--haro-expert-hotpin") o.hotpin.enabled = integer692(next("--haro-expert-hotpin"),0,1) != 0;
+        else if (a == "--haro-mih1-hotpin") o.hotpin.mih1_hotpin_mode = (integer692(next("--haro-mih1-hotpin"),0,1) != 0) ? 1 : 0;
+        else if (a == "--hotpin-freeze") {
+            const char* v = (std::atoi(next("--hotpin-freeze")) != 0) ? "1" : "0";
+            if (haro::core::haro_setenv("HARO_HOTPIN_FREEZE", v, true) != 0) return 2;
+        }
+        else if (a=="--prefill-auto-v2" || a=="--cnd-auto-threads-v2" ||
+                 a=="--cnd-cpu-threads" || a=="--draft-shortlist-k" ||
+                 a=="--prefill-stall-budget-ms" || a=="--prefill-commits" || a=="--prefill-decode-ns") {
+            ri698::U x=0;
+            const bool flag=a=="--prefill-auto-v2" || a=="--cnd-auto-threads-v2";
+            if (!ri698::decimal(next(a.c_str()),x) || (flag && x>1) ||
+                (a=="--cnd-cpu-threads" && (x>INT32_MAX || x>haro::core::cnd::worker_slots())) ||
+                (a=="--draft-shortlist-k" && x>248320) || // HW_INVARIANT: Qwen4 LM head
+                (a=="--prefill-commits" && (!x || x>ri698::umax/1000000000ULL)) ||
+                (a=="--prefill-decode-ns" && !x) ||
+                (a=="--prefill-stall-budget-ms" && (!x || x>ri698::umax/1000000ULL))) {
+                std::fprintf(stderr,"RI698 invalid %s\n",a.c_str()); return 2;
+            }
+            if (a=="--prefill-auto-v2") o.adaptive.on=x!=0;
+            else if (a=="--cnd-auto-threads-v2") o.cnd.auto_threads_v2=x!=0;
+            else if (a=="--cnd-cpu-threads") o.cnd.cpu_threads=int(x);
+            else if (a=="--draft-shortlist-k") o.adaptive.shortlist=int(x);
+            else if (a=="--prefill-stall-budget-ms") o.adaptive.J=x;
+            else if (a=="--prefill-commits") o.adaptive.commits=x;
+            else o.adaptive.decode=x;
+        }
+        else if (a=="--prefill-pause-bound-ns") {
+            if (!o.adaptive.bound(next("--prefill-pause-bound-ns"))) {
+                std::fprintf(stderr,"RI698 invalid or duplicate T:NS pause bound\n"); return 2;
+            }
+        }
         else if (a == "--cnd-max-ta") o.cnd.max_ta = std::atoi(next("--cnd-max-ta"));
         else if (a == "--cnd-mirror-gib") o.cnd.mirror_gib = std::atof(next("--cnd-mirror-gib"));
         else if (a == "--cnd-mirror-fmt") o.cnd.mirror_fmt = next("--cnd-mirror-fmt");
@@ -4650,6 +5088,7 @@ int main(int argc, char** argv) {
         else if (a == "--haro-vortex-fp8-24") o.df2_fp8_24 = std::atoi(next("--haro-vortex-fp8-24")) != 0;
         else if (a == "--haro-trimodal-vad") o.trimodal_vad = std::atoi(next("--haro-trimodal-vad")) != 0;
         else if (a == "--haro-mimir-tau-g") o.mimir_tau_g = std::clamp(static_cast<float>(std::atof(next("--haro-mimir-tau-g"))), 0.0f, 1.0f);
+        else if (a=="--dma-mode-a") dma727=integer692(next("--dma-mode-a"),0,1)!=0;
         else if (a == "--haro-heng-v2-selftest") o.heng_v2_selftest_path = next("--haro-heng-v2-selftest");
         else if (a == "--haro-dense-fp8-24-qkv-only") o.dense_fp8_24_qkv_only = std::atoi(next("--haro-dense-fp8-24-qkv-only")) != 0;
         else if (a == "--haro-dense-fp8-24-skip-layers") o.dense_fp8_24_skip_layers = std::max(0, std::atoi(next("--haro-dense-fp8-24-skip-layers")));
@@ -4665,10 +5104,18 @@ int main(int argc, char** argv) {
         else if (a == "--haro-moe-topp-skip") o.moe_topp_skip = std::atoi(next("--haro-moe-topp-skip")) != 0;
         else if (a == "--haro-moe-topp-thresh") o.moe_topp_thresh = std::clamp(static_cast<float>(std::atof(next("--haro-moe-topp-thresh"))), 0.0f, 1.0f);
         else if (a == "--haro-moe-topp-kmin") o.moe_topp_kmin = std::clamp(std::atoi(next("--haro-moe-topp-kmin")), 1, 8);
+        else if (a == "--qsa-shadow-probe") {
+            const char* v = (std::atoi(next("--qsa-shadow-probe")) != 0) ? "1" : "0";
+            if (haro::core::haro_setenv("HARO_QSA_SHADOW_PROBE", v, true) != 0) return 2;
+        }
         else if (a == "--haro-moe-topp-selftest") o.moe_topp_selftest = true;
         else if (a == "--haro-indirect-batch-graph") o.indirect_batch_graph = std::atoi(next("--haro-indirect-batch-graph")) != 0;
         else if (a == "--haro-batch-graph-cap") o.batch_graph_cap = std::max(0, std::atoi(next("--haro-batch-graph-cap")));
         else if (a == "--haro-indirect-graph-selftest") o.indirect_graph_selftest = true;
+        else if (a == "--splat-copy-draft") {
+            const char* v = (std::atoi(next("--splat-copy-draft")) != 0) ? "1" : "0";
+            if (haro::core::haro_setenv("HARO_SPLAT_COPY_DRAFT", v, true) != 0) return 2;
+        }
         else if (a == "--haro-splat-vram-reserve-mib") {
 #ifdef HARO_R7F_CUDA
             const std::string v=next("--haro-splat-vram-reserve-mib");
@@ -4719,8 +5166,136 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--l2-evict-first") o.l2_evict_first = (std::atoi(next("--l2-evict-first")) != 0) ? 1 : 0;
+        else if (a=="--qsa-hmma-v2-selftest") {
+            return haro::kernels::haro_splat_hmma_selftest(true)==0 ? 0 : 2;
+        }
+        else if (a=="--qsa-hmma-4q" || a=="--qsa-hmma-vpipe" || a=="--qsa-hmma-vsync" ||
+                 a=="--qsa-hmma-rn-pack" || a=="--qsa-hmma-tail") {
+            const char* v=next(a.c_str());
+            if (!v || (v[0]!='0' && v[0]!='1') || v[1]) return 2;
+            auto& r=haro::v095::ri708();
+            const bool on=*v=='1';
+            if (a=="--qsa-hmma-4q") r.quad734=on;
+            if (a=="--qsa-hmma-vpipe") r.pipe734=on;
+            if (a=="--qsa-hmma-vsync") r.sync734=on;
+            if (a=="--qsa-hmma-rn-pack") r.rn734=on;
+            if (a=="--qsa-hmma-tail") r.tail734=on;
+        }
+        else if (a=="--qsa-hmma-interior") {
+            const char* v=next("--qsa-hmma-interior");
+            if (!v || (std::strcmp(v,"0") && std::strcmp(v,"1"))) return 2;
+            haro::v095::ri708().hmma723=(*v=='1');
+        }
+        else if (a=="--qsa-hmma-selftest") {
+            return haro::kernels::haro_splat_hmma_selftest()==0 ? 0 : 2;
+        }
+        else if (a == "--qsa-pair-interior" || a == "--qsa-pair-plan") {
+            const char* v=next(a=="--qsa-pair-plan" ? "--qsa-pair-plan" : "--qsa-pair-interior");
+            if (!v || (std::strcmp(v,"0") && std::strcmp(v,"1"))) return 2;
+            if (a=="--qsa-pair-plan") haro::v095::ri708().pair_plan=(*v=='1');
+            else haro::v095::ri708().pair=(*v=='1');
+        }
+        else if (a == "--qsa-tail-split") {
+            const char* v=next("--qsa-tail-split");
+            if (!v || (std::strcmp(v,"0") && std::strcmp(v,"1"))) return 2;
+            haro::v095::ri708().tail_split=(*v=='1');
+        }
+        else if (a=="--gdn-kh-warp-selftest") {
+            return haro::prefill::ri722_device_test();
+        }
+        else if (a=="--gdn-kh-warp" || a=="--gdn-conv-fuse" || a=="--gdn-conv-mode") {
+            const char* v=next(a.c_str());
+            auto& cfg=haro::v095::ri708();
+            if (!v || !*v || v[1] || *v<'0' || *v>(a=="--gdn-conv-mode"?'2':'1')) return 2;
+            if (a=="--gdn-kh-warp") cfg.kh_warp=*v=='1';
+            else if (a=="--gdn-conv-fuse") cfg.conv_fuse=*v=='1';
+            else cfg.conv_mode=*v-'0';
+        }
+        else if (a == "--qsa-tail-selftest") {
+            return haro::kernels::haro_splat_kv_pf_interior_selftest(24,0,0,true)==0 ? 0 : 2;
+        }
+        else if (a == "--qsa-v4-2") {
+            const char* v=next("--qsa-v4-2");
+            if (!v || (std::strcmp(v,"0") && std::strcmp(v,"1"))) return 2;
+            haro::v095::ri708().v42_control=(*v=='1');
+        }
+        else if (a == "--qsa-pair-selftest") {
+            return haro::kernels::haro_splat_kv_pf_interior_selftest(24,0,0)==0 ? 0 : 2;
+        }
+        else if (a == "--prefill-phase-prof") {
+            const char* v=next("--prefill-phase-prof");
+            if (!v || (std::strcmp(v,"0") && std::strcmp(v,"1"))) return 2;
+            haro::v095::ri708().phase=(*v=='1');
+            if (haro::core::haro_setenv("HARO_PREFILL_PHASE_PROF", v, true) != 0) return 2;
+        }
         else if (a == "--approx") { // Only the MIH6 overlay reads this opt-in.
             if (haro::core::haro_setenv("HARO_MIH6_APPROX", "1", true) != 0) return 2;
+        }
+        else if (a == "--splat-evict-first") {
+            const char* v = next("--splat-evict-first");
+            o.splat_evict_first = (v && std::atoi(v) != 0) ? 1 : 0;
+        }
+        else if (a=="--mih-imma-resident-only" ||
+                 a=="--dense-shared-pack" || a=="--v095-q8-imma" ||
+                 a=="--v095-q8-approx" || a=="--prefill-wy-score") {
+            const std::string val=next(a.c_str());
+            if (val!="0" && val!="1") {
+                std::fprintf(stderr,"RI708 %s expects 0 or 1\n",a.c_str());
+                return 2;
+            }
+            const int bit=val=="1";
+            auto& cfg=haro::v095::ri708();
+            if (a=="--mih-imma-resident-only") requested727.resident_only=bit;
+            else if (a=="--dense-shared-pack") cfg.shared=bit;
+            else if (a=="--v095-q8-imma") cfg.q8=bit;
+            else if (a=="--v095-q8-approx") cfg.approx=bit;
+            else cfg.wy=bit;
+        }
+        else if (a=="--mih-imma-kv5-copy")
+            requested727.kv5_copy_m64=integer692(next("--mih-imma-kv5-copy"),0,1)!=0;
+        else if (a=="--mih-imma-mode") {
+            const std::string mode=next("--mih-imma-mode");
+            if (ri690_named || ri690_legacy || (mode!="off" && mode!="gu" && mode!="both")) {
+                std::fprintf(stderr,"RI690 invalid or conflicting --mih-imma-mode (off|gu|both)\n");
+                return 2;
+            }
+            ri690_named=true;
+            auto& cfg=requested727;
+            cfg.gu=mode!="off";
+            cfg.down=mode=="both";
+        }
+        else if (a=="--mih-imma-logits") {
+            o.mih_imma_logits=next("--mih-imma-logits");
+            if (o.mih_imma_logits.empty()) return 2;
+        }
+        else if (a=="--mih-imma-gu" || a=="--mih-imma-min-m" || a=="--mih-imma-down" ||
+                 a=="--mih-imma-down-subblocks" || a=="--mih-imma-profile") {
+            // Retain old scripts on A8/128. Never reinterpret A8/32 as A8/128.
+            const char* v=next(a.c_str());
+            auto& cfg=requested727;
+            const bool threshold=a=="--mih-imma-min-m", sub=a=="--mih-imma-down-subblocks";
+            if (!threshold && !sub && a!="--mih-imma-profile") {
+                if (ri690_named) { std::fprintf(stderr,"RI690 invalid mixed mode and legacy flags\n"); return 2; }
+                ri690_legacy=true;
+            }
+            // HW_INVARIANT: MIH1 ordered row offsets and counts have int32 ABI.
+            int n=0;
+            if (!*v) return 2;
+            for (const char* p=v;*p;++p) {
+                if (*p<'0' || *p>'9' || n>(INT32_MAX-(*p-'0'))/10) {
+                    std::fprintf(stderr,"RI690 invalid %s\n",a.c_str()); return 2;
+                }
+                n=n*10+(*p-'0');
+            }
+            if (sub && n!=1) {
+                std::fprintf(stderr,"RI690 rejected DOWN subblocks != 1 (A8/32 spill regression)\n");
+                return 2;
+            }
+            if (threshold ? n<1 : n>1) { std::fprintf(stderr,"RI690 invalid %s\n",a.c_str()); return 2; }
+            if (threshold) cfg.min_m=n;
+            else if (a=="--mih-imma-gu") cfg.gu=n;
+            else if (a=="--mih-imma-down") cfg.down=n;
+            else if (a=="--mih-imma-profile") cfg.profile=n;
         }
         else if (a == "--mih-overlay") o.mih_overlay = next("--mih-overlay");
         else if (a == "--fitq2") o.fitq2_dir = next("--fitq2");
@@ -4775,6 +5350,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--draft-conf") o.draft_conf = std::clamp(std::atof(next("--draft-conf")), 0.0, 1.0);
         else if (a == "--draft-cap") o.draft_cap = std::max(0, std::atoi(next("--draft-cap")));
+        else if (a == "--adaptive-k-of-c") o.adaptive_k_of_c = (std::atoi(next("--adaptive-k-of-c")) != 0);
         else if (a == "--draft-tap") {
             o.draft_tap = next("--draft-tap");
             if (o.draft_tap != "block-output" && o.draft_tap != "block-input" && o.draft_tap != "prev-output") {
@@ -4895,7 +5471,7 @@ int main(int argc, char** argv) {
         }
         }
     }
-    // Laptop r107: RI-454 zero-GPU CPU self-test (must execute before any CUDA init).
+    // Laptop r107: zero-GPU CPU self-test (must execute before any CUDA init).
     if (o.bf16_ref_selftest) {
         namespace fs = std::filesystem;
         const fs::path tmp_dir = fs::temp_directory_path() / "haro_r107_bf16_ref_selftest";
@@ -5092,6 +5668,92 @@ int main(int argc, char** argv) {
                     non_zero_bloom_samples);
         return 0;
     }
+    const bool canonical727=!o.tier.empty();
+    auto& batch727=haro::core::batch_plan727();
+    auto& phase727=haro::v095::ri708();
+    if (phase727.v3740==1) {
+        if (phase727.ss740==1 || phase727.splits740>8) {
+            std::fprintf(stderr,"v3 requires NS8 and excludes ScaleShift\n"); return 2;
+        }
+        phase727.splits740=8;
+    }
+    // Record presence before deriving anything. A zero is a veto, not an absent flag.
+    const auto requested748=[&](const char* name,bool v) { return cli3(name)?int(v):-1; };
+    const int h748=requested748("--qsa-hmma-interior",phase727.hmma723);
+    const int q748=requested748("--qsa-hmma-4q",phase727.quad734);
+    const int r748=requested748("--qsa-hmma-rn-pack",phase727.rn734);
+    const int protect748=requested748("--qsa-pair-plan",phase727.pair_plan);
+    const bool alt748=phase727.pipe734 || phase727.sync734;
+    const bool wants748=h748==1 || phase727.any734();
+    const bool strict748=std::getenv("HARO_EXACT_LOGITS_SINK") || std::getenv("HARO_EXACT_LOGITS_PLAN") ||
+                         haro::v095::enabled("HARO_STRICT_PARITY");
+    int selector748=0, ns748=0, v3748=-1;
+    bool ss748=false;
+    if ((wants748 && (!h748 || !protect748 || strict748)) ||
+        int(phase727.quad734)+int(phase727.pipe734)+int(phase727.sync734)>1 ||
+        (phase727.tail734 && phase727.tail_split)) {
+        std::fprintf(stderr,"tar30: conflicting HMMA, exact scoring, protection or tail choices\n");
+        return 2;
+    }
+    if (phase727.conv_fuse) {
+        if (phase727.conv_mode>0) {
+            std::fprintf(stderr,"RI722 --gdn-conv-fuse requires --gdn-conv-mode 0\n"); return 2;
+        }
+        phase727.conv_mode=0;
+    }
+    if (requested727.profile && (requested727.gu || requested727.down)) {
+        std::fprintf(stderr,"tar29: profile is an independent control\n"); return 2;
+    }
+    if (canonical727) {
+        // Resolve before legacy static caches. External process flags cannot
+        // arm an experiment, the profiler or the adaptive comparator.
+        if (!cli3("--dense-shared-pack")) phase727.shared=0;
+        if (!cli3("--v095-q8-imma")) phase727.q8=0;
+        if (!cli3("--v095-q8-approx")) phase727.approx=0;
+        if (!cli3("--prefill-wy-score")) phase727.wy=0;
+        if (!cli3("--qsa-pair-interior")) phase727.pair=0;
+        if (!cli3("--qsa-pair-plan")) phase727.pair_plan=false;
+        if (!cli3("--qsa-v4-2")) phase727.v42_control=false;
+        if (!cli3("--qsa-tail-split")) phase727.tail_split=false;
+        if (!cli3("--haro-moe-lookahead")) o.lookahead_l1.enabled=false;
+        for (const auto* name: {"HARO_LOOKAHEAD","HARO_LOOKAHEAD_STATS","HARO_MOE_LOOKAHEAD",
+                 "HARO_V095_Q8_IMMA","HARO_V095_Q8_APPROX","HARO_PREFILL_WY_SCORE",
+                 "HARO_V095_MIH_IMMA","HARO_V095_MIH_APPROX","HARO_PREFILL_COMPACT_ROUTE",
+                 "HARO_MIH_MMA","HARO_MIH_MMA_PREFILL","HARO_MIH_MMA_VERIFY","HARO_BASIS_PERSIST",
+                 "HARO_RI554","HARO_MIH_V3_DOWN_PF"})
+            if (haro::core::haro_setenv(name,"0",true)) return 2;
+        if (haro::core::haro_setenv("HARO_DEC_BATCH","1",true) ||
+            haro::core::haro_setenv("HARO_MIH_PF_GROUPED_MAX_T","128",true) ||
+            haro::core::haro_setenv("HARO_PREFILL_PHASE_PROF",phase727.phase?"1":"0",true)) return 2;
+    } else {
+        if (const auto* e=std::getenv("HARO_DEC_BATCH")) batch727.dec_batch=std::atoi(e)!=0;
+        if (!cli3("--batch-slot-runs"))
+            if (const auto* e=std::getenv("HARO_BATCH_SLOT_RUNS")) slot_runs727=std::atoi(e)!=0;
+        if (!cli3("--dma-mode-a"))
+            if (const auto* e=std::getenv("HARO_DMA_MODE_A")) dma727=std::atoi(e)!=0;
+    }
+    batch727.dma_mode_a=dma727;
+    batch727.batch_slot_runs=slot_runs727;
+    if (o.adaptive.shortlist>=0 && o.draft_vxdf.empty()) {
+        std::fprintf(stderr,"RI698 --draft-shortlist-k requires --draft-vxdf\n"); return 2;
+    }
+#if !defined(HARO_HAVE_DFLASH2)
+    if (o.adaptive.shortlist>=0) { std::fprintf(stderr,"RI698 DFlash2 is not in this build\n"); return 2; }
+#endif
+    if (o.adaptive.on) {
+        const auto& arg=o.adaptive.width;
+        if (arg.rfind("auto:",0)==0) {
+            if (!ri698::decimal(arg.substr(5),o.adaptive.cap) || !o.adaptive.cap) return 2;
+        } else if (!arg.empty() && arg!="auto" &&
+                   (!ri698::decimal(arg,o.adaptive.manual) || !o.adaptive.manual ||
+                    o.adaptive.manual>INT32_MAX/8)) {
+            std::fprintf(stderr,"RI698 invalid explicit prefill width\n"); return 2;
+        }
+        // This is a late owned-buffer policy for MIH1. Do not use the
+        // ExpertCache loan scan or silently let its width ladder win.
+        o.workspace692=false; o.logical692=0;
+        o.prefill_auto=o.prefill_auto_bare=false;
+    }
     // Laptop r107/v13 init-order fix: apply FP8 2:4 + Tri-Modal VAD flags/envs immediately after CLI parsing,
     // strictly before native projection registration (verify.cpp) and df2.load() (dflash2.cpp).
     {
@@ -5276,10 +5938,9 @@ int main(int argc, char** argv) {
     }
     const int asked3=o.batch;
     uint64_t wave3_bytes=0;
-    auto cli3=[&](const char* name){for(int j=1;j<argc;++j)if(!std::strcmp(argv[j],name))return true;return false;};
     if(wave3) {
 #if defined(HARO_MIH5_CUDA)
-        if(o.mih_overlay.empty()) if(const char* p=std::getenv("HARO_MIH_OVERLAY"))o.mih_overlay=p;
+        if (!canonical727 && o.mih_overlay.empty()) if(const char* p=std::getenv("HARO_MIH_OVERLAY"))o.mih_overlay=p;
         std::ifstream file(o.mih_overlay,std::ios::binary|std::ios::ate);
         auto dir=std::make_unique<haro::mih6::Directory>();
         std::string why;
@@ -5381,6 +6042,10 @@ int main(int argc, char** argv) {
         return 2;
 #endif
     }
+#if !defined(HARO_USE_HIP) && !defined(HARO_GPU_METAL)
+    // Capture caller intent before Linux installs its own HARO_GDN_CONVL2=2.
+    const bool conv_env756 = std::getenv("HARO_GDN_CONVL2") != nullptr;
+#endif
 #if !defined(HARO_USE_HIP) && !defined(HARO_HIP_GFX906) && !defined(HARO_GPU_METAL) && !defined(_WIN32)
     // Linux CUDA, 2 or more batch slots: the exact parallel-request stack is the engine's own default (QUAL-PAR bit-exact; it was the launcher's
     // PARALLEL_STACK_ENV).  Each switch keeps =0 as its off switch and a value the user set is kept.  Before any engine code reads them.
@@ -5392,6 +6057,12 @@ int main(int argc, char** argv) {
                              "on Windows HIP (RX 7900 XTX: the commit charge jumped ~70 GB, exit code 0xC0000409, "
                              "#1630); 7500 and below were stable. Kept as asked; a bare --prefill auto stops at %lld\n",
                      o.prefill_cap_warn.c_str(), (long long) haro::platform::host_limits::kWinHipAutoChunkCap);
+    if (o.gdn_state_mode != "auto" && o.gdn_state_mode != "fp32" &&
+        o.gdn_state_mode != "bf16" && o.gdn_state_mode != "q8") {
+        std::fprintf(stderr, "haro: invalid --gdn-state-mode '%s' (expected auto|fp32|bf16|q8)\n",
+                     o.gdn_state_mode.c_str());
+        return 2;
+    }
 #if !defined(HARO_USE_HIP) && !defined(HARO_GPU_METAL)
     // the start-up line about K-quant experts: the default is set here (before any engine code reads its switches), the line is printed once the expert layout is
     // loaded and only when the loaded set has K-quant experts (haro::core::nv_kq_line_wanted), so a model without them says nothing untrue
@@ -5399,16 +6070,25 @@ int main(int argc, char** argv) {
     // batch serving keeps the GDN recurrent state in BF16 (the policy for --batch >= 16: slot sessions 6.91 -> 4.56 GiB
     // at C=80 and +4% decode); a B=1 run keeps FP32 (512/512 parity with). A value the user set is kept. This runs before any
     // engine code reads the switch: the host allocator and the five GDN kernel files share one getter (core/gdn_state_mode.hpp).
-    if (haro::core::haro_slot_state_mih()) {
+    if (o.gdn_state_mode == "fp32") {
+        if (haro::core::haro_setenv("HARO_GDN_STATE_Q8", "0", true) != 0) return 2;
+        if (haro::core::haro_setenv("HARO_GDN_STATE_BF16", "0", true) != 0) return 2;
+        std::fprintf(stderr, "haro ri602: --gdn-state-mode fp32 locked (batch=%d; overrides auto-BF16/Q8)\n",
+                     o.batch);
+    } else if (o.gdn_state_mode == "bf16") {
+        if (haro::core::haro_setenv("HARO_GDN_STATE_Q8", "0", true) != 0) return 2;
+        if (haro::core::haro_setenv("HARO_GDN_STATE_BF16", "1", true) != 0) return 2;
+        std::fprintf(stderr, "haro ri602: --gdn-state-mode bf16 selected (batch=%d)\n", o.batch);
+    } else if (o.gdn_state_mode == "q8") {
+        if (haro::core::haro_setenv("HARO_GDN_STATE_Q8", "1", true) != 0) return 2;
+        if (haro::core::haro_setenv("HARO_GDN_STATE_BF16", "0", true) != 0) return 2;
+        std::fprintf(stderr, "haro ri602: --gdn-state-mode q8 selected (batch=%d)\n", o.batch);
+    } else if (haro::core::haro_slot_state_mih()) {
         std::fprintf(stderr, "haro slot-state-mih: HARO_SLOT_STATE_MIH=1 active (GDN Q8-128 15.23 MiB/30L + Splat hot_cap 3072/1024 + shared batch scratch)\n");
     } else if (haro::core::haro_gdn_state_q8()) {
-        std::fprintf(stderr, "haro serve: --batch %d: GDN state in Q8-128 (RI-351a HARO_SLOT_STATE_MIH/HARO_GDN_STATE_Q8)\n",
+        std::fprintf(stderr, "haro serve: --batch %d: GDN state in Q8-128 (HARO_SLOT_STATE_MIH/HARO_GDN_STATE_Q8)\n",
                      o.batch);
-    } else if (o.batch >= 16 && std::getenv("HARO_GDN_STATE_BF16") == nullptr) {
-        haro::core::haro_setenv("HARO_GDN_STATE_BF16", "1", false);
-        std::fprintf(stderr, "haro serve: --batch %d: GDN state in BF16 (the default at --batch >= 16; HARO_GDN_STATE_BF16=0 keeps FP32)\n",
-                     o.batch);
-    }
+    } /* F02: auto batch>=16 BF16 fallback deferred until after compute_tier_defaults (never collides with Q8). */
     {   // CUDA sm_86 / sm_60: the switches that are exact AND faster there are on by default (haro/core/nv_defaults.hpp), when every
         // visible card has that one compute capability; before any engine code reads its switches, the user's own settings are kept
         int nd = 0;
@@ -5483,7 +6163,7 @@ int main(int argc, char** argv) {
         // auto:N or HARO_PREFILL_AUTO_MAX is never touched (prefill_auto_bare is false then).  HARO_NV_CHUNK=0 or HARO_DEFAULTS=026 keeps 8192,
         // HARO_NV_CHUNK=16 keeps 16384.  A layer split takes 8192 back (like gfx12; HARO_SPLIT_CHUNK16K=1 keeps the raised ceiling).
         // A6000 UD-Q4_K_XL (13.1K of 24.6K experts in VRAM): 20K +43.4%, 32K +22.5%, 64K +21.3%, 8K 0.0%; cards that hold every expert: flat.
-        const char* nv_chunk_env = std::getenv("HARO_NV_CHUNK");
+        const char* nv_chunk_env = canonical727 ? nullptr : std::getenv("HARO_NV_CHUNK");
         int nd = 0, lo_major = 99, lo_minor = 99;   // the lowest compute capability of the visible cards
         uint64_t min_vram_b = 0;
         if (cudaGetDeviceCount(&nd) == cudaSuccess && nd > 0) {
@@ -6005,8 +6685,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "haro generate: --kv must be fp16, int8, q4_0, k8v4, sealkv_q3, tqt_kv5 or tqt_kv4\n");
         return 2;
     }
-    // --tier {auto,8gb,12gb,16gb,24gb,96gb}: apply verified ATH defaults BEFORE env fallbacks & wave3,
-    // while keeping EVERY explicit user CLI flag and caller env var strictly higher precedence.
+    // CLI first, then the resolved tier. Inherited defaults are legacy only.
     if (!o.tier.empty()) {
         haro::core::TierId resolved_tier = haro::core::TierId::Invalid;
         const std::string tier_req = haro::core::tier_lower(o.tier);
@@ -6024,6 +6703,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "haro tier: invalid --tier '%s' (expected auto|8gb|12gb|16gb|24gb|96gb)\n", o.tier.c_str());
             return 2;
         }
+        tier727=resolved_tier;
         haro::core::TierOverrides ov{};
         ov.kv = o.kv_given || cli3("--kv");
         ov.splat_kv = cli3("--splat-kv");
@@ -6050,8 +6730,9 @@ int main(int argc, char** argv) {
         ov.vortex_ze_mze = cli3("--vortex-ze-mze");
         ov.vortex_entropy_b = cli3("--vortex-entropy-b");
         ov.vram_reserve_mib = o.vram_reserve_given || cli3("--vram-reserve-mib");
-        ov.indirect_batch_graph = cli3("--haro-indirect-batch-graph") || (std::getenv("HARO_INDIRECT_BATCH_GRAPH") != nullptr);
-        ov.batch_graph_cap = cli3("--haro-batch-graph-cap") || (std::getenv("HARO_BATCH_GRAPH_CAP") != nullptr);
+        ov.indirect_batch_graph=cli3("--haro-indirect-batch-graph");
+        ov.batch_graph_cap=cli3("--haro-batch-graph-cap");
+        ov.batch_slot_runs=cli3("--batch-slot-runs");
         ov.prefill_chunk = cli3("--prefill");
 
         haro::core::TierState st{};
@@ -6087,6 +6768,19 @@ int main(int argc, char** argv) {
         st.batch_graph_cap = o.batch_graph_cap;
         st.prefill_chunk = o.prefill_chunk;
         st.prefill_auto = o.prefill_auto;
+        st.vision = o.vision;
+        st.batch_slot_runs=slot_runs727;
+        // Read only the fixed wire header. The runtime validates the complete
+        // directory before publishing any residency or backend decisions.
+        if (!o.mih_overlay.empty()) {
+            std::ifstream file(o.mih_overlay,std::ios::binary);
+            haro::artifact::MihHeaderV1 hdr{};
+            if (file.read(reinterpret_cast<char*>(&hdr),sizeof hdr) &&
+                !std::memcmp(hdr.magic,"MIH1",4) && hdr.header_bytes==sizeof hdr &&
+                hdr.format_version==haro::artifact::kMihFormatVersion && hdr.n_layers==40 &&
+                hdr.n_experts==256 && hdr.d_model==2048 && hdr.d_ff==512 &&
+                !(hdr.flags & haro::artifact::kMihFlagPerLayerKv)) st.wire_kv=int(hdr.kv);
+        }
 
 #if defined(_WIN32)
         constexpr bool kIsWin = true;
@@ -6095,8 +6789,19 @@ int main(int argc, char** argv) {
 #endif
         std::vector<haro::core::TierEnvDefault> tier_envs;
         haro::core::compute_tier_defaults(resolved_tier, o.max_context, o.batch, kIsWin, ov, st, tier_envs);
+        wire748=st.wire_kv;
+        shadow_tier748=st.shadow_topt738;
+        batch727.batch_slot_runs=st.batch_slot_runs;
+        lite727=st.lite_high && !o.adaptive.on;
+        balanced727=st.balanced_wddm;
+        if (!o.batch_df2_max_x) o.batch_df2_max_x=st.batch_df2_max_x;
+        default_k727=st.draft_shortlist_k;
+        if (!cli3("--cnd-cpu-threads")) o.cnd.cpu_threads=haro::core::cnd::worker_slots()?st.cnd_threads:0;
         for (const auto& ed : tier_envs) {
-            haro::core::haro_setenv(ed.name, ed.value, /*overwrite=*/false);
+            if (cli3("--haro-splat-vram-reserve-mib") && !std::strcmp(ed.name,"HARO_SPLAT_PAGES_VRAM_RESERVE_MIB")) continue;
+            if (o.gdn_state_mode!="auto" && (!std::strcmp(ed.name,"HARO_GDN_STATE_Q8") ||
+                                             !std::strcmp(ed.name,"HARO_GDN_STATE_BF16"))) continue;
+            if (haro::core::haro_setenv(ed.name,ed.value,true)) return 2;
         }
         o.kv = st.kv;
         o.kv_given = st.kv_given;
@@ -6129,6 +6834,10 @@ int main(int argc, char** argv) {
         o.indirect_batch_graph = st.indirect_batch_graph;
         o.batch_graph_cap = st.batch_graph_cap;
         o.prefill_chunk = st.prefill_chunk;
+        if (!o.adaptive.on && !st.prefill_auto && st.prefill_chunk>0 && !cli3("--prefill")) {
+            o.workspace692=true;
+            o.logical692=st.prefill_chunk;
+        }
         o.prefill_auto = st.prefill_auto;
         std::fprintf(stderr,
                      "haro tier: profile=%s (requested=%s) overrides=%d ctx=%lld batch=%d kv=%s splat=%s pr=%s coda=%d vram_res=%d prefill=%lld\n",
@@ -6136,10 +6845,21 @@ int main(int argc, char** argv) {
                      (long long) o.max_context, o.batch, o.kv.c_str(), o.splat_kv.c_str(),
                      o.splat_page_router.c_str(), o.host_kv_coda, o.vram_reserve_mib, (long long) o.prefill_chunk);
     }
+#if !defined(HARO_USE_HIP) && !defined(HARO_GPU_METAL)
+    // F02 fix: apply auto batch>=16 GDN BF16 default only AFTER compute_tier_defaults
+    // so HARO_GDN_STATE_BF16=1 and HARO_GDN_STATE_Q8=1 can NEVER be set simultaneously.
+    if (o.gdn_state_mode == "auto" && o.batch >= 16 &&
+        !haro::core::haro_slot_state_mih() && !haro::core::haro_gdn_state_q8() &&
+        std::getenv("HARO_GDN_STATE_BF16") == nullptr) {
+        haro::core::haro_setenv("HARO_GDN_STATE_BF16", "1", false);
+        std::fprintf(stderr, "haro serve: --batch %d: GDN state in BF16 (post-tier default at --batch >= 16; --gdn-state-mode fp32 or HARO_GDN_STATE_BF16=0 keeps FP32)\n",
+                     o.batch);
+    }
+#endif
     // Haro v13 r7b Trap 5 + B2: configure LOP3 KV scorer, CoDA-sticky, 2-bit bilinear, O(1) tree,
     // L2::evict_first, and HARO_ASYM_POOL_ACTIVE STRICTLY BEFORE the first session_bytes() call!
     const auto explicit3=o.r85;
-    o.r85.apply_env_fallbacks();
+    if (!canonical727) o.r85.apply_env_fallbacks();
     haro::w3::Kv format3=haro::w3::Kv::reject;
     if(wave3) {
         if(!cli3("--splat-kv")) {
@@ -6224,6 +6944,10 @@ int main(int argc, char** argv) {
     if (o.l2_evict_first >= 0) {
         haro::kernels::haro_splat_kv_l2_evict_first_set_enabled(o.l2_evict_first != 0);
     }
+    if (o.splat_evict_first != 0) {
+        haro::kernels::haro_splat_kv_ri419_evict_first_set_enabled(true);
+        std::fprintf(stderr, "haro ri419_splat_ef: enabled=1\n");
+    }
     if (o.host_kv_coda == 1) {
         haro::kernels::haro_splat_kv_coda_set_enabled(true);
     }
@@ -6235,6 +6959,14 @@ int main(int argc, char** argv) {
         if (haro::ri554::set_process_env("HARO_TAKT_TRACE", "1", true) != 0) return 2;
     } else if (const char* tt = std::getenv("HARO_TAKT_TRACE"); tt && *tt && std::atoi(tt) != 0) {
         o.profile_takt = true;
+    }
+    if (canonical727 && !wave3) {
+        // Honor explicit off even on tiers that seed the page router.
+        if (haro::core::haro_setenv("HARO_SPLAT_PAGE_ROUTER",o.splat_page_router=="on"?"1":"0",true) ||
+            haro::core::haro_setenv("HARO_SPLAT_GDN_SPILLOVER",o.splat_gdn_spillover=="on"?"1":"0",true) ||
+            haro::core::haro_setenv("HARO_SPLAT_PR_FAIR_HEAD",o.splat_fair_head=="on"?"1":"0",true) ||
+            haro::core::haro_setenv("HARO_SPLAT_TREE",o.splat_tree=="on"?"1":"0",true) ||
+            haro::core::haro_setenv("HARO_SPLAT_COLD_NOPE",o.splat_cold_nope=="on"?"1":"0",true)) return 2;
     }
     if (o.splat_gdn_spillover == "off") {
         if (const char* sgdn = std::getenv("HARO_SPLAT_GDN_SPILLOVER"); sgdn && *sgdn && std::atoi(sgdn) != 0)
@@ -6302,7 +7034,7 @@ int main(int argc, char** argv) {
         if (haro::ri554::set_process_env("HARO_SPLAT_PAGE_ROUTER", "1", true) != 0) return 2;
         o.splat_kv = "on";
     }
-    if (!wave3 && o.splat_kv == "off") {
+    if (!canonical727 && !wave3 && o.splat_kv == "off") {
         if (const char* skv = std::getenv("HARO_SPLAT_KV"); skv && *skv) o.splat_kv = skv;
     }
     if (o.splat_kv != "off" && o.splat_kv != "auto" && o.splat_kv != "on") {
@@ -6347,6 +7079,124 @@ int main(int argc, char** argv) {
         return 2;
     }
     haro::kernels::haro_splat_kv_set_topk_pages_override(o.splat_topk_pages);
+    if (o.splat_sink_len != 0) {
+        if (o.splat_sink_len < 64 || o.splat_sink_len > 256) {
+            std::fprintf(stderr, "haro: --splat-sink-len must be 64..256 (got %d)\n", o.splat_sink_len);
+            return 2;
+        }
+        if (haro::core::haro_setenv("HARO_SPLAT_KV_SINK", std::to_string(o.splat_sink_len).c_str(), true) != 0) return 2;
+    }
+    if (o.splat_recent_len != 0) {
+        if (o.splat_recent_len < 512 || o.splat_recent_len > 2048) {
+            std::fprintf(stderr, "haro: --splat-recent-len must be 512..2048 (got %d)\n", o.splat_recent_len);
+            return 2;
+        }
+        if (haro::core::haro_setenv("HARO_SPLAT_KV_RECENT", std::to_string(o.splat_recent_len).c_str(), true) != 0) return 2;
+    }
+    if ((o.screen_all && (!splat_kv_on || o.splat_page_router!="off" ||
+                           o.splat_tree!="off" || o.splat_fair_head!="off")) ||
+        (o.screen_k && !o.screen_all)) {
+        std::fprintf(stderr,"RI692: screened K requires --splat-kv on, page router/tree/fair-head off and --splat-prefill-uncap 1\n");
+        return 2;
+    }
+    if (o.screen_all) {
+        if (haro::core::haro_setenv("HARO_RI692_PF_SCREEN","1",true)!=0) return 2;
+        if (o.screen_k && haro::core::haro_setenv("HARO_SPLAT_KV_PF_TOP_CHUNKS",std::to_string(o.screen_k).c_str(),true)!=0) return 2;
+    } else if (std::getenv("HARO_RI692_PF_SCREEN") &&
+               haro::core::haro_setenv("HARO_RI692_PF_SCREEN","0",true)!=0) return 2;
+
+    // Resolve the physical high-water mark before any state, slots
+    // or graphs. The allocator may reduce this mark but cannot grow it.
+    {
+        int64_t grid727=65535; // HW_INVARIANT: portable grid.y
+#if !defined(HARO_USE_HIP) && !defined(HARO_GPU_METAL)
+        int device=-1;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&device)!=cudaSuccess || cudaGetDeviceProperties(&prop,device)!=cudaSuccess)
+            return 2;
+        arch727=prop.major*10+prop.minor;
+        grid727=prop.maxGridSize[1];
+        const bool gdn732=arch727==86 || arch727==89;
+        if (canonical727 && !cli3("--gdn-kh-warp")) phase727.kh_warp=gdn732;
+        // Fuse requires mode 0. Resolve that contract and CLI choices before applying defaults.
+        const auto tier756 = haro::core::tier_lower(o.tier);
+        const bool pro756 = !conv_env756 && (tier756 == "8gb" || tier756 == "12gb");
+        if (gdn732 && (tier756 == "auto" || pro756) &&
+            !phase727.conv_fuse && !cli3("--gdn-conv-mode")) phase727.conv_mode=2;
+        // EMPIRICAL_WALL: write reuse won on the 6 MiB 3090 and regressed on the
+        // 64 MiB laptop. Unknown cache size keeps the control. This is a default only.
+        if (canonical727 && !seen_hc_write_reuse)
+            o.hc_write_reuse=prop.l2CacheSize>0 && prop.l2CacheSize<=(16<<20);
+        if (canonical727)
+            std::fprintf(stderr,"RI732_POLICY sm=%d l2_B=%d hc_write_reuse=%d gdn_conv_mode=%d gdn_kh_warp=%d conv_fuse=%d\n",
+                arch727,prop.l2CacheSize,int(o.hc_write_reuse),phase727.conv_mode,
+                int(phase727.kh_warp),int(phase727.conv_fuse));
+#endif
+        // AUTO_4Q_RN. Freeze one policy before sizing the hot ring and graph workspace.
+        // The direct chunk-major path opens a private per-call fault ledger before append.
+        const auto& geo748=haro::core::kCompiledGeometry;
+        const bool direct748=!multi_gpu && o.layer_split.empty() && !o.prefill_head_alias &&
+            !wave3 && o.prefill_chunk>0 && !o.screen_all && o.splat_page_router=="on";
+        const bool scalar748=phase727.pair_on() || phase727.v42_control;
+        const bool eligible748=canonical727 && (arch727==86 || arch727==89) && splat_kv_on &&
+            direct748 && geo748.n_head==16 && geo748.n_head_kv==2 && geo748.head_dim==256;
+        const bool automatic748=eligible748 && !strict748 && !scalar748 && h748!=0 && protect748!=0 && !alt748;
+        phase727.quad734=q748==1 || (q748<0 && automatic748 && h748!=1);
+        phase727.rn734=r748==1 || (r748<0 && phase727.quad734);
+        phase727.hmma723=wants748 || phase727.quad734;
+        if ((wants748 && (!eligible748 || scalar748)) ||
+            (phase727.hmma723 && phase727.tail_split && !phase727.quad734)) {
+            std::fprintf(stderr,"tar30: HMMA requires a supported CUDA tier, private Splat v4 and 4Q for split\n");
+            return 2;
+        }
+        bool image748=false;
+#if !defined(HARO_USE_HIP) && !defined(HARO_GPU_METAL)
+        if (splat_kv_on) image748=haro::kernels::haro_splat_hmma_preflight(selector748,ss748,ns748,v3748);
+#endif
+        const bool declined748=phase727.hmma723 && (!image748 || selector748!=4);
+        if (declined748) {
+            if (wants748) {
+                std::fprintf(stderr,"tar30: forced HMMA selector or image unavailable\n");
+                return 2;
+            }
+            phase727.hmma723=phase727.quad734=phase727.rn734=false;
+        }
+        phase727.pair_plan=phase727.hmma723 || protect748==1 || phase727.tail_split || scalar748;
+        const int actual748=phase727.v42_control || (phase727.tail_split && !phase727.quad734) ? 5 : selector748;
+        std::fprintf(stderr,"RI748_QSA requested=%d/%d/%d sm=%d shape=%lld/%lld/%lld direct=%d "
+                     "selector=%d hmma=%d quad=%d rn=%d plan=%d tail=%d split=%d split_ss_ineligible=%d reason=%s\n",
+                     h748,q748,r748,arch727,(long long)geo748.n_head,(long long)geo748.n_head_kv,
+                     (long long)geo748.head_dim,int(direct748),actual748,int(phase727.hmma723),int(phase727.quad734),
+                     int(phase727.rn734),int(phase727.pair_plan),int(phase727.tail734),int(phase727.tail_split),
+                     int(phase727.tail_split && ss748),declined748?"image_or_selector":wants748?"explicit":
+                     phase727.hmma723?"AUTO_4Q_RN":!eligible748?"layout_or_device":strict748?"strict":"scalar");
+        if (phase727.protected_prefill() && (!splat_kv_on || o.prefill_chunk<0 || o.prefill_chunk>INT32_MAX)) {
+            std::fprintf(stderr,"RI716 requires Splat and a valid prefill extent\n"); return 2;
+        }
+        // HW_INVARIANT: 256-token pitch, signed top-8 row indices.
+        grid727=(std::min<int64_t>)(grid727,INT32_MAX/8)/256*256;
+        if (grid727<=0 || o.prefill_chunk<0 || o.max_context<=0) return 2;
+        int64_t width=o.prefill_chunk;
+        if (o.prefill_auto) {
+            auto limit=o.prefill_auto_max;
+            if (o.prefill_auto_cap>0) limit=(std::min)(limit,o.prefill_auto_cap);
+            width=(std::max)(width,limit);
+        }
+        if (lite727) width=(std::max<int64_t>)(width,6144);
+        if (o.adaptive.on) {
+            // Largest measured anchor in each fit, or the explicit candidate.
+            const int64_t anchor=arch727==89 ? 3072 : (requested727.gu || requested727.down ? 12288 : 32768);
+            width=int64_t((std::min<uint64_t>)(o.adaptive.cap,o.adaptive.manual?
+                                               o.adaptive.manual:uint64_t(anchor)));
+        }
+        tmax727=(std::min)({width,grid727,int64_t(o.max_context)});
+        if (tmax727<=0 && (o.adaptive.on || o.prefill_chunk>0)) return 2;
+        if (o.adaptive.on && o.adaptive.manual>uint64_t(tmax727)) {
+            std::fprintf(stderr,"RI698 manual fit exceeds the physical tile\n"); return 2;
+        }
+        o.prefill_chunk=(std::min)(o.prefill_chunk,tmax727);
+        phase727.pair_chunk=tmax727;
+    }
     haro::core::qsa_set_splat_kv(splat_kv_on);
     if (splat_kv_on) {
 #ifdef HARO_R7F_CUDA
@@ -6368,6 +7218,16 @@ int main(int argc, char** argv) {
         }
 #endif
         const auto scfg = haro::kernels::HaroSplatKvConfig::from_env();
+        if (o.screen_all && (scfg.page_router_host || scfg.splat_tree || scfg.pr_fair_head)) {
+            std::fprintf(stderr,"RI692 screened prefill conflicts with page, tree or fair-head routing\n"); return 2;
+        }
+        const int64_t unit727=scfg.page_router_host?64:scfg.chunk_size;
+        if (tmax727+scfg.recent_len+unit727-1>scfg.hot_cap) {
+            std::fprintf(stderr,"tar29 invalid hot ring reservation\n"); return 2;
+        }
+            std::fprintf(stderr,"RI718_RING Tmax=%lld recent=%d sink=%d H=%d tail_split=%d\n",
+                (long long)haro::v095::ri708().pair_chunk,scfg.recent_len,scfg.sink_len,
+                scfg.hot_cap,int(haro::v095::ri708().tail_split));
         haro::kernels::QsaShapes s_ref{};
         s_ref.n_head = 16; s_ref.n_head_kv = 2; s_ref.head_dim = 256;
         const uint64_t per_1m_10l = 10ull * haro::kernels::haro_splat_kv_state_bytes(1048576, s_ref, scfg);
@@ -6444,11 +7304,11 @@ int main(int argc, char** argv) {
         return 2;
     }
     haro::core::qsa_set_kv_resident(o.kv_resident);
-    if (o.mih_overlay.empty()) {
+    if (!canonical727 && o.mih_overlay.empty()) {
         if (const char* mo = std::getenv("HARO_MIH_OVERLAY"); mo && *mo)
             o.mih_overlay = mo;
     }
-    if (o.fitq2_dir.empty()) {
+    if (!canonical727 && o.fitq2_dir.empty()) {
         if (const char* fd = std::getenv("HARO_FITQ2"); fd && *fd)
             o.fitq2_dir = fd;
     }
@@ -6460,7 +7320,7 @@ int main(int argc, char** argv) {
             o.mih_overlay.clear();
         }
     }
-    if (o.mih_tier.empty()) {
+    if (!canonical727 && o.mih_tier.empty()) {
         if (const char* mt = std::getenv("HARO_MIH_TIER"); mt && *mt)
             o.mih_tier = mt;
     }
@@ -6584,7 +7444,7 @@ int main(int argc, char** argv) {
         o.spec = std::max(chain_base, std::min(std::max(chain_base, o.mtp_max_t) + o.lookup_chain, 8));  // kVerifyNarrowT
     }
     // When --draft-vxdf is active with HARO_VXDF_TREE_MAX > 8 (12 or 16), widen Verifier window capacity
-    // up to HARO_VXDF_TREE_MAX (<= 16 <= kVerifyMaxT) while keeping Vortex-D's neural draft count S_mtp = 8!
+    // up to HARO_VXDF_TREE_MAX (<= 16 <= kVerifyMaxT) while keeping DFlash2's neural draft count S_mtp = 8!
     if ((!wave510.active() || wave510.w11) && !o.draft_vxdf.empty() && o.spec >= 2) {
         if (!o.vortex_tree2 && haro::core::umf_v2::env_flag_on("HARO_VORTEX_TREE2")) o.vortex_tree2 = true;
         if (const char* tn = std::getenv("HARO_VORTEX_TREE2_MAX_NODES"); tn != nullptr && tn[0] != '\0') {
@@ -7344,6 +8204,20 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "haro generate: FITQ2 active dir=%s embed_head=%s\n",
                      o.fitq2_dir.c_str(),
                      include_embed_head ? "fitq2" : (draft_active ? "gguf-shared-draft" : "gguf-low-vram"));
+    }
+    ri698::Plan pf698;
+    if (o.adaptive.on) {
+        if (o.mih_overlay.empty() || !native_pack || multi_gpu || o.peer_device>=0 ||
+            o.prefill_head_alias || o.vram_elastic || o.kv_grow || g.n_embd!=2048 || g.n_layers!=40 ||
+            g.n_expert!=256 || o.max_context<=0) {
+            std::fprintf(stderr,"RI698 unqualified profile (need fixed single-device native MIH1)\n");
+            return 2;
+        }
+        // The tier width is only a bootstrap for code testing prefill enablement.
+        // Bind the actual buffer size after weights, slots and KV are resident.
+        o.prefill_auto=false;
+        o.no_prefill_borrow=true;
+        if (o.prefill_chunk<=0) o.prefill_chunk=1;
     }
     std::unique_ptr<haro::core::Ordinary7> ordinary7;
     if(haro::core::umf_v2::env_flag_on("HARO_MIH7_ORDINARY")){
@@ -8807,11 +9681,11 @@ int main(int argc, char** argv) {
         // fields directly, replicating kv_plan's arithmetic (layer.cpp:634) with the public getters.
         auto chunk_bytes = [&](int64_t lb, int64_t c) -> uint64_t {
             haro::core::qsa_set_kv_resident(o.kv_resident);
-    if (o.mih_overlay.empty()) {
+    if (!canonical727 && o.mih_overlay.empty()) {
         if (const char* mo = std::getenv("HARO_MIH_OVERLAY"); mo && *mo)
             o.mih_overlay = mo;
     }
-    if (o.fitq2_dir.empty()) {
+    if (!canonical727 && o.fitq2_dir.empty()) {
         if (const char* fd = std::getenv("HARO_FITQ2"); fd && *fd)
             o.fitq2_dir = fd;
     }
@@ -8823,7 +9697,7 @@ int main(int argc, char** argv) {
             o.mih_overlay.clear();
         }
     }
-    if (o.mih_tier.empty()) {
+    if (!canonical727 && o.mih_tier.empty()) {
         if (const char* mt = std::getenv("HARO_MIH_TIER"); mt && *mt)
             o.mih_tier = mt;
     }
@@ -9649,7 +10523,7 @@ int main(int argc, char** argv) {
         // Haro v13 r7d: on multi-stream batch (o.batch > 1), size verify window up to min(kWindowMaxT, max(o.spec, o.batch * 2))
         // so C=24 gets a full 48-row window even when HARO_SUFFIX_AIMD=off; solo (o.batch <= 1) stays strictly at o.spec.
         const int plain = (o.batch > 1)
-            ? std::min((int) haro::kernels::kWindowMaxT, std::max(o.spec, o.batch * 2))
+            ? std::min((int) haro::kernels::kWindowMaxT, std::max(o.spec, std::min(o.batch,int(haro::kernels::kWindowMaxT))*2))
             : o.spec;
         const int group_rows = (piped_mtp && o.batch_groups > 1 && o.batch > 0)
             ? std::min<int>(haro::kernels::kVerifyNarrowT, pm_group_rows()) : 0;
@@ -9664,13 +10538,23 @@ int main(int argc, char** argv) {
         }
         return std::max(std::max(plain, group_rows), vv_rows);
     };
-    // The most slots, up to n, whose windows hold at most kVerifyMaxT rows each: n itself up to that, more only as
+    // Without tiling, fit kVerifyMaxT rows per group. Larger plain groups require
     // pipelined groups on a layer split - the groups as resolved below (a number given, auto, or the default's one
     // group for --adapt-async 1), dividing the slots, each at most kVerifyMaxT, all at most one group's worth per
     // stage.  (--batch-mtp: n, as before.)
+    // Single-device serial windows have a rotating physical slot cursor. Split
+    // groups and special journals own different row maps. Keep their own ledgers.
+    const bool eligible692=stages.empty() && !multi_gpu && !ri548_high &&
+        !df6 && !ri549_on && !stage_a && !wave510.active() && o.batch_groups<=1;
+    if (canonical727 && !cli3("--batch-tile-slots")) o.tile_slots=eligible692 && o.serve && o.batch>=2;
+    const bool tile692=eligible692 && o.tile_slots;
+    if (o.tile_slots && (!tile692 || !o.serve || o.batch<2)) {
+        std::fprintf(stderr,"RI692: slot tiling needs ordinary single-device --serve --batch N\n");
+        return 2;
+    }
     auto slots_in_windows = [&](int n) {
         const int cap = haro::kernels::kVerifyMaxT;
-        if (batch_mtp || n <= cap) return n;
+        if (tile692 || batch_mtp || n <= cap) return n;
         const int asked = o.batch;
         for (; n > cap; --n) {
             o.batch = n;
@@ -9873,12 +10757,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "haro generate: --batch: %d slot sessions on CUDA%d (%.2f GiB each); %.2f GiB free\n",
                          (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0);
             if (haro_batch_drain_policy())
-                std::fprintf(stderr, "haro batch: prompt-read policy drain (HARO_BATCH_PREFILL_POLICY=drain): no slot decodes "
+                std::fprintf(stderr, "haro batch: prompt-read policy drain (source=%s): no slot decodes "
                                      "while a prompt is read or while the server holds queued admissions (BHOLD, up to "
-                                     "%d ms: HARO_BATCH_DRAIN_HOLD_MS)\n", haro_batch_drain_hold_ms());
+                                     "%d ms: HARO_BATCH_DRAIN_HOLD_MS)\n", haro_batch_prefill_policy_source(), haro_batch_drain_hold_ms());
             else
-                std::fprintf(stderr, "haro batch: prompt-read policy interleave (HARO_BATCH_PREFILL_POLICY unset): the slots "
-                                     "decode between a prompt's pieces (HARO_BATCH_DECODE_SHARE)\n");
+                std::fprintf(stderr, "haro batch: prompt-read policy interleave (source=%s): the slots "
+                                     "decode between a prompt's pieces (HARO_BATCH_DECODE_SHARE)\n", haro_batch_prefill_policy_source());
         }
         for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
         if (fit < 2) {
@@ -9887,7 +10771,7 @@ int main(int argc, char** argv) {
             bslot_ss.clear();
             o.batch = 0;
         } else {
-            const int n = slots_in_windows(fit);   // (the slots that fit are held to kVerifyMaxT rows per group too)
+            const int n = slots_in_windows(fit);   // Tiled serial slots keep their physical IDs.
             if (n < fit) {
                 std::fprintf(stderr, "haro generate: WARNING: --batch: %d slot sessions fit, and a batch window holds "
                                      "at most %d rows, so %d slots\n", fit, (int) haro::kernels::kVerifyMaxT, n);
@@ -10048,6 +10932,8 @@ int main(int argc, char** argv) {
     haro::core::MtpDrafter mtp;
 #if defined(HARO_HAVE_DFLASH2)
     haro::core::Dflash2Drafter df2;   // --draft dflash2
+    const bool implicit_k727=canonical727 && o.adaptive.shortlist<0 && !o.draft_vxdf.empty();
+    df2.set_shortlist_k(implicit_k727 ? default_k727 : o.adaptive.shortlist,implicit_k727);
     bool use_df2 = false;
     std::vector<std::unique_ptr<haro::core::Dflash2Drafter>> slot_df2;   // HARO_BATCH_DF2: one drafter per batch slot (shared pack, own ring)
     bool batch_df2 = false;             // the slots draft with DFlash2 (set once the slot drafters are allocated)
@@ -10976,7 +11862,7 @@ int main(int argc, char** argv) {
     // the cache is sized; the mode is not entered later.
     if (const int keep = haro::core::reader_room_reserve_mib(o.vram_reserve_mib, o.vision, o.vram_elastic && o.serve,
                                                                o.resident_cpu_experts);
-        keep != o.vram_reserve_mib) {
+        !o.vram_reserve_given && keep != o.vram_reserve_mib) {
         std::fprintf(stderr, "haro generate: the resident RAM mode cannot resize the expert cache, so the picture reader's %d MiB "
                              "stay in the reserve (%d MiB asked)\n", keep, o.vram_reserve_mib);
         o.vram_reserve_mib = keep;
@@ -11044,6 +11930,30 @@ int main(int argc, char** argv) {
     // sees the memory this process actually has left rather than the card's idle figure - and refuses with both
     // numbers if the slots do not fit, instead of handing back a cache smaller than it was asked for.
     mem_mark("the weights, the session and the drafter");
+    // The reader's BF16 model and scratch share the 2 GiB reader contract.
+    // EMPIRICAL_WALL: the laptop lost 392..412 MiB after buffers (CoDA, taps,
+    // verifier and graphs). Hold 512 MiB until warm-up, never again at READY.
+    constexpr uint64_t post_buffers732=512ull<<20;
+    const uint64_t nominal727=tier727==haro::core::TierId::Gb8 ? 8ull<<30 :
+                              tier727==haro::core::TierId::Gb12 ? 12ull<<30 : 0;
+    const auto guard727=[&](uint64_t tb,bool before) -> uint64_t {
+        const uint64_t outside=nominal727 && tb>nominal727 ? tb-nominal727 : 0;
+        const uint64_t margin=balanced727 ? 500ull<<20 : 0;
+        const uint64_t vision=o.vision ? uint64_t(haro::core::kReaderRoomMib)<<20 : 0;
+        const uint64_t late=o.serve ? post_buffers732 : uint64_t(haro::core::kLateAllocMib)<<20;
+        const uint64_t held=(std::max)(margin,vision)+(before ? late : 0);
+        return outside>UINT64_MAX-held ? UINT64_MAX : outside+held;
+    };
+    // Retry preferences, not a cap. Preserve the frozen hot-ring Tmax. Below
+    // the measured ladder, keep searching down to one physical prompt row.
+    const auto smaller732=[](int64_t t) -> int64_t {
+        if (t<=1) return 0;
+        if (t>3072) return (std::max<int64_t>)(3072,t/2);
+        if (t>2048) return 2048;
+        if (t>1024) return 1024;
+        if (t>512) return 512;
+        return t/2;
+    };
     haro::core::MihRuntime mih_rt;
 #if defined(HARO_MIH5_CUDA)
     mih_rt.bind_ordinary7(ordinary7.get());
@@ -11114,7 +12024,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "haro generate: circuit VRAM pin list loaded: %zu experts from %s\n",
                          pin_pairs.size(), o.pin_experts_json.c_str());
         }
-        if (!o.mih_5trit) {
+        if (!canonical727 && !o.mih_5trit) {
             if (const char* m5 = std::getenv("HARO_MIH_5TRIT"); m5 != nullptr && m5[0] != '\0' && std::atoi(m5) != 0)
                 o.mih_5trit = true;
         }
@@ -11123,13 +12033,64 @@ int main(int argc, char** argv) {
         mih_rt.set_lookahead_config(o.lookahead_l1);
         mih_rt.set_expert_heat_config(o.expert_heat);
         o.hotpin.coda_reserve_mib = haro::core::mih1_hotpin::coda_headroom_mib(o.host_kv_coda != 0, o.max_context, splat_kv_on);
-        if (o.tier == "8gb" || o.tier == "8GB") o.hotpin.tier_vram_cap_mib = 8090;
-        else if (o.tier == "12gb" || o.tier == "12GB") o.hotpin.tier_vram_cap_mib = 11904;  // p2p-v4c: -128 MiB DWM headroom (<=11.65 GiB)
+        if (tier727==haro::core::TierId::Gb8) o.hotpin.tier_vram_cap_mib = 8090;
+        else if (tier727==haro::core::TierId::Gb12) o.hotpin.tier_vram_cap_mib = 11904;  // p2p-v4c: -128 MiB DWM headroom (<=11.65 GiB)
         else o.hotpin.tier_vram_cap_mib = 0;
+        if (canonical727 && o.vision) {
+            // MIH owns its prompt allocation. Quote the same rounded device
+            // layout used by init before placing the first expert, even without Splat.
+            haro::prefill::Prefill::set_mih_global_active(true);
+            size_t fb=0,tb=0;
+            if (cudaMemGetInfo(&fb,&tb)!=cudaSuccess || !tb || fb>tb) return 2;
+            const uint64_t guard=guard727(tb,true);
+            int64_t tile=(std::min)(o.prefill_chunk,tmax727);
+            uint64_t owned=0;
+            while (tile>0) {
+                owned=haro::prefill::Prefill::bytes_needed_owned(g,ss,tile,false);
+                if (owned && fb>guard && owned<=fb-guard) break;
+                tile=smaller732(tile);
+            }
+            if (guard>fb || (o.prefill_chunk>0 && !tile)) {
+                std::fprintf(stderr,"RI732 vision: reader and minimum prompt workspace exceed available VRAM\n");
+                return 2;
+            }
+            // Physical minimum includes the inaccessible bytes on simulated tiers.
+            // Use max against the normal placement policy, never add CoDA twice.
+            o.hotpin.vision_floor_bytes=guard+owned;
+            std::fprintf(stderr,"RI732_VISION stage=pre_hotpin free_B=%llu reader_MiB=%d owned_B=%llu tile=%lld floor_B=%llu\n",
+                (unsigned long long)fb,int(haro::core::kReaderRoomMib),(unsigned long long)owned,
+                (long long)tile,(unsigned long long)o.hotpin.vision_floor_bytes);
+        }
+        // A base MIH1 overlay owns the prompt workspace and disables loans.
+        // This quote is distinct from the resolved adaptive, split and borrowed allocators.
+        if (tier727==haro::core::TierId::Gb12 && wire748==6 && req_tier==haro::artifact::kMihTierBase &&
+            o.serve && native_pack && !o.mih_5trit && o.workspace692 && !o.prefill_auto &&
+            !o.adaptive.on && !multi_gpu && stages.empty() && !o.prefill_head_alias && o.prefill_chunk>0) {
+            haro::prefill::Prefill::set_mih_global_active(true);
+            size_t fb=0,tb=0;
+            if (cudaMemGetInfo(&fb,&tb)!=cudaSuccess || !fb || !tb || fb>tb) return 2;
+            const uint64_t guard=guard727(tb,true);
+            int64_t tile=(std::min)(o.prefill_chunk,tmax727);
+            uint64_t quote=0;
+            while (tile>0) {
+                quote=haro::prefill::Prefill::bytes_needed_owned(g,ss,tile,false);
+                if (!quote || guard>UINT64_MAX-quote) return 2;
+                if (guard+quote<=fb) break;
+                tile=smaller732(tile);
+            }
+            if (!tile) { std::fprintf(stderr,"RI738 no physical Pro prompt workspace\n"); return 2; }
+            o.hotpin.text_floor_bytes=guard+quote;
+            o.hotpin.text_total_bytes=tb;
+            std::fprintf(stderr,"RI738_QUOTE stage=pre_pin requested=%lld tile=%lld free_B=%llu guard_B=%llu Q_B=%llu\n",
+                (long long)o.prefill_chunk,(long long)tile,(unsigned long long)fb,
+                (unsigned long long)guard,(unsigned long long)quote);
+        }
         o.hotpin.auto_profile_dirs.clear();
         if (!o.pack.empty()) o.hotpin.auto_profile_dirs.push_back(o.pack);
         if (!o.native_preset.empty()) o.hotpin.auto_profile_dirs.push_back(o.native_preset);
         if (!o.mih_overlay.empty()) o.hotpin.auto_profile_dirs.push_back(o.mih_overlay);
+        if (canonical727 && o.hotpin.mih1_hotpin_mode<0)
+            o.hotpin.mih1_hotpin_mode=1;
         mih_rt.set_hotpin_config(o.hotpin);
         if (o.cnd.reserve_gib < 0.0) {
             if (o.max_context >= 1048576)      o.cnd.reserve_gib = 8.5;
@@ -11334,6 +12295,230 @@ int main(int argc, char** argv) {
             mem_mark("opening the MIH1 overlay");
         }
     }
+    // The actual placement, not the requested tier or the percentage
+    // rounded for display, certifies the base MIH1 compute path.
+    auto placement727=[&]() {
+        haro::kernels::mih::Ri690Options r{};
+        if (arch727<80 || !native_pack || !mih_rt.active() || mih_rt.indexed() ||
+            mih_rt.is_mih5() || mih_rt.is_fitq2() || multi_gpu || !stages.empty() ||
+            mih_rt.active_tier()!=haro::artifact::kMihTierBase ||
+            g.n_layers!=40 || g.n_expert!=256 || g.n_embd!=2048 || K!=8 ||
+            mih_rt.n_experts_total()!=10240) return r;
+        // HW_INVARIANT: 40x256 descriptors, 3 x 2048 x 512 MIH1
+        // projection coefficients, a 16-bit scale per 128 coefficients.
+        uint64_t layers=0, bytes=0, largest=0;
+        for (int l=0;l<40;++l) {
+            const auto& d=mih_rt.layer_dispatch(l);
+            if (!d.base_layer_dev || d.d_model!=2048 || d.d_ff!=512 ||
+                d.n_experts!=256 || d.is_5trit || d.res_tier ||
+                !(d.kv==4 || d.kv==5 || d.kv==6 || d.kv==8) ||
+                d.base_expert_bytes!=24576ull*(8u*d.kv+2u)) return r;
+            largest=(std::max)(largest,d.base_expert_bytes);
+            if (d.base_resident) { ++layers; bytes+=256*d.base_expert_bytes; }
+        }
+        if (mih_rt.hotpin_active()) {
+            const auto slots=mih_rt.hotpin_total_vram_experts();
+            if (slots>10240 || !mih_rt.mih1_hotpin_vram_slab() ||
+                slots>mih_rt.hotpin_vram_bytes()/largest || !mih_rt.slot_offsets()) return r;
+            if (mih_rt.mih1_hotpin_global()) {
+                const auto& hp=mih_rt.mih1_hotpin();
+                if (!hp.active() || !hp.verify_bijection() || hp.n_layers()!=40 ||
+                    hp.n_experts()!=256 || hp.n_vram()!=slots || hp.expert_bytes()!=largest) return r;
+                r.permanent=hp.n_vram();
+            } else {
+                // The legacy per-layer map must be a full bijection too.
+                const auto k=mih_rt.hotpin_slots_per_layer();
+                if (k>256 || slots!=40u*k || !k || !mih_rt.base_vram_ptr()) return r;
+                const uint64_t base=uint64_t(reinterpret_cast<uintptr_t>(mih_rt.base_vram_ptr()));
+                for (uint32_t l=0;l<40;++l) {
+                    const auto start=uint64_t(reinterpret_cast<uintptr_t>(mih_rt.hotpin_slot_dev_ptr(l,0)));
+                    if (!start) return r;
+                    bool seen[256]{};
+                    for (uint32_t e=0;e<256;++e) {
+                        const uint64_t addr=base+mih_rt.slot_offsets()[256*l+e];
+                        if (addr<start || addr-start>=k*largest) continue;
+                        const auto slot=(addr-start)/largest;
+                        if ((addr-start)%largest || seen[slot]) return r;
+                        seen[slot]=true; ++r.permanent;
+                    }
+                }
+                if (r.permanent!=slots) return haro::kernels::mih::Ri690Options{};
+            }
+        } else {
+            if (int64_t(layers)!=mih_rt.stats().base_vram_layers ||
+                bytes>mih_rt.stats().base_vram_bytes) return r;
+            r.permanent=layers*256;
+        }
+        r.total=10240;
+        return r;
+    };
+    const auto cert727=placement727();
+    const auto stable727=[&]() {
+        const auto now=placement727();
+        if (now.total==cert727.total && now.permanent==cert727.permanent) return true;
+        std::fprintf(stderr,"tar29: placement changed, drain and rebuild graphs\n");
+        return false;
+    };
+    {
+        auto eff=requested727;
+        const bool forced=eff.gu || eff.down || eff.profile;
+        if (!cert727.eligible() && forced) {
+            std::fprintf(stderr,"tar29: forced RI690 requires supported MIH1 and >=90%% permanent residency\n");
+            return 2;
+        }
+        eff.permanent=cert727.permanent;
+        eff.total=cert727.total;
+        eff.ri698_v3=false;
+        if (canonical727 && !o.adaptive.on) {
+            if (!ri690_named && !ri690_legacy && !eff.profile && o.prefill_chunk>0)
+                eff.gu=eff.down=1;
+            if (!cli3("--mih-imma-min-m")) eff.min_m=16;
+            if (!cli3("--mih-imma-resident-only")) eff.resident_only=0;
+        }
+        if (!eff.eligible()) {
+            eff.gu=eff.down=eff.profile=0;
+            eff.ri698_v3=false;
+        }
+        if (eff.kv5_copy_m64 && (!eff.eligible() || !(eff.gu || eff.down) || eff.profile ||
+            (arch727!=86 && arch727!=89) || o.adaptive.on)) {
+            std::fprintf(stderr,"RI738 requires supported resident RI690 integer prefill\n"); return 2;
+        }
+        if (!stable727()) return 2;
+        haro::kernels::mih::ri690_options()=eff;
+        phase727.routed_trace=eff.active();
+        std::fprintf(stderr,"RI727_PLAN permanent=%llu total=%llu mode=%s min_m=%d resident_only=%d slot_runs=%d kh=%d conv=%d hc=%d conv_mode=%d kv5copy=%d\n",
+            (unsigned long long)eff.permanent,(unsigned long long)eff.total,
+            eff.profile?"profile":eff.down?"both":eff.gu?"gu":"off",eff.min_m,eff.resident_only,
+            int(batch727.batch_slot_runs),int(phase727.kh_warp),int(phase727.conv_fuse),int(o.hc_write_reuse),
+            phase727.conv_mode,int(eff.kv5_copy_m64));
+    }
+    if (o.adaptive.on) {
+#if defined(HARO_USE_HIP) || defined(HARO_GPU_METAL)
+        std::fprintf(stderr,"RI698 no qualified CUDA profile\n"); return 2;
+#else
+        int dev=0;
+        cudaDeviceProp dp{};
+        if (!mih_rt.active() || mih_rt.indexed() || mih_rt.is_mih5() || mih_rt.is_mih7() || mih_rt.is_fitq2() ||
+            cudaGetDevice(&dev)!=cudaSuccess || cudaGetDeviceProperties(&dp,dev)!=cudaSuccess ||
+            dp.maxGridSize[1]<=0 || dp.multiProcessorCount<=0 || pf_borrow || !o.no_prefill_borrow) {
+            std::fprintf(stderr,"RI698 invalid CUDA MIH1 allocator or device\n"); return 2;
+        }
+        pf698.cfg=o.adaptive;
+        pf698.arch=10*dp.major+dp.minor;
+        pf698.sm=dp.multiProcessorCount;
+        pf698.grid_y=dp.maxGridSize[1]; // HW_INVARIANT: embedding and GDN launches
+        pf698.streams=uint64_t((std::max)(o.batch,1));
+        pf698.kv=mih_rt.layer_dispatch(0).kv;
+        for (int l=0;l<g.n_layers;++l) {
+            const auto& layer=mih_rt.layer_dispatch(l);
+            if (layer.kv!=pf698.kv || layer.res_tier || layer.is_5trit ||
+                layer.d_model!=2048 || layer.d_ff!=512 || layer.n_experts!=256) {
+                std::fprintf(stderr,"RI698 calibration mismatch layer=%d\n",l); return 2;
+            }
+        }
+        auto& opt=haro::kernels::mih::ri690_options();
+        pf698.integer=opt.gu || opt.down;
+        const uint64_t cap=o.hotpin.tier_vram_cap_mib;
+        // Match the nominal tier on a simulated device without borrowing
+        // VRAM outside that tier. The real free-byte query still wins.
+        pf698.tier=cap ? (cap<=8192 ? 8 : 12) :
+                   (dp.totalGlobalMem<=(8ull<<30) ? 8 : dp.totalGlobalMem<=(12ull<<30) ? 12 : 0);
+        pf698.nominal=(pf698.tier<<30);
+        if (!pf698.fit(o.max_context) || (pf698.integer && (!opt.gu || !opt.down || opt.min_m!=48)) ||
+            opt.profile || haro::v095::mih_on() || haro::v095::compact_on()) {
+            std::fprintf(stderr,"RI698 no matching calibration sm=%d kv=%d gu=%d down=%d\n",
+                         pf698.arch,pf698.kv,opt.gu,opt.down);
+            return 2;
+        }
+        opt.ri698_v3=opt.eligible() && (pf698.arch==86 && !pf698.integer);
+        if (opt.ri698_v3 && (!haro::kernels::mih::haro_mih_mma_prefill_v3_on() ||
+                             !haro::kernels::mih::haro_basis_persist_on())) return 2;
+#endif
+    }
+    // MIH1 disables ExpertCache loans before this point. Refuse a changed
+    // layout, rather than charging an owned allocation against a loan.
+    auto choose698 = [&](uint64_t L,uint64_t ceiling,const char* phase,bool warmed=false) -> int64_t {
+        using U=ri698::U;
+        if (!pf698.cfg.on || pf_borrow || !o.no_prefill_borrow || !L) return 0;
+        size_t fb=0,tb=0;
+        if (cudaMemGetInfo(&fb,&tb)!=cudaSuccess || fb>tb || !tb) return 0;
+        pf698.free_now=fb;
+        pf698.physical=tb;
+        pf698.overlay_free=mih_rt.stats().free_vram_after_bytes;
+        const U outside=pf698.nominal && tb>pf698.nominal ? tb-pf698.nominal : 0;
+        // Already debited: trunk, resident experts, KV, admitted sessions and
+        // drafter weights. Price the outstanding graph and host-KV pool, taps,
+        // WDDM slack and the existing picture reader reservation separately.
+        U due=warmed ? 0 : U(haro::core::kLateAllocMib)<<20;
+        if (!warmed && use_df2) {
+            if (!ri698::madd(due,7,248320*sizeof(float))) return 0;
+#if defined(HARO_HAVE_DFLASH2)
+            if (!ri698::madd(due,df2.tap_layers().size(),2048ull*g.n_embd*sizeof(float))) return 0;
+#endif
+        }
+        if (!warmed && o.host_kv_coda && o.hotpin.coda_reserve_mib>0 &&
+            !ri698::madd(due,U(o.hotpin.coda_reserve_mib),1ull<<20)) return 0;
+        if (o.vision && !ri698::madd(due,U(haro::core::kReaderRoomMib),1ull<<20)) return 0;
+        if (!ri698::madd(due,outside,1)) return 0;
+        // On simulated 8/12 GiB, the pre-load tier reserve includes the
+        // inaccessible part of the laptop. It is not a second reservation.
+        const U tier_res=!warmed && !pf698.nominal && o.vram_reserve_mib>0 ? U(o.vram_reserve_mib)<<20 : 0;
+        pf698.guard=(std::max)({due,tier_res,pf698.cfg.reserve});
+        if (canonical727 && o.serve)
+            pf698.guard=(std::max<U>)(pf698.guard,guard727(tb,!warmed));
+        pf698.workspace=fb>pf698.guard ? fb-pf698.guard : 0;
+        // HW_INVARIANT: bytes_needed_owned includes f(T*N), a 2 MiB
+        // page walk and the actual stage ring. No assumed quadratic cost.
+        const auto quote=[&](U t) {
+            return haro::prefill::Prefill::bytes_needed_owned(g,ss,int64_t(t),false);
+        };
+        ceiling=(std::min)(ceiling,uint64_t(tmax727));
+        auto x=pf698.choose_prefill_chunk(pf698.workspace,2048*sizeof(float),0,L,ceiling,quote);
+        pf698.capacity=x.t;
+        pf698.allocated=x.bytes;
+        pf698.report(phase,L,x);
+        if (!x.t) std::fprintf(stderr,"RI698 defer: no qualified width, memory or certified scheduling bound\n");
+        return int64_t(x.t);
+    };
+    const auto margin727=[&](const char* phase,bool before=false,bool* shortfall=nullptr) {
+        if (shortfall) *shortfall=false;
+        if (!canonical727 || !mih_rt.active()) return true;
+        size_t free=0,total=0;
+        if (cudaMemGetInfo(&free,&total)!=cudaSuccess || free>total || !total) return false;
+        const auto need=guard727(total,before);
+        std::fprintf(stderr,"RI727_LEDGER stage=%s free_B=%llu required_B=%llu tile=%lld Tmax=%lld\n",
+            phase,(unsigned long long)free,(unsigned long long)need,
+            (long long)o.prefill_chunk,(long long)tmax727);
+        if (shortfall) *shortfall=free<need;
+        return free>=need;
+    };
+    const auto fixed727=[&](int64_t target,bool with_source,bool promote) -> int64_t {
+        if (target<=0 || tmax727<=0) return 0;
+        const auto width=(std::min)(target,tmax727);
+        if (!canonical727 || !mih_rt.active()) return width;
+        size_t free=0,total=0;
+        if (cudaMemGetInfo(&free,&total)!=cudaSuccess || !total || free>total) return 0;
+        const auto guard=guard727(total,true);
+        if (free<=guard) return 0;
+        const auto fits=[&](int64_t t) {
+            const auto bytes=haro::prefill::Prefill::bytes_needed_owned(g,ss,t,with_source);
+            return bytes>0 && uint64_t(bytes)<=free-guard;
+        };
+        if (promote && lite727 && cert727.total && cert727.permanent==cert727.total &&
+            free>=(1536ull<<20) && tmax727>=6144 && fits(6144)) return 6144;
+        if (fits(width)) return width;
+        if (o.serve && width<=3072) {
+            for (auto t=smaller732(width);t>0;t=smaller732(t))
+                if (fits(t)) return t;
+            return 0;
+        }
+        int64_t lo=0,hi=width;
+        while (hi-lo>1) {
+            const auto mid=lo+(hi-lo)/2;
+            if (fits(mid)) lo=mid; else hi=mid;
+        }
+        return lo;
+    };
     // Composable runtime LoRAs (QSA-10L + shared_expert) + dynamic [L][E] MoE router-logit mask/bias
     haro::core::LoraRouterRuntime lora_rt;
     {
@@ -11454,7 +12639,7 @@ int main(int argc, char** argv) {
                     const int w_res = haro::core::wddm_effective_reserve_mib(
                         true, o.vram_reserve_given, o.vision, o.vram_reserve_mib, (uint64_t) tb_w,
                         std::getenv("HARO_WDDM_VRAM_FLOOR"));
-                    if (w_res > o.vram_reserve_mib) {
+                    if (!o.vram_reserve_given && w_res > o.vram_reserve_mib) {
                         std::fprintf(stderr, "haro generate: Windows WDDM (%.1f GiB): keeping %d MiB VRAM reserve (was %d MiB) "
                                              "so the driver does not page GPU memory to host RAM (#6128/#5915; "
                                              "HARO_WDDM_VRAM_FLOOR=0 or explicit --vram-reserve-mib N overrides)\n",
@@ -11516,7 +12701,7 @@ int main(int argc, char** argv) {
             cudaDeviceProp fl_prop{};
             int fl_dev = 0;
             const bool fl_integrated = cudaGetDevice(&fl_dev) == cudaSuccess && cudaGetDeviceProperties(&fl_prop, fl_dev) == cudaSuccess && fl_prop.integrated != 0;
-            if (cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess &&
+            if (!o.vram_reserve_given && cudaMemGetInfo(&fb_now, &tb_now) == cudaSuccess &&
                 haro::core::wddm_auto_reserve_mib(fl_integrated, (uint64_t) tb_now, o.vram_reserve_mib, kWddmAutoReserveMib) == kWddmAutoReserveMib) {
                 std::fprintf(stderr, "haro generate: expert cache auto: Windows keeps %d MiB free after the cache on a card "
                                      "this size (the default %d MiB left 323 MiB on a 20 GB card and Windows paged, #1376); "
@@ -11709,7 +12894,7 @@ int main(int argc, char** argv) {
                 haro::core::AutoCacheSlots a2 = haro::core::auto_cache_slots((int64_t) free_b, reserve, blob, min_slots, haro::qwen_defaults_026() ? 0 : haro::core::kLateAllocMib);
                 int64_t s4 = a2.slots;
                 if (!profile.empty()) s4 = std::min<int64_t>(s4, (int64_t) profile.size());
-                if (s4 < min_slots && o.vram_reserve_mib > kSmallReserveMib) {   // the reserve lowered for the smaller cache, as above
+                if (!o.vram_reserve_given && s4 < min_slots && o.vram_reserve_mib > kSmallReserveMib) {   // the reserve lowered for the smaller cache, as above
                     const int64_t fit_mib = ((int64_t) free_b - mtp_bind - pipe_first - min_slots * blob) / (1 << 20) - prefill_mib;
                     if (fit_mib >= kSmallReserveMib) {
                         const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
@@ -12639,7 +13824,7 @@ int main(int argc, char** argv) {
                          (long long) gpu_held_now, (long long) (g.n_layers * g.n_expert));
         }
     }
-    const char* la_env = std::getenv("HARO_LOOKAHEAD");
+    const char* la_env = canonical727 ? "0" : std::getenv("HARO_LOOKAHEAD");
     const bool la_asked = (la_env != nullptr && la_env[0] != '\0' && std::atoi(la_env) != 0) ||
                           [] { const char* v = std::getenv("HARO_IO_PREFETCH"); return v != nullptr && v[0] != '\0' && std::atoi(v) != 0; }();
     bool la_started = false;
@@ -12653,7 +13838,7 @@ int main(int argc, char** argv) {
                           [] { const char* v = std::getenv("HARO_FS_AHEAD"); return v == nullptr || std::atoi(v) != 0; }();
     // HARO_LOOKAHEAD_STATS=1 (measurement only): run the predictor on any tier and score it against the real routing
     const bool la_stats = srcp != nullptr && [] { const char* v = std::getenv("HARO_LOOKAHEAD_STATS"); return v != nullptr && std::atoi(v) != 0; }();
-    if (srcp != nullptr && ((srcp == &src && src.warms()) || fs_ahead || la_stats) &&
+    if (!canonical727 && srcp != nullptr && ((srcp == &src && src.warms()) || fs_ahead || la_stats) &&
         (la_env == nullptr || std::atoi(la_env) != 0)) {
         std::vector<std::vector<uint16_t>> routers((size_t) g.n_layers);
         bool ok = true;
@@ -12721,7 +13906,7 @@ int main(int argc, char** argv) {
                 io_pf_suspended = !src.io_prefetch();
                 acted = true;
             }
-            if (la_started && drive.d.lookahead == nullptr) {
+            if (!canonical727 && la_started && drive.d.lookahead == nullptr) {
                 drive.d.lookahead = &lookahead;
                 if (!std::getenv("HARO_IO_PREFETCH_DEPTH") && src.io_prefetch()) lookahead.set_depth(2);
                 acted = true;
@@ -13366,6 +14551,27 @@ int main(int argc, char** argv) {
     haro::core::TokenHits thits;
     const bool zero_slot_res = (o.expert_cache == 0) && native_pack && !profile.empty() && !o.no_pool;
     const bool graph_hits = (hit_fn != nullptr || zero_slot_res) && !profile.empty() && !o.no_pool;
+    if (!stable727()) return 2;
+    if (haro::kernels::mih::ri690_options().active()) {
+        const auto& im=haro::kernels::mih::ri690_options();
+        if (!mih_rt.active() || mih_rt.indexed() || mih_rt.is_mih5() || mih_rt.is_fitq2() ||
+            (im.profile && (im.gu || im.down)) || o.prefill_chunk<=0 ||
+            !haro::kernels::mih::haro_mih_mma_on() ||
+            !haro::kernels::mih::haro_mih_mma_prefill_v3_on() ||
+            !haro::kernels::mih::haro_basis_persist_on()) {
+            std::fprintf(stderr,"RI690 rejected incompatible mode or missing base MIH1 prefill\n"); return 2;
+        }
+        unsigned widths=0;
+        for (int64_t l=0;l<g.n_layers;++l) {
+            const auto& d=mih_rt.layer_dispatch(l);
+            if (d.res_tier || d.is_5trit || !(d.kv==4 || d.kv==5 || d.kv==6 || d.kv==8)) {
+                std::fprintf(stderr,"RI690 unsupported MIH1 wire at layer %lld\n",(long long)l); return 2;
+            }
+            widths|=1u<<d.kv;
+        }
+        std::fprintf(stderr,"RI690_R2 mode=%s kv_mask=%u v3=1 basis=1 grouped_max_t=0 layer_major=0 sub=1\n",
+                     im.profile?"hmma":im.down?(im.gu?"both":"down"):"gu",widths);
+    }
     if (mih_rt.active()) {
         host_res = mih_rt.host_res();
         d_res = const_cast<int32_t*>(mih_rt.device_res());
@@ -13632,6 +14838,7 @@ int main(int argc, char** argv) {
     // IQ2_XS (RTX 5090, 64K context) read at 5,624 tok/s in 8192-token chunks and 6,465 in one 32768 chunk (40K
     // -> 18K experts streamed; an NVFP4 pack at 262K: 3,535 -> 5,201).
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
+    if (tmax727>0) auto_ceiling=(std::min)(auto_ceiling,tmax727);
     // 0.1.44: a layer split reads a prompt as a pipeline of chunks (the later card reads chunk c while the first reads c+1), so a
     // 32K prompt in two 16384 chunks fills and drains the pipe for most of its time.  8192 chunks, same tokens: 2x R9700
     // pp32k +14%, 4x +19%, pp64k +4% / +16%.  HARO_SPLIT_CHUNK16K=1 keeps the gfx12 16384 ceiling on a split.
@@ -15002,7 +16209,7 @@ int main(int argc, char** argv) {
                 constexpr bool pf_small_hip = false;
 #endif
                 const char* fe = std::getenv("HARO_PF_FUSED");
-                const char* le = std::getenv("HARO_PREFILL_LAYER_MAJOR");
+                const char* le = (haro::kernels::mih::ri690_options().active() || haro::v095::ri708().requires_chunk_major() || haro::kernels::mih::ri690_options().v3()) ? "0" : std::getenv("HARO_PREFILL_LAYER_MAJOR");
                 // HARO_PF_FUSED "set by the user": a build without MMQ puts HARO_PF_FUSED=1 into the environment itself before main (prefill.cpp, own_only_switches.hpp),
                 // which is not a choice of the user's and must not switch the rule off; a value that was in the environment before that stays theirs
                 const haro::SmallCardPromptPath pp = haro::small_card_prompt_path(
@@ -15450,6 +16657,7 @@ int main(int argc, char** argv) {
                 st.sp.set_ring_room(room_here ? mtp_room_slots : 0);
                 st.sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
                 if (share_pool) st.sp.set_cpu_pool(&pool);   // one stage at a time takes it for a chunk (prefill.cpp)
+                st.sp.set_hc_write_reuse(o.hc_write_reuse);
                 if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream,
                                 err, sb, sbb, o.prefill_head_alias)) {
                     err = "layer split, CUDA" + std::to_string(st.dev) + " prompt path: " + err;
@@ -15466,6 +16674,7 @@ int main(int argc, char** argv) {
             sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
             if (mih_rt.active()) sp.set_mih_runtime(&mih_rt);
             if (lora_rt_ptr != nullptr) sp.set_lora_router(lora_rt_ptr);
+            sp.set_hc_write_reuse(o.hc_write_reuse);
             if (!sp.init(wt, g, ss, prefill_src, mih_rt.active() ? nullptr : &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
                          o.prefill_head_alias))
                 return err.find("do not fit") != std::string::npos ? 2 : 1;
@@ -15474,8 +16683,32 @@ int main(int argc, char** argv) {
                                      "prompt reads with its own ring\n", mtp.device());
             return 0;
         };
+        size_t free692=0,total692=0;
+        if (o.workspace692 || o.trace692) {
+            if (cudaMemGetInfo(&free692,&total692)!=cudaSuccess) return 1;
+        }
+        const bool fit692=o.workspace692 && stages.empty() && !any_loan && !o.prefill_head_alias;
+        if (fit692 && !pf698.cfg.on && mih_rt.active() && canonical727) {
+            const auto desired738=o.prefill_chunk;
+            o.prefill_chunk=fixed727(o.prefill_chunk,prefill_src!=nullptr,true);
+            if (o.hotpin.text_floor_bytes) {
+                std::fprintf(stderr,"RI738_QUOTE stage=placed requested=%lld tile=%lld reduced=%d source=%d\n",
+                    (long long)desired738,(long long)o.prefill_chunk,int(o.prefill_chunk<desired738),int(prefill_src!=nullptr));
+            }
+            if (o.prefill_chunk<=0) {
+                std::fprintf(stderr,"tar29: no owned prompt tile fits after placement\n"); return 2;
+            }
+            if (lite727) o.logical692=o.prefill_chunk;
+        }
         static constexpr int64_t kStepChunks[] = {6144, 4096, 3072, 2048, 1536, 1024, 512};
-        {
+        if (pf698.cfg.on) {
+            if (borrow || any_loan || !stages.empty() || prefill_src || o.max_context<=0 ||
+                (pf698.streams>=2 && (ri548_high || o.batch_groups>1 || haro_batch_drain_policy()))) {
+                std::fprintf(stderr,"RI698 requires owned MIH1 and interleaved scheduling\n"); return 2;
+            }
+            o.prefill_chunk=choose698(o.max_context,ri698::umax,"startup");
+            if (!o.prefill_chunk) return 2;
+        } else {
             // First by arithmetic: a prompt path without a loan allocates its buffers, so the chunk must leave
             // headroom on that device (a chunk that fits to the last MiB left hipBLAS nothing: its GEMMs then
             // failed to launch on gfx1201 and the prompt hung).  `bytes_needed` is the same count `init` makes.
@@ -15487,9 +16720,16 @@ int main(int argc, char** argv) {
                     const int dev = i == 0 ? -1 : stages[i - 1]->dev;
                     const haro::core::OnDevice on(dev);
                     size_t fb = 0, tb = 0;
-                    cudaMemGetInfo(&fb, &tb);
-                    const int64_t need = (int64_t) haro::prefill::Prefill::bytes_needed(g, i == 0 ? ss : stages[i - 1]->ss, c, srcp != nullptr);
-                    if (need + kHeadroom > (int64_t) fb) {
+                    if (cudaMemGetInfo(&fb,&tb)!=cudaSuccess) return false;
+                    const int64_t need = fit692
+                        ? (int64_t)haro::prefill::Prefill::bytes_needed_owned(g,ss,c,prefill_src!=nullptr)
+                        : (int64_t)haro::prefill::Prefill::bytes_needed(g,i==0 ? ss : stages[i-1]->ss,c,srcp!=nullptr);
+                    // For dedicated workspaces retain the configured reserve. The
+                    // pre-existing cache/lending policy still owns its own budget.
+                    const uint64_t guard=fit692 && canonical727 && mih_rt.active()
+                        ? guard727(tb,true)
+                        : uint64_t(fit692 ? (o.vram_reserve_given ? std::max<int64_t>(0,o.vram_reserve_mib)*1048576 : 0) : kHeadroom);
+                    if (need<=0 || fb<guard || uint64_t(need)>fb-guard) {
                         dev_out = dev < 0 ? 0 : dev; need_out = need; free_out = (int64_t) fb;
                         return false;
                     }
@@ -15513,7 +16753,16 @@ int main(int argc, char** argv) {
                              (long long) o.prefill_chunk, (long long) (need >> 20), (long long) (fb >> 20));
               } else {
                 int64_t c = 0;
-                for (const int64_t s : kStepChunks) {
+                if (fit692) {
+                    // Measured allocation model. Search to single-row granularity,
+                    // then independently validate by allocating the actual layout.
+                    int64_t hi=o.prefill_chunk;
+                    while (hi-c>1) {
+                        const int64_t mid=c+(hi-c)/2;
+                        if (own_fits(mid,dev,need,fb)) c=mid; else hi=mid;
+                    }
+                    if (!c) { std::fprintf(stderr,"RI692 no room for a prefill row\n"); return 1; }
+                } else for (const int64_t s : kStepChunks) {
                     int d2 = 0;
                     int64_t n2 = 0, f2 = 0;
                     if (s < o.prefill_chunk && own_fits(s, d2, n2, f2)) { c = s; break; }
@@ -15529,10 +16778,29 @@ int main(int argc, char** argv) {
         }
         mem_mark("before the prompt path init");
         for (;;) {
-            const int r = init_prompt_paths();
-            if (r == 0) break;
+            if (o.prefill_chunk<=0 || o.prefill_chunk>tmax727) return 2;
+            int r = init_prompt_paths();
+            if (!r) {
+                bool shortfall=false;
+                if (margin727("buffers",true,&shortfall)) break;
+                if (!shortfall) { std::fprintf(stderr,"RI732 buffers: invalid memory query\n"); return 2; }
+                err="tar29 post-allocation VRAM margin"; r=2;
+            }
+            if (pf698.cfg.on) {
+                if (r!=2 || o.prefill_chunk<=1 || pf698.cfg.manual) {
+                    std::fprintf(stderr,"RI698 allocation failed: %s\n",err.c_str()); return 1;
+                }
+                const uint64_t ceiling=uint64_t(o.prefill_chunk-1);
+                sp.reset();
+                (void)cudaGetLastError();
+                err.clear();
+                o.prefill_chunk=choose698(o.max_context,ceiling,"retry");
+                if (!o.prefill_chunk) return 1;
+                continue;
+            }
             int64_t next = 0;
-            for (const int64_t c : kStepChunks)
+            if (fit692) next=canonical727 && mih_rt.active() ? smaller732(o.prefill_chunk) : o.prefill_chunk/2;
+            else for (const int64_t c : kStepChunks)
                 if (c < o.prefill_chunk) { next = c; break; }
             if (r == 2 && next > 0) {
                 std::fprintf(stderr, "haro serve: %s: trying a %lld-token chunk\n", err.c_str(), (long long) next);
@@ -15568,6 +16836,15 @@ int main(int argc, char** argv) {
             if (batch_memory)   // (the chunk list has been tried by now, and a failed attempt leaves the pool full: no retry can follow)
                 std::fprintf(stderr, "haro: %d requests at once do not fit in this PC's memory: start with --batch %d\n", o.batch, o.batch - 1);
             return 1;
+        }
+        if (o.workspace692 && stages.empty()) sp.ri692_logical(o.logical692);
+        if (o.trace692 || (o.workspace692 && o.logical692!=o.prefill_chunk)) {
+            size_t after=0,tb=0;
+            if (cudaMemGetInfo(&after,&tb)!=cudaSuccess) return 1;
+            const auto predicted=haro::prefill::Prefill::bytes_needed_owned(g,ss,o.prefill_chunk,prefill_src!=nullptr);
+            std::fprintf(stderr,"RI692_PREFILL logical=%lld tile=%lld estimate_B=%llu before_B=%llu after_B=%llu loan=%d\n",
+                (long long)o.logical692,(long long)o.prefill_chunk,(unsigned long long)predicted,
+                (unsigned long long)free692,(unsigned long long)after,int(any_loan));
         }
         uma_refuse_chunk_if_full(o.prefill_chunk, borrow != nullptr, xcache.gib());
         // The peer's streaming and a split's helpers live INSIDE the layout (`set_peer` / `set_stage_helper` build
@@ -15698,6 +16975,7 @@ int main(int argc, char** argv) {
                 if (cand > pf_req_t) continue;
                 if (ti > 0 && cand == pf_try_list[ti - 1]) continue;
                 aimd_err.clear();
+                aimd_pf.set_hc_write_reuse(o.hc_write_reuse);
                 if (aimd_pf.init(wt, g, ss, prefill_src, mih_rt.active() ? nullptr : &xcache, host_res.data(), cand, main_cs, aimd_err)) {
                     pf_init_t = cand;
                     break;
@@ -16078,11 +17356,11 @@ int main(int argc, char** argv) {
         }
         ver.set_remote_expert_opt(remote_opt.get());
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
-        if (!o.indirect_batch_graph) {
+        if (!canonical727 && !o.indirect_batch_graph) {
             if (const char* e = std::getenv("HARO_INDIRECT_BATCH_GRAPH"); e != nullptr && std::atoi(e) != 0)
                 o.indirect_batch_graph = true;
         }
-        if (o.batch_graph_cap <= 0) {
+        if (!canonical727 && o.batch_graph_cap <= 0) {
             if (const char* e = std::getenv("HARO_BATCH_GRAPH_CAP"); e != nullptr && e[0] != '\0') {
                 const int v = std::atoi(e);
                 if (v > 0) o.batch_graph_cap = v;
@@ -16861,6 +18139,43 @@ int main(int argc, char** argv) {
             if (!config_fp) {
                 haro::core::SessionConfig c;
                 c.engine_version = HARO_VERSION;
+                if (phase727.hmma723) c.engine_version+="|ri723-m16n8k16-2q8h-n32-d256-4w";
+                if (phase727.quad734) c.engine_version+="|4q";
+                if (phase727.pipe734) c.engine_version+="|vpipe";
+                if (phase727.sync734) c.engine_version+="|vsync";
+                if (phase727.tail734) c.engine_version+="|full-hot";
+                if (phase727.rn734) c.engine_version+="|pack2rn";
+                const auto key748=[&](const char* key,int value) {
+                    c.engine_version+="|"; c.engine_version+=key; c.engine_version+=std::to_string(value);
+                };
+                key748("sel",selector748); key748("split",phase727.tail_split);
+                key748("pair",phase727.pair_on()); key748("v42",phase727.v42_control);
+                key748("ss",ss748); key748("v3",v3748); key748("ns",ns748);
+                key748("pitch",phase727.qkvz728 ? 12288 : 8192);
+                key748("qkvz",phase727.qkvz728); key748("di",phase727.di728); key748("up",phase727.upmix742);
+                key748("hc",o.hc_write_reuse); key748("conv",phase727.conv_mode);
+                key748("fuse",phase727.conv_fuse); key748("kh",phase727.kh_warp);
+                const auto& proj748=haro::kernels::mih::ri690_options();
+                key748("kv5copy",proj748.kv5_copy_m64);
+                key748("sm",arch727); key748("wire",wire748);
+                key748("gu",proj748.gu); key748("dn",proj748.down);
+                key748("minM",proj748.min_m); key748("resident",proj748.resident_only);
+                key748("pack",phase727.shared); key748("wy",phase727.wy);
+                key748("q8",phase727.q8); key748("approx",phase727.approx);
+                key748("chunkMajor",phase727.requires_chunk_major());
+                key748("state",int(haro::core::haro_gdn_state_fmt()));
+                const char* cv748=std::getenv("HARO_GDN_CONVL2");
+                key748("convResolved",phase727.conv_mode>=0 ? phase727.conv_mode : cv748 ? std::atoi(cv748) : 0);
+                key748("serial",std::getenv("HARO_GDN_CONV_SERIAL")!=nullptr);
+                key748("cacheW",std::getenv("HARO_PF_W16_CACHE_MIB")!=nullptr);
+                key748("recHeads",std::getenv("HARO_GDN_REC_HEADS")!=nullptr);
+                c.engine_version+="|tile"+std::to_string(sp.chunk())+"|logical"+std::to_string(o.logical692);
+                if (splat_kv_on && ss.qsa_states) for (int64_t j=0;j<ss.qsa_alloc;++j) {
+                    const auto& kv748=ss.qsa_states[ss.qsa_ord0+j].splat;
+                    key748("pr",kv748.enabled); key748("q3",kv748.pr_use_q3);
+                    key748("cow",kv748.pr_cow!=nullptr); key748("dev",kv748.pr_pages_vram!=nullptr);
+                    key748("tree",kv748.cfg.splat_tree); key748("ring",kv748.cfg.hot_cap);
+                }
             // A persistent conversation must not import a different projection schedule.
 #if defined(HARO_MIH5_CUDA)
             if (fitq2_ord) c.engine_version += "|fitq2-v2-" + fitq2_ord->identity;
@@ -19004,6 +20319,29 @@ int main(int argc, char** argv) {
             return true;
         };
         auto publish_routed_counts = [&]() {
+            if (haro::kernels::haro_splat_ri572_shadow_probe_enabled()) {
+                unsigned long long tot = 0, hits = 0, res = 0, cold_hits = 0;
+                bool any = false;
+                auto visit_sh = [&](const haro::core::SessionState& state) {
+                    if (!state.qsa_states || state.qsa_alloc <= 0) return;
+                    for (int64_t j = 0; j < state.qsa_alloc; ++j) {
+                        unsigned long long p[4] = {};
+                        if (haro::kernels::haro_splat_ri572_shadow_probe_snapshot(state.qsa_states[state.qsa_ord0 + j].splat, p)) {
+                            any = true; tot += p[0]; hits += p[1]; res += p[2]; cold_hits += p[3];
+                        }
+                    }
+                };
+                visit_sh(ss);
+                for (const auto& grp : bslot_ss)
+                    for (const auto& slot : grp) if (slot) visit_sh(*slot);
+                if (any && tot > 0) {
+                    const unsigned long long cold_cur = (tot >= res) ? (tot - res) : 0ull;
+                    const double r_all = static_cast<double>(hits) / static_cast<double>(tot);
+                    const double r_cold = (cold_cur > 0ull) ? (static_cast<double>(cold_hits) / static_cast<double>(cold_cur)) : 0.0;
+                    std::fprintf(stderr, "[ri572_shadow] hit/total=%llu/%llu (%.4f) cold_hit/cold=%llu/%llu (%.4f) breakeven=17/128 (0.1328)\n",
+                                 hits, tot, r_all, cold_hits, cold_cur, r_cold);
+                }
+            }
 #ifdef HARO_R7F_CUDA
             const char* dv=std::getenv("HARO_SPLAT_PAGES_VRAM");
             const char* vm=std::getenv("HARO_SPLAT_COW_PAGES");
@@ -19116,7 +20454,7 @@ int main(int argc, char** argv) {
             } else {
                 std::fprintf(stderr, "haro serve: %lld MiB of VRAM free with everything loaded - LOW: requests may stall;"
                                      " add --vram-reserve-mib %lld to the config's args (or lower --max-context)\n",
-                             (long long) free_mib, (long long) (o.vram_reserve_mib + 512 - free_mib));
+                             (long long) free_mib, (long long) (int64_t(o.vram_reserve_mib) + 512 - free_mib));
                 // #781 / #831: an explicit --expert-cache N is a byte budget that is not checked against the VRAM once
                 // the slots are written (auto is), so on a card it fills a smaller N is the cure: a few hundred slots
                 // can be the difference between 14 and 100 tok/s under WDDM.  Said, never changed.
@@ -19452,6 +20790,72 @@ int main(int argc, char** argv) {
             std::fprintf(stderr,"haro: RI554 warm allocations crossed the free reserve\n");return 1;
         }
 #endif
+        if (!stable727()) return 2;
+        // After graph capture the verifier owns its buffers. Only replace a
+        // private prompt layout, before publishing READY. Prefill::reset()
+        // frees its Impl and preserves caller-owned callbacks and tap_dev_.
+        bool short732=false;
+        while (!margin727("ready",false,&short732)) {
+            if (!short732 || !canonical727 || !mih_rt.active() || multi_gpu ||
+                !stages.empty() || any_loan || borrow || o.prefill_head_alias ||
+                (!fit692 && !pf698.cfg.on) || pf698.cfg.manual) return 2;
+            if (cudaDeviceSynchronize()!=cudaSuccess) return 2;
+            for (;;) {
+                const int64_t old=o.prefill_chunk;
+                if (old<=1) { std::fprintf(stderr,"RI732 ready: no safe owned tile\n"); return 2; }
+                sp.reset();
+                if (cudaGetLastError()!=cudaSuccess) return 2;
+                err.clear();
+                const int64_t next=pf698.cfg.on
+                    ? choose698(o.max_context,uint64_t(old-1),"ready-retry",true)
+                    : smaller732(old);
+                if (next<=0 || next>=old || next>tmax727) return 2;
+                std::fprintf(stderr,"RI732_RECLAMP stage=ready from=%lld tile=%lld Tmax=%lld\n",
+                    (long long)old,(long long)next,(long long)tmax727);
+                o.prefill_chunk=next;
+                const int status=init_prompt_paths();
+                if (status==2) {
+                    const auto e=cudaGetLastError();
+                    if (e!=cudaSuccess && e!=cudaErrorMemoryAllocation) return 2;
+                    continue;
+                }
+                if (status || sp.chunk()!=next) {
+                    std::fprintf(stderr,"RI732 prompt rebuild failed: %s\n",err.c_str());
+                    return 2;
+                }
+                if (fit692) sp.ri692_logical(o.logical692);
+                arm_prompt_helpers();
+                if (!stable727()) return 2;
+                // A READY reclamp changes the physical GEMM schedule. Old
+                // disk identities cannot authorize a restore under this tile.
+                config_fp.reset();
+                if (spill_id) {
+                    haro::core::SessionFileIdentity fresh748{};
+                    if (!session_identity(fresh748,err,{})) return 2;
+                    spill_id=fresh748;
+                }
+                break;
+            }
+            if (haro::core::manifest::enabled()) {
+                auto& manifest=haro::core::manifest::instance();
+                manifest.budget("prefill_chunk_cap",o.prefill_chunk);
+                manifest.write("ready");
+            }
+        }
+        if (pf698.cfg.on) {
+            size_t fb=0,tb=0;
+            const uint64_t vision=o.vision ? uint64_t(haro::core::kReaderRoomMib)<<20 : 0;
+            const bool ok=cudaMemGetInfo(&fb,&tb)==cudaSuccess && tb>=fb &&
+                (!pf698.nominal || (tb-fb<=pf698.nominal && vision<=pf698.nominal-(tb-fb))) &&
+                fb>=(std::max)(vision,pf698.cfg.reserve) &&
+                sp.chunk()>0 && uint64_t(sp.chunk())==pf698.capacity;
+            if (!ok) { std::fprintf(stderr,"RI698 final device ledger or effective width failed\n"); return 2; }
+            std::fprintf(stderr,"RI698_READY free_B=%llu total_B=%llu capacity=%lld\n",
+                         (unsigned long long)fb,(unsigned long long)tb,(long long)sp.chunk());
+        }
+        if (o.adaptive.shortlist>=0 && !use_df2) {
+            std::fprintf(stderr,"RI698 requested DFlash2 inactive\n"); return 2;
+        }
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         haro::kernels::r85::R85AllWinnersRuntime r85_rt;
@@ -19819,7 +21223,7 @@ int main(int argc, char** argv) {
                 }
                 return true;
             };
-            int64_t c = chunk_full;
+            int64_t c = (std::min<int64_t>)(chunk_full,tmax727);
             while (c > 256 && !fits_all(c)) c = std::max<int64_t>(256, c / 2 / 256 * 256);
             o.prefill_chunk = c;
             for (PfPart& p : pf_parts) {
@@ -19986,15 +21390,24 @@ int main(int argc, char** argv) {
         };
         // ---- --batch: the slots of the batch windows
         uint64_t next_high_epoch=0;
+        // HW_INVARIANT: DFlash2 owns kRows device rows, including its anchor.
+#if defined(HARO_HAVE_DFLASH2)
+        constexpr int slotDraft692=haro::core::Dflash2Drafter::kDrafts;
+#else
+        constexpr int slotDraft692=haro::kernels::kVerifyNarrowT;
+#endif
         struct BSlot {
+            long long windows692=0, spare692=0, verified692=0, accepted692=0, full692=0;
+            int max692=0, maxfull692=0;
+
             uint64_t high_epoch=0;
             bool active = false, stop = false;
             int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
-            std::array<int32_t, haro::kernels::kVerifyNarrowT> draft{}; ///< the slot's next MTP proposal
+            std::array<int32_t, slotDraft692> draft{}; ///< the slot's next MTP proposal
             bool draft_ready = false;
-            int drafted6 = 7;  // Valid head outputs. A draining sweep can widen before the next draft.
+            int drafted6 = 0;  // Set only by a producer of valid head rows.
             bool df2_stale = false;        ///< skipped taps during saturation; skip stale DFlash2 until next request
-            std::array<float, haro::kernels::kVerifyNarrowT> dprob{};   ///< DFlash2 slot drafts: the selector's probability of each draft
+            std::array<float, slotDraft692> dprob{};   ///< DFlash2 slot drafts: the selector's probability of each draft
             int n_drafts = 1;              ///< HARO_PIPED_MTP: how many of `draft` its next window checks
             // HARO_PIPED_LOOKUP: the lookup's proposal at position lk_at (asked once a position: lk_n tokens behind a
             // match of lk_m), and the drafts its window in flight carries (w_n of them; w_lk: the lookup's, else the
@@ -20059,7 +21472,47 @@ int main(int argc, char** argv) {
             if (o.draft_conf > 0.0) return o.draft_conf;
             return (o.batch >= 2) ? 0.0 : 0.35;
         }();
-        const int df2_cap = [] { const char* e = std::getenv("HARO_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(0, std::atoi(e)) : 99; }();
+        // Resolve the user policy once. A positive CLI value wins over the env.
+        int requested692=o.batch_df2_max_x;
+        if (!requested692) {
+            const char* e=canonical727 ? nullptr : std::getenv("HARO_BATCH_DF2_MAXX");
+            requested692=slotDraft692;
+            if (e && *e) {
+                requested692=0;
+                for (;*e;++e) {
+                    const int digit=*e-'0';
+                    if (digit<0 || digit>9 || requested692>(INT32_MAX-digit)/10) {
+                        std::fprintf(stderr,"invalid HARO_BATCH_DF2_MAXX\n"); return 2;
+                    }
+                    requested692=10*requested692+digit;
+                }
+            }
+        }
+        int physical692=std::min<int>({slotDraft692,std::max(0,o.spec-1),std::max(0,int(ver.max_t())-1)});
+#if defined(HARO_HAVE_DFLASH2)
+        if (batch_df2) {
+            if (slot_df2.size()!=bs.size()) return 1;
+            for (const auto& d:slot_df2) {
+                if (!d) return 1;
+                physical692=std::min(physical692,d->proposal_rows());
+            }
+        }
+#endif
+        const int df2_cap=std::min(requested692,physical692);
+        if (canonical727 || o.trace692 || (batch_df2 && o.batch_df2_max_x>physical692))
+            std::fprintf(stderr,"RI692_READY slots=%d compiled=%d verifier=%d tile=%d df2=%d requested=%d buffer=%d resolved=%d\n",
+                int(bs.size()),int(haro::kernels::kVerifyMaxT),int(ver.max_t()),int(tile692),
+                int(batch_df2),requested692,physical692,df2_cap);
+        // Slot-indexed scratch is sized once from the admitted sessions. Row
+        // scratch remains window-sized. Clear every dispatch including cancelled slots.
+        std::vector<int> act_ids(bs.size()),df2_extra(bs.size()),df2_capb(bs.size()),
+            slot_pld_offered(bs.size()),slot_spare_want(bs.size()),available692(bs.size());
+        std::vector<uint8_t> slot_gets_spare(bs.size());
+        auto wanted692=[&](int available,int adaptive,const BSlot& sl) {
+            const int64_t remain=std::max<int64_t>(0,haro::core::slot_cap(sl.max_new,sl.hold)-sl.produced-1);
+            const int64_t context=std::max<int64_t>(0,int64_t(o.max_context)-sl.p-2);
+            return int(std::min<int64_t>({available,df2_cap,std::max(0,adaptive),remain,context}));
+        };
         const bool batch_df2_defer = !df6 && [] { const char* e = std::getenv("HARO_BATCH_DF2_DEFER"); return !(e != nullptr && e[0] == '0'); }();
         // Haro: Lock-Free CPU Cross-Stream Shared Suffix Pool (HARO_CROSS_STREAM_PLD=1, default OFF, <=4 MiB CPU RAM, 0 B VRAM)
         const bool haro_pld_on = !df6 && !ri548_high && !wave510.active() && !stage_a && haro::spec::CrossStreamPldPool::enabled_env();
@@ -20702,6 +22155,7 @@ int main(int argc, char** argv) {
         };
 #endif
         unsigned sweep6=0;
+        size_t next_slot=0;
         auto batch_step = [&]() -> bool {
 #if defined(HARO_MIH5_CUDA)
             if(ri548_high) return high_step();
@@ -20711,8 +22165,8 @@ int main(int argc, char** argv) {
             int32_t tok[haro::kernels::kVerifyMaxT] = {}, outb[haro::kernels::kVerifyMaxT] = {};
             int64_t pos[haro::kernels::kVerifyMaxT] = {};
             int first[haro::kernels::kVerifyMaxT] = {}, active[haro::kernels::kVerifyMaxT] = {};
-            static size_t next_slot = 0;
-            // Each MTP slot uses two rows; rotate slots when more than four are active.
+            /* next_slot is owned by this serve loop, not a process static. */
+            // Round-robin cursor for tiled AR and multi-row draft leases.
             int A = 0;
             static const bool haro_batch_wide_df2 = [] {
                 const char* e = std::getenv("HARO_BATCH_WIDE_DF2");
@@ -20730,40 +22184,84 @@ int main(int argc, char** argv) {
             // or 16 when HARO_BATCH_WIDE_DF2_T32=0, or 8 when HARO_BATCH_WIDE_DF2=0.
             const int wide_cap = haro_batch_wide_df2_t32 ? (int) haro::kernels::kVerifyMaxT
                                                          : std::min(16, (int) haro::kernels::kVerifyMaxT);
-            const int win_cap = (batch_mtp && !(batch_df2 && haro_batch_wide_df2))
+            // HW_INVARIANT: all per-row arrays, the compiled graph and the loaded
+            // verifier must cover S. Slot IDs are never reduced modulo this value.
+            const int budget692 = (batch_mtp && !(batch_df2 && haro_batch_wide_df2))
                                     ? (int) haro::kernels::kVerifyNarrowT
                                     : wide_cap;
+            const int win_cap=std::min<int>(budget692,ver.max_t());
+            if (win_cap<1 || (batch_mtp && !batch_df2 && win_cap<2)) {
+                err="RI692 verifier cannot hold the requested row unit"; return false;
+            }
             int nrow[haro::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
             // DFlash2 slots: the rows beyond one a slot are SPARE; they carry the slots' drafts, shared evenly in slot order (so the layout of a window
             // depends on which slots are active, not on the drafts: the captured batch graphs are reused).  More slots than rows: no drafts, the slots
             // take turns as in the plain windows.  A draft row a slot has no room for (its last tokens, the context's end) is not asked for.
-            int df2_extra[256] = {};
-            int df2_capb[256] = {};   // (HARO_BATCH_COPY_ENGRAM): a slot's draft rows before the confidence trim (its room)
-            int slot_pld_offered[256] = {};
+            for (auto* v : {&df2_extra,&df2_capb,&slot_pld_offered,&available692})
+                std::fill(v->begin(),v->end(),0);
             int nact_batch = 0;
+            // opt-in adaptive K*(C) state & actual Splat-KV page-residency check (zero change when OFF).
+            static bool ri501_boot_logged = false;
+            static int64_t ri501_adaptive_steps = 0;
+            static int64_t ri501_ar_fallbacks = 0;
+            static int64_t ri501_k_sum = 0;
+            auto ri501_is_vram_resident = [&]() -> bool {
+#if defined(HARO_GPU_METAL)
+                return true;
+#else
+                for (size_t sk = 0; sk < bslot_ss.size(); ++sk) {
+                    for (size_t b = 0; b < bs.size() && b < bslot_ss[sk].size(); ++b) {
+                        if (!bs[b].active || !bslot_ss[sk][b]) continue;
+                        const auto& sss = *bslot_ss[sk][b];
+                        if (sss.qsa_alloc > 0 && sss.qsa_states != nullptr) {
+                            const auto& sp = sss.qsa_states[sss.qsa_ord0].splat;
+                            if (!sp.enabled) continue;
+                            if (sp.pr_host_pinned != nullptr) return false;
+                            if (sp.pr_pages_vram != nullptr) continue;
+                            if (sp.cfg.page_router_host) return false;
+                        }
+                    }
+                }
+                return true;
+#endif
+            };
+            int ri501_k_cur = df2_cap;
+            bool ri501_active = false;
             if (batch_df2) {
-                int act_ids[256] = {}, nact = 0;
-                for (size_t b = 0; b < bs.size() && nact < (int) (sizeof act_ids / sizeof act_ids[0]); ++b)
-                    if (bs[b].active) act_ids[nact++] = (int) b;
+                int nact=0;
+                for (size_t b=0;b<bs.size();++b) if (bs[b].active) act_ids[nact++]=int(b);
                 nact_batch = nact;
+                if (o.adaptive_k_of_c && nact > 0) {
+                    if (!ri501_boot_logged) {
+                        ri501_boot_logged = true;
+                        std::fprintf(stderr, "haro ri501_adaptive_k: enabled=1 base_cap=%d\n", df2_cap);
+                    }
+                    int ri501_max_ctx = 0;
+                    for (int k = 0; k < nact; ++k) {
+                        const int pb = (int) bs[(size_t) act_ids[k]].p;
+                        if (pb > ri501_max_ctx) ri501_max_ctx = pb;
+                    }
+                    const bool ri501_vram_res = ri501_is_vram_resident();
+                    ri501_k_cur = haro_ri501_adaptive_k_of_c(nact, ri501_max_ctx, ri501_vram_res, df2_cap);
+                    ri501_active = true;
+                    ++ri501_adaptive_steps;
+                    ri501_k_sum += (int64_t) ri501_k_cur;
+                    if (ri501_k_cur == 0) ++ri501_ar_fallbacks;
+                }
                 const int spare = std::max(0, win_cap - nact);
-                constexpr int max_pld_rows = 7;
-                const int max_df2_per_slot = std::min(max_pld_rows, std::max(1, o.spec - 1));
-                // Haro fair lockstep: for high-concurrency novel serving (nact >= 24 without cross-stream PLD),
-                // avoid asymmetric partial drafting (which creates a 2x tail split and graph churn); run all slots
-                // in 100% lockstep with ~0.8 ms emit. Below 24 (e.g. C=1..16, Daily C=12) or with PLD ON, use full spare!
-                const bool lockstep_nodraft = (!df6 && !haro_pld_on && nact >= 24);
+                constexpr int max_pld_rows = slotDraft692;
                 for (int k = 0; k < nact && nact > 0; ++k) {
                     const int b = act_ids[k];
                     BSlot& q = bs[(size_t) b];
-                    int want = lockstep_nodraft ? 0 : (spare / nact + (k < spare % nact ? 1 : 0));
-                    want = std::min(df6?haro::w3::width(nact)-1:want, max_df2_per_slot);
-                    want = std::min<int>(want, (int) std::max<int64_t>(0, haro::core::slot_cap(q.max_new, q.hold) - q.produced - 1));
-                    want = std::min<int>(want, (int) std::max<int64_t>(0, (int64_t) o.max_context - q.p - 2));
-                    if(df6 && want && !df2_cap){err="RI549 DFlash2 draft cap disabled";return false;}
-                    want = std::min(want, df2_cap);
-                    if (df6 && q.draft_ready) want = haro::w3::valid_drafts(nact, want, q.drafted6);
-                    if (b < (int) (sizeof df2_capb / sizeof df2_capb[0])) df2_capb[b] = want;
+                    available692[b]=df6 ? haro::w3::width(nact)-1 : spare/nact+int(k<spare%nact);
+                    if(df6 && available692[b] && !df2_cap){err="RI549 DFlash2 draft cap disabled";return false;}
+                    int want=wanted692(available692[b],ri501_active?ri501_k_cur:df2_cap,q);
+                    // A prior fused head may have produced fewer valid drafts before
+                    // a peer retired. Never verify padded zeros or a stale ring.
+                    if (q.df2_stale) want=0;
+                    if (q.draft_ready) want=df6 ? haro::w3::valid_drafts(nact,want,q.drafted6)
+                                                : std::min(want,q.drafted6);
+                    df2_capb[b]=want;
                     // Haro: Lock-Free CPU Cross-Stream Shared Suffix Pool probe (keeps fixed layout if HARO_BATCH_FIXED_LAYOUT=1)
                     static const bool haro_batch_fixed_layout = [] {
                         const char* e = std::getenv("HARO_BATCH_FIXED_LAYOUT");
@@ -20773,11 +22271,7 @@ int main(int argc, char** argv) {
                         const char* e = std::getenv("HARO_BATCH_FIXED_LAYOUT_MIN_ACT");
                         return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 2;
                     }();
-                    // Haro: Under W32 fixed layout at C=4, cap per-slot fixed drafts at 4 (5 rows/slot = 20 rows)
-                    // instead of wasting 12 rejected tail draft rows (T=32 compute for ~16 accepted tokens).
-                    if (!df6 && haro_batch_fixed_layout && nact >= haro_batch_fixed_min_act && win_cap > 16 && want > 4) {
-                        want = 4;
-                    }
+                    // Fixed layout affects confidence trimming only, never resolved capacity.
                     if (haro_pld_on && want > 0 && q.ids.size() >= 3) {
                         const size_t nids = q.ids.size();
                         const int32_t tail4[4] = {q.ids[nids - 3], q.ids[nids - 2], q.ids[nids - 1], q.x};
@@ -20790,8 +22284,10 @@ int main(int argc, char** argv) {
                                 q.dprob[(size_t) j] = 1.0f;
                             }
                             q.draft_ready = true;
+                            q.drafted6=mp;
+                            df2_capb[b]=std::min(df2_capb[b],mp);
                             slot_pld_offered[b] = mp;
-                            if (!haro_batch_fixed_layout) want = mp;
+                            want=std::min(want,mp); // only PLD rows actually produced
                         }
                     }
                     // Haro v13-r7e: keep fixed per-slot spare width for nact >= haro_batch_fixed_min_act (default 2)
@@ -20802,7 +22298,7 @@ int main(int argc, char** argv) {
                         while (keep_n < want && (chain *= (double) q.dprob[(size_t) keep_n]) >= df2_conf) ++keep_n;
                         want = keep_n;
                     }
-                    if (b < (int) (sizeof df2_extra / sizeof df2_extra[0])) df2_extra[b] = want;
+                    df2_extra[b]=want;
                 }
 #if defined(HARO_HAVE_DFLASH2)
                 // A slot that sat out earlier rounds (no spare rows: its drafter did no work, the committed rows' taps wait on the host) gets its ring brought
@@ -20810,7 +22306,7 @@ int main(int argc, char** argv) {
                 for (int k = 0; k < nact; ++k) {
                     const int b = act_ids[k];
                     BSlot& q = bs[(size_t) b];
-                    if (b >= (int) (sizeof df2_extra / sizeof df2_extra[0]) || df2_extra[b] == 0 || q.draft_ready) continue;
+                    if (df2_extra[b] == 0 || q.draft_ready) continue;
                     haro::core::Dflash2Drafter& d = *slot_df2[(size_t) b];
                     int32_t dd[haro::core::Dflash2Drafter::kDrafts];
                     float pp[haro::core::Dflash2Drafter::kDrafts];
@@ -20834,7 +22330,7 @@ int main(int argc, char** argv) {
                     }
                     d.clear_deferred();
                     for (int j = 0; j < haro::core::Dflash2Drafter::kDrafts && j < (int) q.draft.size(); ++j) { q.draft[(size_t) j] = dd[j]; q.dprob[(size_t) j] = pp[j]; }
-                    if (df6) q.drafted6 = haro::core::Dflash2Drafter::kDrafts;
+                    q.drafted6 = d.proposal_rows();
                     q.draft_ready = true;
                 }
 #endif
@@ -20843,7 +22339,7 @@ int main(int argc, char** argv) {
             // switch's comment above): the drafter's drafts after the confidence trim are the base spine, the slot's untrimmed room
             // (df2_capb) bounds the result.  Only slots whose drafter is in step (draft_ready) take part.
             if (haro_batch_ce > 0 && batch_df2 && nact_batch > 0 && nact_batch < 4) {
-                for (size_t b = 0; b < bs.size() && b < sizeof df2_extra / sizeof df2_extra[0]; ++b) {
+                for (size_t b = 0; b < bs.size(); ++b) {
                     bce_on[b] = 0;
                     BSlot& q = bs[b];
                     if (!q.active || q.stop || !q.draft_ready || df2_capb[b] <= 0) continue;
@@ -20859,7 +22355,10 @@ int main(int argc, char** argv) {
                                                           q.ids.data(), q.ids.size());
                         bce_len[b] = q.ids.size();
                     }
-                    const int have = std::min(df2_extra[b], 7);
+                    // HW_INVARIANT: the auxiliary CE tree has eight nodes. Bypass
+                    // this optional augmenter rather than clipping wider linear drafts.
+                    if (df2_extra[b]>7) continue;
+                    const int have = df2_extra[b];
                     haro::vxdf::VxdfTreeSpec base{};
                     base.n_nodes = 1;
                     base.spine_len = 1;
@@ -20885,7 +22384,7 @@ int main(int argc, char** argv) {
                     }
                     const int cap_rows = std::min(8, 1 + std::min(df2_capb[b], 7));
                     ce->tree_max = cap_rows;
-                    const int n_vx = std::min<int>(7, (int) q.draft.size());
+                    const int n_vx = std::min<int>(7, q.drafted6);
                     haro::vxdf::VxdfTreeSpec t = haro::vxdf::augment_vxdf_tree_with_copy_engram(
                         *ce, base, q.ids.data(), q.ids.size(), q.x, q.draft.data(), q.dprob.data(), n_vx, (int32_t) q.p);
                     ++bce_win;
@@ -20920,7 +22419,8 @@ int main(int argc, char** argv) {
                 for(int q=0;q<df2_extra[b];++q)if(sl.draft[q]==248046 || sl.draft[q]==248044)df2_extra[b]=q+1;
             }
             const size_t start_slot = (!df6 && batch_df2 && nact_batch <= win_cap) ? 0u : next_slot;
-            if (r85_rt.cfg.haro_pinball && !bs.empty()) {
+            // Round-robin serial queue must not lose high IDs to Pinball's bit mask.
+            if (!tile692 && r85_rt.cfg.haro_pinball && !bs.empty()) {
                 bool pb_active[haro::kernels::r85::PinballScheduler::kMaxSlots]{};
                 int64_t pb_pos[haro::kernels::r85::PinballScheduler::kMaxSlots]{};
                 int pb_order[haro::kernels::r85::PinballScheduler::kMaxSlots]{};
@@ -20935,7 +22435,7 @@ int main(int argc, char** argv) {
                     r85_rt.cfg.haro_pinball_age, pb_order, &pb_amask, &pb_fmask, &pb_smask);
                 for (int oi = 0; oi < pb_cnt; ++oi) {
                     const int b = pb_order[oi];
-                    const int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0) : batch_mtp ? 1 : 0;
+                    const int extra = batch_df2 ? df2_extra[b] : batch_mtp ? 1 : 0;
                     if (S + 1 + extra > win_cap) break;
                     BSlot& q = bs[(size_t) b];
                     if (batch_mtp && !q.draft_ready && !batch_df2) {
@@ -20963,7 +22463,7 @@ int main(int argc, char** argv) {
                     if(df6 && A>=take6)break;
                     const int b = (int) ((start_slot + offset) % bs.size());
                     if (!bs[(size_t) b].active) continue;
-                    const int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0) : batch_mtp ? 1 : 0;
+                    const int extra = batch_df2 ? df2_extra[b] : batch_mtp ? 1 : 0;
                     if (S + 1 + extra > win_cap) break;
                     BSlot& q = bs[(size_t) b];
                     if (batch_mtp && !q.draft_ready && !batch_df2) {
@@ -20985,7 +22485,9 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (batch_mtp && A > 0) {
+            // Each dispatch advances past the last served physical slot, including
+            // plain AR. A hole or a retiring slot never reindexes the other sessions.
+            if ((batch_mtp || tile692) && A>0) {
                 next_slot = (!df6 && batch_df2 && nact_batch <= win_cap) ? 0u : (((size_t) active[A - 1] + 1) % bs.size());
                 if(df6 && ++sweep6>=unsigned(haro::w3::windows(nact_batch))) {
                     // Rotate only at a sweep boundary, never between its two windows.
@@ -20997,6 +22499,24 @@ int main(int argc, char** argv) {
                 }
             }
             if (S == 0) return true;
+            if (tile692) {
+                int cursor=0;
+                for (int a=0;a<A;++a) {
+                    const int b=active[a];
+                    if (b<0 || size_t(b)>=bs.size() || !bs[b].active || first[a]!=cursor ||
+                        nrow[a]<1 || nrow[a]>S-cursor ||
+                        std::find(active,active+a,b)!=active+a) {
+                        err="RI692 duplicate or invalid slot lease"; return false;
+                    }
+                    for (int j=0;j<nrow[a];++j,++cursor) {
+                        if (rows[cursor]!=b || pos[cursor]!=bs[b].p+j ||
+                            tok[cursor]!=(j?bs[b].draft[j-1]:bs[b].x)) {
+                            err="RI692 row owner or position mismatch"; return false;
+                        }
+                    }
+                }
+                if (cursor!=S || S>win_cap) { err="RI692 incomplete row tile";return false; }
+            }
             // Haro: Detect verified 64-tok-aligned shared prefix across active slots in this batch window
             // for Cross-Request CoW Batched QSA Attention (HARO_COW_SHARED_PREFIX_ATTN=1, default ON).
             static const bool haro_cow_prefix_on = [] {
@@ -21299,7 +22819,7 @@ int main(int argc, char** argv) {
                     (void) vortex4_rt.step_verify(
                         acc_m, b_cnt, b_cnt, h_mn, tok + first[a], nrow[a], (int) g.n_expert_used,
                         (!o.greedy && o.temperature > 0.0f),
-                        bs[(size_t) b].dprob.data(), bs[(size_t) b].dprob.size(), main_stream);
+                        bs[(size_t) b].dprob.data(), size_t(b_cnt), main_stream);
                 }
                 if (haro_pld_on) {
                     if (slot_pld_offered[b] > 0) haro_pld.note_result(b, slot_pld_offered[b], keep[b] - 1);
@@ -21330,6 +22850,21 @@ int main(int argc, char** argv) {
                                  (long long) bce_win, (long long) bce_ext, (long long) bce_rows_add, (long long) bce_noted,
                                  (long long) bce_acc, (long long) bce_rows, (long long) bce_copy_acc, (long long) bce_eng_acc);
             }
+            if (canonical727 || o.trace692) {
+                const bool full692=std::all_of(bs.begin(),bs.end(),[](const BSlot& b){return b.active;});
+                for (int a=0;a<A;++a) {
+                    auto& state=bs[active[a]];
+                    ++state.windows692;
+                    state.spare692+=available692[active[a]];
+                    state.verified692+=nrow[a]-1;
+                    state.accepted692+=keep[active[a]]-1;
+                    state.max692=std::max(state.max692,nrow[a]-1);
+                    if (full692) {
+                        ++state.full692;
+                        state.maxfull692=std::max(state.maxfull692,nrow[a]-1);
+                    }
+                }
+            }
             std::vector<int> df2_launched;   // batch DFlash2: slots whose draft graph is queued
 #if defined(HARO_HAVE_DFLASH2)
             struct PendingDf2Slot { int b = -1; int first = 0; int kp = 1; int64_t pos0 = 0; int32_t anchor = 0; };
@@ -21337,13 +22872,13 @@ int main(int argc, char** argv) {
             const bool try_batched_df2 = batch_df2 && (!df6 || A<=24) && haro_batch_df2_fused && stages.empty();
             if (try_batched_df2) pending_df2.reserve((size_t) A);
             bool any_deferred_taps = false;
-            bool slot_gets_spare[256] = {};
-            int slot_spare_want[256] = {};
-            const bool lockstep_next = (!haro_pld_on && nact_batch >= 24);
+            std::fill(slot_gets_spare.begin(),slot_gets_spare.end(),0);
+            std::fill(slot_spare_want.begin(),slot_spare_want.end(),0);
+            const bool lockstep_next = nact_batch>=win_cap;
             if (batch_df2 && batch_df2_defer && !lockstep_next) {
                 const int sp_tot = std::max(0, win_cap - nact_batch);
                 int act_k = 0;
-                for (size_t b = 0; b < bs.size() && b < 256; ++b) {
+                for (size_t b = 0; b < bs.size(); ++b) {
                     if (!bs[b].active) continue;
                     int w = (sp_tot > 0 && nact_batch > 0) ? (sp_tot / nact_batch + (act_k < sp_tot % nact_batch ? 1 : 0)) : 0;
                     if (w > 0) {
@@ -21398,6 +22933,9 @@ int main(int argc, char** argv) {
                                     : sl.p + 2 > o.max_context ? "length" : nullptr;
                     if (fin != nullptr) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
+                        if (canonical727 || o.trace692) std::fprintf(stderr,
+                            "RI692_SLOT id=%d windows=%lld full=%lld spare=%lld verified=%lld accepted=%lld peak=%d peak_full=%d rows=%d\n",
+                            b,sl.windows692,sl.full692,sl.spare692,sl.verified692,sl.accepted692,sl.max692,sl.maxfull692,win_cap);
                         std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, haro::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                         publish_routed_counts();
                         haro::kernels::haro_splat_kv_coda_report();
@@ -21467,8 +23005,17 @@ int main(int argc, char** argv) {
                     haro::core::Dflash2Drafter& d = *slot_df2[(size_t) b];
                     const int kp = keep[b];
                     d.note_rows(tok + first[t], kp, pos[first[t]]);
-                    const int max_df2_batch_slots = (win_cap > 32) ? 16 : ((win_cap > 16) ? 16 : 8);
-                    const bool want_draft_now = !sl.df2_stale && (!batch_df2_defer || (nact_batch < win_cap && (b < 256 && slot_gets_spare[b]) && (nact_batch <= max_df2_batch_slots || slot_gets_spare[b])));
+                    const int ri501_next_k = o.adaptive_k_of_c
+                        ? [&]() -> int {
+                              int live_n = 0, max_c = 0;
+                              for (const BSlot& qs : bs) {
+                                  if (qs.active) { ++live_n; if ((int) qs.p > max_c) max_c = (int) qs.p; }
+                              }
+                              return live_n > 0 ? haro_ri501_adaptive_k_of_c(live_n, max_c, ri501_is_vram_resident(), df2_cap) : 0;
+                          }()
+                        : df2_cap;
+                    const bool want_draft_now=ri501_next_k>0 && !sl.df2_stale &&
+                        (!batch_df2_defer || slot_gets_spare[b]);
                     // Haro: if the shared cross-stream suffix pool ALREADY has a live lossless match for
                     // this slot's next anchor, skip DFlash2 completely and defer taps asynchronously!
                     bool pld_covers_next = false;
@@ -21503,8 +23050,11 @@ int main(int argc, char** argv) {
                             const char* e = std::getenv("HARO_DF2_SKIP_DEFER_SATURATED");
                             return !(e != nullptr && e[0] == '0');
                         }();
-                        const bool skip_defer_now = haro_df2_skip_defer_sat && !pld_covers_next &&
-                            (nact_batch >= win_cap || lockstep_next || (nact_batch > 16 && !(b < 256 && slot_gets_spare[b])));
+                        // HW_INVARIANT: defer_rows retains the last kRing2048 taps.
+                        // A tiled slot can regain room as soon as a peer retires.
+                        const bool skip_defer_now = !tile692 &&
+                            ((o.adaptive_k_of_c && ri501_next_k==0) ||
+                             (haro_df2_skip_defer_sat && !pld_covers_next && lockstep_next));
                         if (!skip_defer_now && !sl.df2_stale) {
                             // no spare row (or PLD already covers next step): defer each committed row safely across kRing2048 wrap
                             for (int r = 0; r < kp; ++r) {
@@ -21555,26 +23105,34 @@ int main(int argc, char** argv) {
                 for (const BSlot& qs : bs) if (qs.active) ++live_total;
                 const int spare_next = std::max(0, win_cap - live_total);
                 const int n_p = (int) pending_df2.size();
-                // Compute how many drafts each slot can actually consume next window (keeps sum <= 32 -> 1-pass INT8 TC draft head!)
+                int ri501_batch_next_k = df2_cap;
+                if (o.adaptive_k_of_c && live_total > 0) {
+                    int max_c_next = 0;
+                    for (const BSlot& qs : bs) if (qs.active && (int) qs.p > max_c_next) max_c_next = (int) qs.p;
+                    ri501_batch_next_k = haro_ri501_adaptive_k_of_c(live_total, max_c_next, ri501_is_vram_resident(), df2_cap);
+                }
+                int ordinal692=0;
+                for (size_t b=0;b<bs.size();++b) if (bs[b].active) {
+                    slot_spare_want[b]=spare_next/live_total+int(ordinal692++<spare_next%live_total);
+                }
+                // HW_INVARIANT: MultiBatch has 24 slots, 8 rows per head, 48
+                // output drafts and 192 context rows. Wider heads run individually.
                 std::vector<haro::core::Dflash2Drafter::BatchSlotItem> bitems;
                 int total_head_want = 0;
                 int total_ctx_want = 0;
-                bool can_batch = (n_p >= 2 && n_p <= 24);
+                bool can_batch = (n_p >= 2 && n_p <= 24) && (!o.adaptive_k_of_c || ri501_batch_next_k > 0);
                 if (can_batch) {
                     bitems.resize((size_t) n_p);
                     for (int i = 0; i < n_p; ++i) {
                         const PendingDf2Slot& ps = pending_df2[(size_t) i];
-                        int want_n = (ps.b >= 0 && ps.b < 64 && slot_spare_want[ps.b] > 0)
-                            ? slot_spare_want[ps.b]
-                            : std::max(1, spare_next / std::max(1, live_total) + (i < (spare_next % std::max(1, live_total)) ? 1 : 0));
-                        want_n = std::min(want_n, std::min(7, std::max(1, o.spec - 1)));
-                        if (df6) want_n = haro::w3::width(std::max(1, live_total)) - 1;
-                        want_n = std::min(want_n, df2_cap);
+                        const int available=df6 ? haro::w3::width(std::max(1,live_total))-1 : slot_spare_want.at(ps.b);
+                        const int want_n=wanted692(available,ri501_batch_next_k,bs.at(ps.b));
+                        if (want_n<1 || want_n>7 || ps.kp>8) can_batch=false;
                         total_head_want += want_n;
                         total_ctx_want += ps.kp;
                         auto& d = *slot_df2[(size_t) ps.b];
                         BSlot& sl = bs[(size_t) ps.b];
-                        if (df6) sl.drafted6 = want_n;
+                        sl.drafted6 = want_n;
                         sl.draft.fill(0);
                         sl.dprob.fill(0.0f);
                         bitems[(size_t) i] = {&d, d.landing(), ps.kp, want_n, ps.pos0, ps.anchor, sl.draft.data(), sl.dprob.data()};
@@ -21652,7 +23210,7 @@ int main(int argc, char** argv) {
                     return false;
                 }
                 for (int j = 0; j < haro::core::Dflash2Drafter::kDrafts && j < (int) sl.draft.size(); ++j) { sl.draft[(size_t) j] = dd[j]; sl.dprob[(size_t) j] = pp[j]; }
-                if (df6) sl.drafted6 = haro::core::Dflash2Drafter::kDrafts;
+                sl.drafted6 = slot_df2[b]->proposal_rows();
                 sl.draft_ready = true;
             }
 #endif
@@ -21795,6 +23353,10 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "haro batch: MTP proposals accepted %lld of %lld (%.1f%%)\n",
                                  (long long) bt_accepted, (long long) bt_offered,
                                  bt_offered > 0 ? 100.0 * (double) bt_accepted / (double) bt_offered : 0.0);
+                if (o.adaptive_k_of_c && ri501_adaptive_steps > 0)
+                    std::fprintf(stderr, "haro ri501_adaptive_k: steps=%lld ar_fallbacks=%lld mean_k=%.2f\n",
+                                 (long long) ri501_adaptive_steps, (long long) ri501_ar_fallbacks,
+                                 (double) ri501_k_sum / (double) ri501_adaptive_steps);
                 bt_run = bt_commit = bt_emit = bt_adapt_wait = 0;
                 bt_windows = bt_rows = bt_tokens = bt_accepted = bt_offered = bt_adapt_rounds = bt_adapt_swaps = 0;
             }
@@ -21850,8 +23412,8 @@ int main(int argc, char** argv) {
                                            (slot_read_ahead ? ", a window ahead through a group that stands idle "
                                                               "(HARO_SLOT_READ_AHEAD)" : "")).c_str() : "",
                          (long long) slot_read_max);
-        if (!ri548_high && GS > haro::kernels::kVerifyMaxT && !batch_mtp) {   // (slots_in_windows keeps it so: a group's window is
-            // PGroup's rows, and the serial windows reach only the first kVerifyMaxT slots)
+        // HW_INVARIANT: PGroup is indexed by row, serial batches by physical slot ID.
+        if (!ri548_high && GS > haro::kernels::kVerifyMaxT && !batch_mtp && (piped || !tile692)) {
             std::fprintf(stderr, "haro generate: --batch %d in %d group%s: more than %d rows per window\n",
                          o.batch, std::max(o.batch_groups, 1), o.batch_groups > 1 ? "s" : "",
                          (int) haro::kernels::kVerifyMaxT);
@@ -24763,6 +26325,8 @@ int main(int argc, char** argv) {
             const bool geni = genm || (bgen_rewritten ? bgen_img : (line.rfind("GENI ", 0) == 0));
             const bool is_gen = bgen_rewritten || geni || line.rfind("GEN ", 0) == 0;
             if (is_gen) {
+                haro::kernels::mih::ri690_report(true);
+                if (haro::v095::ri708().active()) haro::v095::ri708_trace()={};
                 vv_clear_res();
                 refresh_file_tier();
                 if (dc_learning || dc_calib) {   // the request's arrival, before its prompt is read: a pause since the last one ended starts a new busy run
@@ -27007,11 +28571,28 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+                ri698::Choice pick698;
+                if (pf698.cfg.on) {
+                    // Charge against the allocation held by this session. It
+                    // has already been subtracted from cudaMemGetInfo.
+                    if (b0<=a0 || !co_set.empty() || piped || sp.chunk()<=0 ||
+                        uint64_t(sp.chunk())!=pf698.capacity) {
+                        e="RI698 inconsistent or co-read layout"; return false;
+                    }
+                    const auto exact=[&](uint64_t t) {
+                        return haro::prefill::Prefill::bytes_needed_owned(g,ss,int64_t(t),false);
+                    };
+                    pick698=pf698.choose_prefill_chunk(pf698.allocated,2048*sizeof(float),0,
+                                                       b0-a0,pf698.capacity,exact);
+                    pf698.report("segment",b0-a0,pick698);
+                    if (!pick698.t) { e="RI698 defer: no certified segment"; return false; }
+                }
                 const bool planned = plan.chunk > 0;
                 const bool plan_single = planned && plan.single;
                 if (b0 - a0 > req_chunk_len) {
                     req_chunk_len = b0 - a0;
-                    req_chunk = planned ? std::min(plan.chunk, b0 - a0) : std::min(sp.chunk(), b0 - a0);
+                    req_chunk = pick698.t ? int64_t(pick698.t) :
+                                planned ? std::min(plan.chunk,b0-a0) : std::min(sp.chunk(),b0-a0);
                 }
                 seg_plan = plan;   // the checkpoints taken inside it keep it; cleared when the segment is done
                 struct SegPlanScope {
@@ -27097,6 +28678,65 @@ int main(int argc, char** argv) {
                     }
                     return run_ok;
                 };
+                if (pick698.t) {
+                    const int64_t width=int64_t(pick698.t);
+                    if (pf698.streams<2) {
+                        sp.force_chunk(width,b0-a0<=width,false);
+                        return run(a0,b0);
+                    }
+                    // A pause certificate covers ONE uninterrupted piece.
+                    // Force one chunk, then require real commits on EACH
+                    // continuing slot, even at segment/request boundaries.
+                    std::vector<int64_t> before(bs.size());
+                    auto elapsed=[](Clock::time_point t) -> uint64_t {
+                        return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-t).count());
+                    };
+                    for (int64_t q=a0;q<b0;) {
+                        const int64_t r=q+(std::min)(b0-q,width);
+                        bool busy=false;
+                        for (size_t i=0;i<bs.size();++i) {
+                            if (bs[i].active && bs[i].rd_on) { e="RI698 uncertified parallel read"; return false; }
+                            before[i]=bs[i].active?bs[i].produced:-1;
+                            busy|=bs[i].active;
+                        }
+                        const auto since=Clock::now();
+                        sp.set_prompt_end(b0);
+                        sp.force_chunk(r-q,true,false);
+                        const bool ok=run(q,r);
+                        sp.set_prompt_end(-1);
+                        if (!ok) return false;
+                        q=r;
+                        if (!busy) continue;
+                        if (cudaStreamSynchronize(main_stream)!=cudaSuccess) { e="RI698 sync failed"; return false; }
+                        const auto td=Clock::now();
+                        const auto stall=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(td-since).count());
+                        if (stall>pick698.upper) {
+                            e="RI698 pause bound exceeded"; batch_fatal=true; return false;
+                        }
+                        auto owed=[&]() {
+                            for (size_t i=0;i<bs.size();++i) {
+                                if (before[i]<0 || !bs[i].active) continue;
+                                if (bs[i].produced<before[i] ||
+                                    uint64_t(bs[i].produced-before[i])<pf698.cfg.commits) return true;
+                            }
+                            return false;
+                        };
+                        in_prompt_read=true;
+                        while (owed()) {
+                            if (elapsed(td)>pf698.cfg.decode || !batch_step()) {
+                                in_prompt_read=false; batch_fatal=true; e="RI698 decode budget failed"; return false;
+                            }
+                        }
+                        in_prompt_read=false;
+                        const auto spent=elapsed(td);
+                        if (spent>pf698.cfg.decode) { batch_fatal=true; e="RI698 decode deadline exceeded"; return false; }
+                        ++il_parts;
+                        il_ms+=double(spent)/1.e6;
+                        std::fprintf(stderr,"RI698_CYCLE pause_ns=%llu decode_ns=%llu commits_min=%llu\n",
+                            (unsigned long long)stall,(unsigned long long)spent,(unsigned long long)pf698.cfg.commits);
+                    }
+                    return true;
+                }
                 // HARO_BATCH_CONCURRENT_READ=1 (opt-in, one GPU, --batch with --no-prefill-borrow): the prompt is read on a
                 // thread of its own while this thread keeps the slots' batch windows going, so the decoding slots do not
                 // stop for an admission.  The prompt writes the main session, the windows the slots' sessions; the prompt
@@ -27843,7 +29483,7 @@ int main(int argc, char** argv) {
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
                 err.clear();
-                const bool win = windows_ok(at, to);
+                const bool win = !pf698.cfg.on && windows_ok(at, to);
                 if (win && !refill(err)) {
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                     return 1;
@@ -28974,12 +30614,96 @@ int main(int argc, char** argv) {
             int64_t vx_ce_prev_prop = 0, vx_ce_prev_acc = 0;
             double vx_dt_run_le8 = 0.0, vx_dt_run_gt8 = 0.0;
             int64_t vx_n_win_le8 = 0, vx_n_win_gt8 = 0;
+            const bool observe738=shadow_tier748 && arch727==89 && !strict748 && !o.adaptive.on &&
+                cert727.total==10240 && mih_rt.kv()==uint32_t(wire748) && o.serve && o.batch<=1 &&
+                use_df2 && req_df2 && df2.is_vxdf() && req_sp.greedy && !wide96 && !vx_neural_t16 &&
+                !vx_ce.copy_ptr_on && !vx_ce.engram_on && !wave510.active() && !stage_a &&
+                vx_tree_mode==haro::vxdf::TreeMode::ModeTOpt && !phase727.di728 && !phase727.qkvz728 &&
+                !phase727.upmix742 && !phase727.tail734 && !phase727.tail_split && !phase727.pair_on() &&
+                !alt748 && !phase727.v42_control && !requested727.kv5_copy_m64 &&
+                !std::getenv("HARO_VXDF_TRIM_BASE") && !std::getenv("HARO_VXDF_TRIM_SLOPE") &&
+                !std::getenv("HARO_VXDF_CONF_FLOOR") && default_k727==24576;
+            // Width 1..8 is the domain of this diagnostic, never a decoding cap.
+            struct Width738 {
+                int64_t rounds=0, offers=0, commits=0, spine=0, captures=0, declines=0, p_rows=0;
+                double ms=0, scaled_ms=0;
+            };
+            Width738 bins738[9][9]{};
+            // opt-in 1M splat-copy drafting state (strictly per-request isolated; 0 B extra VRAM when off)
+            int64_t ri560_prompt_len = 0;
+            int32_t ri560_core_buf[36] = {};
+            int32_t ri560_owner = 0;
+            uint64_t ri560_page_gen = 0ull;
+            bool ri560_core_valid = false;
+            bool ri560_from_copy = false;
+            int64_t ri560_attempts = 0, ri560_hits = 0, ri560_dup_reject = 0, ri560_stale_reject = 0;
+            double ri560_total_us = 0.0;
             // a long suffix match: the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp skip_draft_for_lookup)
             auto defer_df2 = [&](int a_) -> bool {
                 if (o.suffix_draft <= 0 || df2_skip_min <= 0 || !req_df2) return false;
                 const int ks = sfx.propose(S_look - 1, sbuf.data());
                 if (!haro::spec::skip_draft_for_lookup(true, df2_skip_min, ks, sfx.last_match())) return false;
                 df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
+                return true;
+            };
+            auto try_ri560_copy_draft = [&](int a_, bool merged_, bool vv_persist_draft_, bool prelaunched_) -> bool {
+                ri560_from_copy = false;
+                if (!haro::kernels::haro_splat_ri560_copy_draft_enabled() || !req_df2 || merged_ || vv_persist_draft_) return false;
+                if (!ri560_core_valid || S_mtp < 8 || consumed.size() < 11u || ri560_prompt_len < 64) return false;
+                const Clock::time_point tc0 = Clock::now();
+                ++ri560_attempts;
+                const int32_t nc = ri560_core_buf[0];
+                const int32_t h_own = ri560_core_buf[1];
+                const uint64_t h_gen = static_cast<uint64_t>(static_cast<uint32_t>(ri560_core_buf[2])) |
+                                       (static_cast<uint64_t>(static_cast<uint32_t>(ri560_core_buf[3])) << 32);
+                if (nc < 1 || nc > 32 || h_own != ri560_owner || h_gen != ri560_page_gen) {
+                    ++ri560_stale_reject;
+                    ri560_total_us += std::chrono::duration<double, std::micro>(Clock::now() - tc0).count();
+                    return false;
+                }
+                const size_t csz = consumed.size();
+                const int32_t* key = consumed.data() + (csz - 11u);
+                int32_t seen[32]; int n_seen = 0;
+                int hit_count = 0; int64_t hit_off = -1;
+                for (int pi = 0; pi < nc; ++pi) {
+                    const int32_t pg = ri560_core_buf[4 + pi];
+                    if (pg < 0 || static_cast<int64_t>(pg + 1) * 64 > ri560_prompt_len) continue;
+                    bool dup_pg = false;
+                    for (int si = 0; si < n_seen; ++si) { if (seen[si] == pg) { dup_pg = true; break; } }
+                    if (dup_pg) continue;
+                    seen[n_seen++] = pg;
+                    const int64_t p0 = static_cast<int64_t>(pg) * 64;
+                    const int64_t p_end = p0 + 64 - 18;  // unique 11-token suffix + K_copy=7 inside same full prompt page
+                    for (int64_t off = p0; off <= p_end; ++off) {
+                        bool eq = true;
+                        for (int k = 0; k < 11; ++k) { if (consumed[static_cast<size_t>(off + k)] != key[k]) { eq = false; break; } }
+                        if (eq) { ++hit_count; hit_off = off; if (hit_count >= 2) break; }
+                    }
+                    if (hit_count >= 2) break;
+                }
+                if (hit_count != 1) {
+                    if (hit_count >= 2) ++ri560_dup_reject;
+                    ri560_total_us += std::chrono::duration<double, std::micro>(Clock::now() - tc0).count();
+                    return false;
+                }
+                if (prelaunched_) {
+                    int32_t dd_ign[haro::core::Dflash2Drafter::kDrafts];
+                    float pp_ign[haro::core::Dflash2Drafter::kDrafts];
+                    (void) df2.draft_finish(dd_ign, pp_ign, err);
+                }
+                if (!df2.context(ver.tap_dev(), a_ + 1, p, err)) {
+                    ri560_total_us += std::chrono::duration<double, std::micro>(Clock::now() - tc0).count();
+                    return false;
+                }
+                for (int k = 0; k < 7; ++k) {
+                    drafts[static_cast<size_t>(k)] = consumed[static_cast<size_t>(hit_off + 11 + k)];
+                    dprob[static_cast<size_t>(k)] = 1.0f;
+                }
+                vxdf_branches_valid = false;
+                vxdf_topk_valid = false;
+                ri560_from_copy = true;
+                ++ri560_hits;
+                ri560_total_us += std::chrono::duration<double, std::micro>(Clock::now() - tc0).count();
                 return true;
             };
             // the next round's drafts from the committed rows' taps (DFlash2), as the CLI loop does
@@ -29031,6 +30755,15 @@ int main(int argc, char** argv) {
                 haro_pld.reset_slot_cooldown(63);
             }
 #if defined(HARO_HAVE_DFLASH2)
+            if (haro::kernels::haro_splat_ri560_copy_draft_enabled()) {
+                ri560_prompt_len = static_cast<int64_t>(live.size());
+                ri560_core_valid = false;
+                ri560_from_copy = false;
+                ri560_owner = 0; ri560_page_gen = 0ull;
+                ri560_attempts = ri560_hits = ri560_dup_reject = ri560_stale_reject = 0;
+                ri560_total_us = 0.0;
+                for (int i = 0; i < 36; ++i) ri560_core_buf[i] = 0;
+            }
             if (vx_ce.copy_ptr_on || vx_ce.engram_on) {
                 vx_ce.reset(live.data(), live.size());
                 vx_ce_span_hold = 0;
@@ -29108,9 +30841,18 @@ int main(int argc, char** argv) {
                                        !merged && req_sp.greedy && hist_n == 0 && !req_lex.active() && !gated_proposal &&
                                        fol == nullptr && req_logprobs < 0 && !req_phase.active();
                 if (aimd_elig) {
-                    const int k_aimd = sfx.propose(aimd_cfg.max_lookup_t - 1, aimd_sbuf.data());
+                    int k_aimd = sfx.propose(aimd_cfg.max_lookup_t - 1, aimd_sbuf.data());
                     const int m_aimd = sfx.last_match();
-                    const bool aimd_self_match = (sfx.last_match_pos() >= aimd_prompt_hist_len);
+                    // copy starts at last_match_pos + 1; fence strictly against aimd_prompt_hist_len.
+                    const size_t aimd_copy_start = sfx.last_match_pos() + 1u;
+                    const bool aimd_self_match = (aimd_copy_start >= aimd_prompt_hist_len);
+                    if (aimd_self_match_max_t == 0 && k_aimd > 0) {
+                        if (aimd_self_match) {
+                            k_aimd = 0;
+                        } else {
+                            k_aimd = std::min<int>(k_aimd, (int) (aimd_prompt_hist_len - aimd_copy_start));
+                        }
+                    }
                     aimd_probed = true;
                     aimd_k_cached = k_aimd;
                     aimd_m_cached = m_aimd;
@@ -29779,7 +31521,7 @@ int main(int argc, char** argv) {
                     }
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                     // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
-                    // (: when Vortex-D + HARO_VXDF_COPY_PTR=1 is active, M2 CopyPtr owns context-copy inside the hybrid tree!)
+                    // (: when DFlash2 + HARO_VXDF_COPY_PTR=1 is active, M2 CopyPtr owns context-copy inside the hybrid tree!)
                     const bool vx_ce_owns_copy =
 #if defined(HARO_HAVE_DFLASH2)
                         (use_df2 && req_df2 && df2.is_vxdf() && vx_ce.copy_ptr_on);
@@ -29795,6 +31537,13 @@ int main(int argc, char** argv) {
                         } else {
                             k = sfx.propose(S_look - 1, sbuf.data());
                             sfx_match = sfx.last_match();
+                            // enforce identical prompt-only fence on narrow fallback when HARO_SUFFIX_SELF_MATCH_MAX_T=0.
+                            if (aimd_self_match_max_t == 0 && k > 0) {
+                                const size_t n_copy_start = sfx.last_match_pos() + 1u;
+                                k = (n_copy_start >= aimd_prompt_hist_len)
+                                    ? 0
+                                    : std::min<int>(k, (int) (aimd_prompt_hist_len - n_copy_start));
+                            }
                         }
                         if (df2_trace != nullptr) {
                             tr_k = std::min(k, 16);
@@ -30005,7 +31754,7 @@ int main(int argc, char** argv) {
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
                 if (p + T > o.max_context) break;
-                // r88 Pillar 3 (RI-362): Real shared-tape SplitMix64 ZE/MZE draft sampling + exact top-16 q_buf packing for T > 0
+                // r88 Pillar 3: Real shared-tape SplitMix64 ZE/MZE draft sampling + exact top-16 q_buf packing for T > 0
                 bool v4_ze_q_ready = false;
                 int v4_ze_nq = 0;
 #if defined(HARO_HAVE_DFLASH2)
@@ -30217,6 +31966,10 @@ int main(int argc, char** argv) {
                 bool vx_tree_active = false;
                 bool vx_tree_built = false;
                 haro::vxdf::VxdfTreeSpec vx_tree{};
+#if defined(HARO_HAVE_DFLASH2)
+                haro::vxdf::ToptDecision738 observation738{};
+                uint64_t graphs738=0;
+#endif
                 // Independent of any external drafter, including in a build
                 // without its runtime flag. The target alone decides the path.
                 bool self_window=false;
@@ -30402,12 +32155,16 @@ int main(int argc, char** argv) {
                         const int vx_spine_lim = (vortex4_rt.cfg.entropy_b_enabled != 0 && v4_b_sel_ready && !vx_ce_bypass_bh)
                             ? std::max<int>(1, std::min<int>(7, std::min<int>(S_mtp - 1, (int) v4_b_sel)))
                             : std::min<int>(7, S_mtp - 1);
+                        const haro::vxdf::ToptPrice738 prices738{wire748,&observation738};
+                        const bool price738=observe738 && !ri560_from_copy && !v4_b_sel_ready && max_n_vx<=8 && df2.vxdf_shortlist_n()==24576;
+                        if (price738) graphs738=haro::core::Verifier::graphs_made();
                         vx_tree = haro::vxdf::build_vxdf_tree(vx_tree_mode, (int32_t) x, vx_spine_lim,
                                                               drafts.data(), dprob.data(),
                                                               vxdf_tok2, vxdf_prob2, vxdf_ent,
-                                                              df2.vxdf_gamma_branch(), df2.vxdf_ent_blend(), max_n_vx);
+                                                              df2.vxdf_gamma_branch(), df2.vxdf_ent_blend(), max_n_vx,
+                                                              price738 ? &prices738 : nullptr);
                     }
-                    if (!wide96 && (vx_ce.copy_ptr_on || vx_ce.engram_on)) {
+                    if (!wide96 && !ri560_from_copy && (vx_ce.copy_ptr_on || vx_ce.engram_on)) {
                         const int max_n_ce = std::min<int>(vx_tree_max, tree_cap(int(WS)));
                         vx_ce.tree_max = std::min<int>(max_n_ce,int(WS));
                         vx_tree = haro::vxdf::augment_vxdf_tree_with_copy_engram(
@@ -30797,12 +32554,21 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 const int flight11=ver.solo_tile();
+#if defined(HARO_HAVE_DFLASH2)
+                if (haro::kernels::haro_splat_ri560_copy_draft_enabled() &&
+                    ri560_prompt_len >= 64 && S_mtp >= 8 &&
+                    ss.qsa_states && ss.qsa_alloc > 0) {
+                    ri560_core_valid = haro::kernels::haro_splat_ri560_copy_core_ids_d2h(
+                        ss.qsa_states[ss.qsa_primary()].splat, ri560_core_buf, &ri560_owner, &ri560_page_gen, ver.stream());
+                }
+#endif
                 const auto fork11=vx_tree_active ? ver.fork_stats() : haro::tree::ForkStats{};
                 if (aflipped) apply_pending(true);   // 0.1.43: every layer's copies were waited for in the window; the bookkeeping now
                 // Diagnostics (as in generate): HARO_DUMP_FIRST_LOGITS=<path> writes the logits of each request's first
                 // window to <path>.<n>, so the prompt paths (a peer card's share, a split) can be compared by KL
                 if (first_window) {
-                    static const char* fl = std::getenv("HARO_DUMP_FIRST_LOGITS");
+                    static const char* env_fl = std::getenv("HARO_DUMP_FIRST_LOGITS");
+                    const char* fl=o.mih_imma_logits.empty()?env_fl:o.mih_imma_logits.c_str();
                     static int fl_n = 0;
                     if (fl != nullptr) {
                         std::vector<float> row((size_t) ver.vocab());
@@ -31191,6 +32957,10 @@ int main(int argc, char** argv) {
                 const bool vv_persist_draft = vv_pp_on && draft_on && !eos && ((req_df2 && use_df2) || (!req_df2 && use_mtp)) && produced_n >= cap_now();
                 bool drafted = true;
 #if defined(HARO_HAVE_DFLASH2)
+                if (req_df2 && draft_on && !eos && (produced_n < cap_now() || vv_persist_draft) &&
+                    try_ri560_copy_draft(a, merged, vv_persist_draft, df2_prelaunched)) {
+                    drafted = true;
+                } else
                 if (df2_prelaunched) {
                     int32_t dd[haro::core::Dflash2Drafter::kDrafts];
                     float pp[haro::core::Dflash2Drafter::kDrafts];
@@ -31236,7 +33006,7 @@ int main(int argc, char** argv) {
 #endif
                 {
                     drafted = !draft_on || eos || (produced_n >= cap_now() && !vv_persist_draft) ||
-                              (req_df2 ? ((!merged && !vv_persist_draft && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
+                              (req_df2 ? (try_ri560_copy_draft(a, merged, vv_persist_draft, false) || (!merged && !vv_persist_draft && defer_df2(a)) || draft_df2(a)) : mtp.draft_long(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p,
                                                                         nullptr, gated_proposal ? &generation : nullptr));
                 }
                 {
@@ -31268,6 +33038,14 @@ int main(int argc, char** argv) {
                     ++dec_windows; dec_T += merged ? 1 : (forest_committed ? forest_rows : T);   // a merged window's prompt rows are not decode rows
 #if defined(HARO_HAVE_DFLASH2)
                     if (!merged) {
+                        if (observation738.budget && timed_round && !forest_committed) {
+                            auto& cell=bins738[observation738.budget][observation738.p_budget];
+                            ++cell.rounds; cell.offers+=T-1; cell.commits+=a+1;
+                            cell.spine+=observation738.spine; cell.p_rows+=observation738.p_rows;
+                            cell.declines+=(!vx_tree_built || T!=observation738.rows);
+                            cell.captures+=haro::core::Verifier::graphs_made()-graphs738;
+                            cell.ms+=msd(round0,tw3); cell.scaled_ms+=observation738.scaled_ms;
+                        }
                         if (wide96 && cfg96.adaptive)
                             stats96.budget.observe(a,vx_accepted_leaf>=0 ? vx_spine_keep-1 : a,msd(tw0,tw3));
                         if (T <= 8) { vx_dt_run_le8 += step_run_ms; ++vx_n_win_le8; }
@@ -31424,6 +33202,17 @@ if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) policy.obse
             if (stage_a) self_request.stats.report(self_cfg,use_df2,use_mtp,req_df2,draft_on);
 #if defined(HARO_HAVE_DFLASH2)
             stats96.report();
+            if (observe738) for (int c=1;c<=8;++c) for (int alt=1;alt<=8;++alt) {
+                const auto& cell=bins738[c][alt];
+                if (!cell.rounds) continue;
+                std::fprintf(stderr,"RI738_T_OPT shadow=1 kv=%d reused=%lld C=%d S=%d P=%d rounds=%lld "
+                    "verified_rows=%lld offers=%lld commits=%lld planned_spine=%lld P_rows=%lld "
+                    "captures=%lld plan_misses=%lld round_ms=%.6f S_est_ms=%.6f\n",
+                    wire748,(long long)resume,c,c,alt,(long long)cell.rounds,
+                    (long long)(cell.offers+cell.rounds),(long long)cell.offers,(long long)cell.commits,
+                    (long long)cell.spine,(long long)cell.p_rows,(long long)cell.captures,
+                    (long long)cell.declines,cell.ms,cell.scaled_ms);
+            }
             if (use_df2 && req_df2 && df2.is_vxdf() && vx_total_wins > 0) {
                 const char* mname = vx_tree_mode == haro::vxdf::TreeMode::ModeL ? "L"
                                   : vx_tree_mode == haro::vxdf::TreeMode::ModeT1 ? "T1" : "T_OPT";
@@ -31453,6 +33242,14 @@ if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) policy.obse
                              (long long) vx_ce.stats.copy_proposals, (long long) vx_ce.stats.copy_accepted,
                              (long long) vx_ce.stats.engram_proposals, (long long) vx_ce.stats.engram_accepted,
                              (long long) vx_ce.engram.muted_skips(), zf_share);
+            }
+#endif
+#if defined(HARO_HAVE_DFLASH2)
+            if (haro::kernels::haro_splat_ri560_copy_draft_enabled()) {
+                const double mean_us = ri560_attempts > 0 ? (ri560_total_us / static_cast<double>(ri560_attempts)) : 0.0;
+                std::fprintf(stderr, "[ri560_copy] attempts=%lld hits=%lld dup_reject=%lld stale_reject=%lld mean_us=%.2f budget_us=60.0\n",
+                             (long long) ri560_attempts, (long long) ri560_hits,
+                             (long long) ri560_dup_reject, (long long) ri560_stale_reject, mean_us);
             }
 #endif
             vv_g1.stop(produced_n, decode_ms);
@@ -31898,7 +33695,7 @@ if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) policy.obse
             }
             if (r85_rt.cfg.any_enabled() || mih_rt.any_partb_requested() || native_head.fp8_stats().enabled || o.vortex_t2_remask || o.vortex_tree2 || o.df2_fp8_24 || o.dense_fp8_24 || o.dense_fp8_24_qkv_only || o.dense_fp8_24_skip_layers > 0 || !o.native_bf16_dir.empty() || !o.ple_mmap_dir.empty() || o.trimodal_vad || o.kv_fp16_tail || o.moe_topp_skip) {
                 if (r85_rt.cfg.mih_dual_codec_hot_k > 0) {
-                    r85_rt.dual_codec.note_cache_totals(req_hits, std::max<int64_t>(0, req_look - req_hits));
+                    r85_rt.dual_codec.note_cache_totals(drive.d.cache_hits, drive.d.multi_misses);
                 }
                 const std::string pb_kv = mih_rt.format_partb_stats_kv() + " " + native_head.fp8_stats().format_stats_kv() + " " + format_vortex_t2_stats_kv();
                 r85_rt.emit_stats_stderr(pb_kv.c_str());
@@ -31907,6 +33704,8 @@ if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) policy.obse
                 vortex4_rt.emit_stats_stderr();
             }
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
+            haro::kernels::mih::ri690_report(false);
+            if (haro::v095::ri708().active()) haro::v095::ri708_trace().print();
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s chunk=%lld "
                         "experts_streamed=%lld\n",
                         (long long) produced_n,
@@ -31989,7 +33788,7 @@ if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) policy.obse
                             return 1;
                         }
                         for (int j = 0; j < haro::core::Dflash2Drafter::kDrafts && j < (int) sl.draft.size(); ++j) { sl.draft[(size_t) j] = dd[j]; sl.dprob[(size_t) j] = pp[j]; }
-                        if (df6) sl.drafted6 = haro::core::Dflash2Drafter::kDrafts;
+                        sl.drafted6 = d.proposal_rows();
                         sl.draft_ready = true;
                     } else
 #endif
@@ -32491,12 +34290,44 @@ if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) policy.obse
         if (!multi_gpu && !o.no_pool && !mih_rt.active()) prefill.set_cpu_pool(&pool);
         if (mih_rt.active()) prefill.set_mih_runtime(&mih_rt);
         if (lora_rt_ptr != nullptr) prefill.set_lora_router(lora_rt_ptr);
-        if (!prefill.init(wt, g, ss, mih_rt.active() ? nullptr : srcp, (!mih_rt.active() && o.expert_cache > 0) ? &xcache : nullptr,
-                          host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
-                          borrow_bytes)) {
-            std::fprintf(stderr, "haro generate: %s\n", err.c_str());
-            return 1;
+        prefill.set_hc_write_reuse(o.hc_write_reuse);
+        if (!stable727()) return 2;
+        uint64_t ceiling698=ri698::umax;
+        const bool own727=o.workspace692 && !borrow && !pf698.cfg.on && canonical727 &&
+                          stages.empty() && mih_rt.active();
+        if (own727) {
+            o.prefill_chunk=fixed727(o.prefill_chunk,false,true);
+            if (!o.prefill_chunk) return 2;
+            if (lite727) o.logical692=o.prefill_chunk;
         }
+        for (;;) {
+            if (pf698.cfg.on) {
+                if (borrow || n_batched<=0) return 2;
+                o.prefill_chunk=choose698(n_batched,ceiling698,"generate");
+                if (!o.prefill_chunk) return 2;
+            }
+            if (o.prefill_chunk<=0 || o.prefill_chunk>tmax727) return 2;
+            if (prefill.init(wt,g,ss,mih_rt.active()?nullptr:srcp,
+                             (!mih_rt.active() && o.expert_cache>0)?&xcache:nullptr,
+                             host_res.empty()?nullptr:host_res.data(),o.prefill_chunk,main_cs,err,borrow,borrow_bytes))
+            {
+                if (margin727("generate")) break;
+                err="tar29 prompt buffers do not fit the VRAM margin";
+            }
+            if ((!own727 && !pf698.cfg.on) || pf698.cfg.manual || err.find("do not fit")==std::string::npos || o.prefill_chunk<=1) {
+                std::fprintf(stderr,"haro generate: %s\n",err.c_str()); return 1;
+            }
+            ceiling698=uint64_t(o.prefill_chunk-1);
+            prefill.reset();
+            (void)cudaGetLastError();
+            err.clear();
+            if (mih_rt.active()) prefill.set_mih_runtime(&mih_rt);
+            if (own727) o.prefill_chunk/=2;
+            prefill.set_hc_write_reuse(o.hc_write_reuse);
+            if (lora_rt_ptr) prefill.set_lora_router(lora_rt_ptr);
+        }
+        if (own727) prefill.ri692_logical(o.logical692);
+        if (pf698.cfg.on) prefill.force_chunk(o.prefill_chunk,n_batched<=o.prefill_chunk,false);
         uma_refuse_chunk_if_full(o.prefill_chunk, borrow != nullptr, xcache.gib());
         mem_mark("the prompt path's buffers");
         if (std::getenv("HARO_TRACE") != nullptr) {   // what the buffers of this chunk take, and (Windows) the commit left

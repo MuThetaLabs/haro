@@ -473,7 +473,58 @@ kernel void kernel_mul_mm_id_mih1_grouped_f32(
 //    - nr1 >= 5 MMA path (2x 32-row halves, all 4 SIMDs active)
 //    - Optional fused RES2-LM additive residual when FC_mih1_has_res2 && rslot >= 0
 // =============================================================================
-template <typename S, int TAG>
+// One workgroup owns one expert tile. Keep the original storage
+// precision, scale clamp, group order, dot order and simd_sum tree.
+template <typename S, int Rows>
+inline void ri739_verify_tile(
+        constant ggml_metal_kargs_mul_mm_id & args,
+        device const char * src1, device const int32_t * ids,
+        device const uint8_t * codes, device const half * scales,
+        device const half2 * lut, device char * dst, threadgroup S * x,
+        int r0, int blocks, ushort lane, ushort simd) {
+    for (int tb = int(simd); tb < Rows * blocks; tb += 4) {
+        const int j = tb / blocks, g = tb % blocks;
+        const int id = ids[j], rank = id % args.ne20, token = id / args.ne20;
+        const int k = 128*g + 4*int(lane);
+        device const float * row = (device const float *)(src1 +
+            uint64_t(token)*args.nb12 + uint64_t(rank % args.ne11)*args.nb11);
+        const float4 z = mih1_rht128_x4(*(device const float4 *)(row+k), lane);
+        const int offset = j*args.ne00 + k;
+        x[offset] = S(z.x); x[offset+1] = S(z.y); x[offset+2] = S(z.z); x[offset+3] = S(z.w);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // HW_INVARIANT: four 32-lane simdgroups, complete 64-output tiles only.
+    for (int r = r0 + 2*int(simd); r < r0+64; r += 8) {
+        float a[Rows] = {}, b[Rows] = {};
+        for (int g = 0; g < blocks; ++g) {
+            const int u = r*blocks+g, v = u+blocks;
+            half2 a0, a1, b0, b1;
+            mih1_decode_quad(codes + 32*u, lut, lane, a0, a1);
+            mih1_decode_quad(codes + 32*v, lut, lane, b0, b1);
+            const float4 wa = tqt_clamped_scale_f32_m(scales[u])*float4(float(a0.x),float(a0.y),float(a1.x),float(a1.y));
+            const float4 wb = tqt_clamped_scale_f32_m(scales[v])*float4(float(b0.x),float(b0.y),float(b1.x),float(b1.y));
+            #pragma unroll
+            for (int j = 0; j < Rows; ++j) {
+                const int p = j*args.ne00 + 128*g + 4*int(lane);
+                const float4 xx = float4(float(x[p]),float(x[p+1]),float(x[p+2]),float(x[p+3]));
+                a[j] += dot(wa, xx);
+                b[j] += dot(wb, xx);
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < Rows; ++j) {
+            const float y0 = simd_sum(a[j]), y1 = simd_sum(b[j]);
+            if (lane == 0) {
+                const int id = ids[j];
+                device float * out = (device float *)dst + uint64_t(args.ne0) *
+                    (uint64_t(id % args.ne20) + uint64_t(id / args.ne20)*args.ne1);
+                out[r] = y0; out[r+1] = y1;
+            }
+        }
+    }
+}
+
+template <typename S, int TAG, bool Verify4 = false>
 kernel void kernel_mul_mm_id_mih1_base_impl(
         constant ggml_metal_kargs_mul_mm_id & args,
         device const char    * src0,
@@ -523,6 +574,22 @@ kernel void kernel_mul_mm_id_mih1_base_impl(
             res2_qs = res2_data + uint64_t(rslot) * r2_stride;
             res2_sc = (device const half *)(res2_qs + uint64_t(args.ne0) * uint64_t(n_blk) * 32ull);
         }
+    }
+
+    // Uniform branch per tile. Duplicate router IDs can give nr1 > 4.
+    // Those keep the original full MM path, as do all unsupported shapes.
+    if (Verify4 && !FC_mih1_has_res2 && nr0 == 64 && nr1 > 0 && nr1 <= 4 && args.ne00 <= 2048) {
+        switch (nr1) {
+            case 1: ri739_verify_tile<S, 1>(args, src1, ids_i32+idb, qs_base, s_base, lut_kv4,
+                dst, (threadgroup S *)shmem, r0, n_blk, tiisg, sgitg); break;
+            case 2: ri739_verify_tile<S, 2>(args, src1, ids_i32+idb, qs_base, s_base, lut_kv4,
+                dst, (threadgroup S *)shmem, r0, n_blk, tiisg, sgitg); break;
+            case 3: ri739_verify_tile<S, 3>(args, src1, ids_i32+idb, qs_base, s_base, lut_kv4,
+                dst, (threadgroup S *)shmem, r0, n_blk, tiisg, sgitg); break;
+            case 4: ri739_verify_tile<S, 4>(args, src1, ids_i32+idb, qs_base, s_base, lut_kv4,
+                dst, (threadgroup S *)shmem, r0, n_blk, tiisg, sgitg); break;
+        }
+        return;
     }
 
     // Fast multi-token GEMV path for 1..4 tokens (<=16 KiB S[4][K] SRAM — bfloat-safe!)
@@ -823,4 +890,9 @@ template [[host_name("kernel_mul_mm_id_mih1_base_f32")]]           kernel mul_mm
 template [[host_name("kernel_mul_mm_id_mih1_base_f32_prec_f32")]]  kernel mul_mm_id_mih1_t kernel_mul_mm_id_mih1_base_impl<half, 1>;
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_mul_mm_id_mih1_base_f32_prec_bf16")]] kernel mul_mm_id_mih1_t kernel_mul_mm_id_mih1_base_impl<bfloat, 2>;
+#endif
+template [[host_name("kernel_mul_mm_id_mih1_base_f32_verify4")]]           kernel mul_mm_id_mih1_t kernel_mul_mm_id_mih1_base_impl<half, 0, true>;
+template [[host_name("kernel_mul_mm_id_mih1_base_f32_prec_f32_verify4")]]  kernel mul_mm_id_mih1_t kernel_mul_mm_id_mih1_base_impl<half, 1, true>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_mul_mm_id_mih1_base_f32_prec_bf16_verify4")]] kernel mul_mm_id_mih1_t kernel_mul_mm_id_mih1_base_impl<bfloat, 2, true>;
 #endif

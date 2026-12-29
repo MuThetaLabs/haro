@@ -45,7 +45,7 @@ __host__ __device__ constexpr bool default_scaleshift_for_arch(int sm_arch) noex
 
 template <int KV>
 struct TqtRate {
-    static_assert(KV == 4 || KV == 5 || KV == 6, "Mih-MMA v2 TQT-c2 supports kv=4, 5, or 6");
+    static_assert(KV>0 && KV+10<=32, "HW_INVARIANT: TQT state and step must fit one funnel word");
     static constexpr int L = 10 + KV;
     static constexpr int words_per_block = 2 * KV;
     static constexpr int bytes_per_block = 8 * KV;

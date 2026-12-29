@@ -766,7 +766,7 @@ static void run_scale(int64_t L, const std::vector<int>& topk_list, std::vector<
         const double avg_a = sum_a / iters;
         const double tot_qsa_dma = avg_r + avg_gd + avg_a;
         const double pcie_gbps = ((double) ((uint64_t) kLayers * xfer_1l_bytes) / 1e9) / (avg_d / 1e3);
-        // Projected Qwen4-35B-A3B MIH1 Base + Vortex-D v0.6 (trunk=10.1 ms, avg_tau=3.5 -> 3.5 tok / (10.1 + qsa_dma_ms))
+        // Projected Qwen4-35B-A3B MIH1 Base + DFlash2 v0.6 (trunk=10.1 ms, avg_tau=3.5 -> 3.5 tok / (10.1 + qsa_dma_ms))
         const double proj_toks = 3.5 * 1000.0 / (10.1 + tot_qsa_dma);
 
         std::printf("  Top-%4d (%5.2f%%) | Needles=%d/3 (cos=%.5f) | PCIe=%7.2f MB vs %8.1f MB (%6.1fx) | DMA=%5.2f GB/s | "

@@ -317,7 +317,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
     }
 
     if (splat_buf) {
-        mb[ggml_backend_buffer_get_type(splat_buf.get())] += ggml_backend_buffer_get_size(splat_buf.get());
+        const auto buft = ggml_backend_buffer_get_type(splat_buf.get());
+        const size_t bytes = ggml_backend_buffer_get_size(splat_buf.get());
+        // In a no-alloc quote the sidecar has a zero-byte dummy, but its tensors have real strides.
+        mb[buft] += !bytes && splat_ctx && ggml_ri739_option("RI739_AUTO")
+                ? ggml_backend_alloc_ctx_tensors_from_buft_size(splat_ctx.get(), buft) : bytes;
     }
 
     return mb;
@@ -495,22 +499,33 @@ void llama_memory_hybrid_idx::splat_kv_init(bool no_alloc, bool offload, uint32_
 #ifdef GGML_USE_METAL
     splat_cfg = haro_splat_kv_get_config();
     auto * attn = get_mem_attn();
+    auto refuse_shrunk = [&]() {
+        if ((!no_alloc || ggml_ri739_option("RI739_AUTO")) && splat_cfg.enabled && (!attn || attn->get_size() < logical_kv_size))
+            throw std::runtime_error("Splat layout rejected before use of compressed KV");
+    };
     if (!splat_cfg.enabled || !attn || attn->splat_is_v_trans() || !offload || attn->splat_n_layers() == 0) {
+        refuse_shrunk();
         return;
     }
     const uint32_t n_streams = attn->get_n_stream();
     if (n_streams == 0 || (attn->get_n_seq_max() > 1 && n_streams != attn->get_n_seq_max())) {
         // Requires per-stream isolation (non-unified) when n_seq_max > 1
+        refuse_shrunk();
         return;
     }
     ggml_tensor * k0 = attn->splat_layer_k(0);
     if (!k0 || !k0->buffer) {
+        refuse_shrunk();
         return;
     }
     splat_n_streams      = n_streams;
     splat_logical_ctx    = logical_kv_size;
     splat_phys_kv_size   = attn->get_size();
     splat_max_per_stream = haro_splat_kv_max_splats(splat_logical_ctx, splat_cfg);
+    // HW_INVARIANT: signed shader slot and physical-cell offsets.
+    if (splat_n_streams > INT32_MAX/splat_max_per_stream ||
+        uint64_t(splat_phys_kv_size)*splat_n_streams > INT32_MAX)
+        throw std::overflow_error("Splat stream geometry");
     splat_max_splats     = splat_max_per_stream * splat_n_streams;
     splat_cold_frontier.assign(splat_n_streams, 0u);
     splat_n_used.assign(splat_n_streams, 0u);
@@ -538,9 +553,18 @@ void llama_memory_hybrid_idx::splat_kv_init(bool no_alloc, bool offload, uint32_
     size_t bh_bytes_tot    = 0;
     for (size_t li = 0; li < n_qsa; ++li) {
         const uint32_t il = attn->splat_layer_il(li);
+        const auto * kl = attn->splat_layer_k(li);
+        const auto * vl = attn->splat_layer_v(li);
+        if (!kl || !vl || !kl->buffer || !vl->buffer ||
+            ggml_backend_buffer_get_type(kl->buffer) != ggml_backend_buffer_get_type(k0->buffer) ||
+            ggml_backend_buffer_get_type(vl->buffer) != ggml_backend_buffer_get_type(k0->buffer))
+            throw std::runtime_error("Splat needs resident K/V on one backend");
         const uint32_t n_head_kv = attn->splat_n_head_kv(il);
         const uint32_t d_gqa     = attn->splat_n_embd_k_gqa(il);
         const uint32_t d_head    = d_gqa / std::max<uint32_t>(1u, n_head_kv);
+        if (!n_head_kv || !d_head || d_gqa % n_head_kv || d_head % 64 ||
+            (bh_can_enable && (d_head != 256 || n_head_kv != attn->splat_n_head_kv(attn->splat_layer_il(0)))))
+            throw std::runtime_error("Splat layer layout mismatch");
         GGML_ASSERT(d_head % 64 == 0);
         const uint32_t row_bytes_head = splat_cfg.var_u2
             ? ((d_head / 64u) * (uint32_t) sizeof(haro_splat_var_u2_t))
@@ -562,6 +586,7 @@ void llama_memory_hybrid_idx::splat_kv_init(bool no_alloc, bool offload, uint32_
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(k0->buffer);
     if (no_alloc) {
         splat_buf.reset(ggml_backend_buft_alloc_buffer(buft, 0));
+        if (!splat_buf) throw std::runtime_error("RI753 Splat sidecar quote unavailable");
         return;
     }
 
@@ -569,6 +594,9 @@ void llama_memory_hybrid_idx::splat_kv_init(bool no_alloc, bool offload, uint32_
     if (!splat_buf) {
         throw std::runtime_error("haro_splat_kv: failed to allocate Metal Splat-KV sidecar buffer");
     }
+    fprintf(stderr, "RI739_SIDECAR bytes=%llu cells=%u splats=%u streams=%u\n",
+        (unsigned long long)ggml_backend_buffer_get_size(splat_buf.get()),
+        splat_phys_kv_size, splat_max_splats, splat_n_streams);
     ggml_backend_buffer_clear(splat_buf.get(), 0);
 
     if (bh_can_enable) {
@@ -673,7 +701,7 @@ bool llama_memory_hybrid_idx::splat_kv_needs_compress() const {
         const auto & cells = attn->splat_cells(s);
         const uint32_t used_end = cells.used_max_p1();
         const uint32_t start = std::max<uint32_t>(splat_cold_frontier[s], splat_cfg.sink_len);
-        if (used_end >= start + splat_cfg.chunk_size + splat_cfg.recent_len) {
+        if (used_end >= uint64_t(start) + splat_cfg.chunk_size + splat_cfg.recent_len) {
             return true;
         }
     }
@@ -691,17 +719,14 @@ void llama_memory_hybrid_idx::splat_kv_compress_chunk() {
             const uint32_t used_end = cells_attn.used_max_p1();
             const uint32_t start    = std::max<uint32_t>(splat_cold_frontier[s], splat_cfg.sink_len);
             const uint32_t chunk    = splat_cfg.chunk_size;
-            if (used_end < start + chunk + splat_cfg.recent_len) break;
+            if (used_end < uint64_t(start) + chunk + splat_cfg.recent_len) break;
 
             const auto t0 = std::chrono::steady_clock::now();
             uint32_t n_sal_est = 0, n_splat_est = 0;
             haro_splat_kv_chunk_counts(splat_cfg, n_sal_est, n_splat_est);
-            if (splat_n_used[s] + n_splat_est > splat_max_per_stream) {
-                fprintf(stderr, "haro_splat_kv WARN: stream %u splat pool full (%u/%u), skipping\n",
-                        s, splat_n_used[s], splat_max_per_stream);
-                fflush(stderr);
-                break;
-            }
+            if (splat_n_used[s] > splat_max_per_stream || n_splat_est > splat_max_per_stream - splat_n_used[s] ||
+                used_end > splat_phys_kv_size)
+                throw std::runtime_error("Splat reservation exhausted before compaction");
 
             // Identify the single seq_id owned by stream s and validate contiguous cells [start .. used_end)
             const llama_seq_id seq_id = (llama_seq_id) s;
@@ -716,7 +741,11 @@ void llama_memory_hybrid_idx::splat_kv_compress_chunk() {
                     orig_pos[c - start] = (int32_t) cells_attn.pos_get(c);
                 }
             }
-            if (!ok_contig) break;
+            if (!ok_contig) {
+                if (splat_phys_kv_size < splat_logical_ctx)
+                    throw std::runtime_error("Splat stream is not isolated and contiguous");
+                break;
+            }
 
             const size_t n_qsa = attn->splat_n_layers();
             const uint32_t span_cnt   = used_end - start;
@@ -842,6 +871,9 @@ void llama_memory_hybrid_idx::splat_kv_compress_chunk() {
 
             const auto plan = haro_splat_kv_plan_chunk(scores, orig_pos, splat_cfg);
             const uint32_t n_out = (uint32_t) plan.size();
+            if (n_out != n_sal_est + n_splat_est || n_out > chunk ||
+                size_t(n_splat_est) != size_t(std::count_if(plan.begin(), plan.end(), [](const auto & v){return v.is_splat;})))
+                throw std::runtime_error("Splat plan exceeds reservation");
             const uint32_t sid_stream_off = s * splat_max_per_stream;
             const uint32_t sid_base_local = splat_n_used[s];
             const uint32_t sid_base_global = sid_stream_off + sid_base_local;
@@ -1078,6 +1110,7 @@ void llama_memory_hybrid_idx::splat_kv_compress_chunk() {
                 }
             }
 
+            if (ggml_ri753_failed()) return;
             // Pass 4: Update splat_meta (host + MTL0) & compact cells for stream s
             const uint32_t new_end = start + n_out + recent_cnt;
             const size_t meta_base = (size_t) s * splat_phys_kv_size;
@@ -1095,6 +1128,7 @@ void llama_memory_hybrid_idx::splat_kv_compress_chunk() {
                                     (meta_base + start) * sizeof(haro_splat_meta_t),
                                     (size_t) (used_end - start) * sizeof(haro_splat_meta_t));
 
+            if (ggml_ri753_failed()) return;
             auto compact_cells = [&](llama_kv_cache * kv) {
                 auto & cells = kv->splat_cells_mut(s);
                 auto rec_cells = (recent_cnt > 0) ? cells.cp(start + chunk, recent_cnt) : llama_kv_cells{};
@@ -1117,8 +1151,13 @@ void llama_memory_hybrid_idx::splat_kv_compress_chunk() {
                 mem_idx_stale_set(seq_id, orig_pos[0]);
             }
 
+            if (ggml_ri753_failed()) return; // discard the context, do not publish the frontier
             splat_cold_frontier[s] = start + n_out;
             ++splat_chunks_done;
+            if (ggml_ri739_option("RI739_AUTO")) {
+                fprintf(stderr,"RI753_FRONTIER stream=%u chunk=%llu first=%d last=%d sealed=%u used=%u physical=%u\n",
+                    s,(unsigned long long)splat_chunks_done,orig_pos.front(),orig_pos.back(),splat_cold_frontier[s],new_end,splat_phys_kv_size);
+            }
             const auto us = (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
             const double ms = (double) us / 1000.0;
             splat_compress_ms_tot += ms;

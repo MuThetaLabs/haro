@@ -10,8 +10,10 @@
 #include "llama-context.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -333,6 +335,11 @@ llama_kv_cache::llama_kv_cache(
     {
         const size_t memory_size_k = size_k_bytes();
         const size_t memory_size_v = size_v_bytes();
+        if (ggml_ri739_option("RI739_AUTO"))
+            std::fprintf(stderr,"RI753_KV role=%s probe=%d sliding=%d W=%u cells=%u layers=%zu K=%s V=%s k_B=%zu v_B=%zu\n",
+                model.arch == LLM_ARCH_DFLASH ? "draft" : (is_indexer || (name_tag && std::strcmp(name_tag,"idx_") == 0)) ? "index" : "target",
+                int(no_alloc),int(swa_type != LLAMA_SWA_TYPE_NONE),n_swa,kv_size,layers.size(),
+                ggml_type_name(type_k),ggml_type_name(type_v),memory_size_k,memory_size_v);
 
         LLAMA_LOG_INFO("%s: size = %7.2f MiB (%6u cells, %3d layers, %2u/%u seqs), K (%s): %7.2f MiB, V (%s): %7.2f MiB\n", __func__,
                 (float)(memory_size_k + memory_size_v) / (1024.0f * 1024.0f), kv_size, (int) layers.size(), n_seq_max, n_stream,
@@ -445,10 +452,10 @@ void llama_kv_cache::init_seal(const char * name_tag) {
     if (other || layers.empty() || is_indexer || (name_tag && name_tag[0] != '\0')) {
         return;
     }
-    if (const char * env_splat = getenv("HARO_SPLAT_KV_ENABLE"); env_splat && atoi(env_splat) != 0) {
+    if (const char * env_splat = ggml_ri739_option("HARO_SPLAT_KV_ENABLE"); env_splat && atoi(env_splat) != 0) {
         return;
     }
-    const char * env_seal = getenv("HARO_KV_SEAL_MEAN");
+    const char * env_seal = ggml_ri739_option("HARO_KV_SEAL_MEAN");
     if (!env_seal || atoi(env_seal) == 0) {
         return;
     }
@@ -985,7 +992,17 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
     auto ret = ctxs_bufs.memory_breakdown();
-
+    // The SWA base still owns its host cell vectors even with zero tensor layers.
+    if (ggml_ri739_option("RI739_AUTO") && !other) {
+        const size_t rows = size_t(n_stream)*get_size();
+        constexpr size_t fixed = 2*sizeof(llama_pos) + sizeof(llama_kv_cell_ext) + sizeof(llama_kv_cells::seq_set_t);
+        // One active sequence, two ordered sets and one bitmap. Include allocator alignment per tree node.
+        constexpr size_t tree_slot = sizeof(void *)*4 + sizeof(uint64_t) + alignof(std::max_align_t);
+        const size_t charged = rows*(fixed+2*tree_slot) + (rows+63)/64*sizeof(uint64_t);
+        ret[ggml_backend_cpu_buffer_type()] += charged;
+        std::fprintf(stderr,"RI753_CELLS rows=%zu vectors_B=%zu live=%zu price_B=%zu\n",
+            rows,rows*fixed, size_t(v_cells.empty() ? 0 : v_cells.front().get_used()),charged);
+    }
     for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
         ret[buft] += size;
     }

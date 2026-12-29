@@ -31,6 +31,44 @@
 #include <thread> // for hardware_concurrency
 #include <vector>
 
+#include <cmath>
+#include <map>
+#include <cstring>
+#include <cstdlib>
+#include <cstdio>
+#include <climits>
+
+// CLI and env-backed options are parsed first. Publish once before loading
+// the model so allocator, graph builder and Metal share exactly one layout.
+struct ri739_plan {
+    std::map<std::string, std::string> value;
+    std::set<std::string> supplied;
+    void set(const char * k, const std::string & v) { value[k] = v; supplied.insert(k); }
+    void fallback(const char * k, const std::string & v) {
+        if (value.count(k)) return;
+        const char * external = std::getenv(k);
+        if (external) set(k, external);
+        else value[k] = v;
+    }
+    const char * read(const char * k) const {
+        auto p = value.find(k);
+        return p == value.end() ? std::getenv(k) : p->second.c_str();
+    }
+};
+static ri739_plan ri739_args, ri739_live;
+static bool ri739_switch(const std::string & s) {
+    if (s == "on" || s == "true" || s == "1") return true;
+    if (s == "off" || s == "false" || s == "0") return false;
+    throw std::invalid_argument("expected on or off");
+}
+
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+static bool g_m4_spec_draft_n_max_explicit = false;
+static bool g_m4_vxdf_loaded = false;
+static std::string g_m4_tier = "auto";
+#endif
+
 #define LLAMA_MAX_URL_LENGTH 2084 // Maximum URL Length in Chrome: 2083
 
 using json = common_json;
@@ -792,6 +830,12 @@ static void common_params_apply_system_config(common_params & params, llama_exam
 
 static bool common_params_parse_ex(int argc, char ** argv, common_params_context & ctx_arg) {
     common_params & params = ctx_arg.params;
+    ri739_args = {};
+#if defined(__APPLE__)
+    g_m4_spec_draft_n_max_explicit = false;
+    g_m4_vxdf_loaded = false;
+    g_m4_tier = "auto";
+#endif
 
     // setup log directly from params.verbosity: see tools/cli/cli.cpp
     common_log_set_verbosity_thold(params.verbosity);
@@ -995,6 +1039,113 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         params.default_template_kwargs["preserve_reasoning"] = "true";
     }
 
+#if defined(__APPLE__)
+    {
+        auto & plan = ri739_args;
+        auto & draft = params.speculative.draft;
+        const auto has = [&](const char * key) { return plan.supplied.count(key) != 0; };
+        const auto & path = draft.mparams.path;
+        const bool vx = g_m4_vxdf_loaded || (path.size() >= 5 && path.compare(path.size()-5,5,".vxdf") == 0);
+        uint64_t bytes = 0;
+        char brand[256] = {};
+        size_t n = sizeof(bytes), len = sizeof(brand);
+        const bool apple_auto = vx && g_m4_tier == "auto" &&
+            sysctlbyname("hw.memsize", &bytes, &n, nullptr, 0) == 0 && bytes && bytes <= (24ull << 30);
+        if (apple_auto) {
+            if (!g_m4_spec_draft_n_max_explicit && !std::getenv("LLAMA_ARG_SPEC_DRAFT_N_MAX")) draft.n_max = 3;
+            plan.fallback("HARO_MIH1_GROUPED_MIN_T","2");
+            plan.fallback("HARO_MIH1_MMA_MIN_T","4");
+            plan.fallback("HARO_MIH1_USE_LUT","0");
+        }
+        const char * overlay = plan.read("HARO_MIH1_PATH");
+        const bool m4 = apple_auto && bytes == (16ull << 30) &&
+            sysctlbyname("machdep.cpu.brand_string",brand,&len,nullptr,0) == 0 &&
+            std::strcmp(brand,"Apple M4") == 0;
+        // Projector placement is a charge at admission, not a text eligibility requirement.
+        const bool candidate = m4 && overlay && *overlay && params.n_parallel <= 1 &&
+            params.kv_unified_per_slot <= 0;
+        uint64_t h[17] = {};
+        bool lite = false;
+        if (candidate) {
+            std::ifstream in(overlay,std::ios::binary);
+            lite = in.read(reinterpret_cast<char *>(h), sizeof(h)) &&
+                std::memcmp(h,"MIH1",4) == 0 && h[11] == 3072 && h[12] == 8556380160ull && h[13] == 835584;
+        }
+        // HW_INVARIANT: the server pads context to 256. Unknown reservations retain the control policy.
+        const int64_t ctx = (int64_t(params.n_ctx) + 255) / 256 * 256;
+        const int req_b = params.n_batch, req_ub = params.n_ubatch, req_ud = draft.n_ubatch;
+        params.ri753_auto = false;
+        const auto projector = [&]() {
+            return params.mmproj.path.empty() ? "none" : params.mmproj_use_gpu ? "metal" : "cpu";
+        };
+        if (candidate && (std::memcmp(h,"MIH1",4) != 0 || !h[12]))
+            throw std::invalid_argument("M4 overlay header missing or invalid");
+        if (lite && (ctx <= 0 || ctx > INT32_MAX))
+            throw std::invalid_argument("M4 Lite needs a resolved signed Splat context");
+        if (lite && ctx > 0) {
+            if (params.n_parallel <= 0) params.n_parallel = 1;
+            params.ri753_auto = true;
+            // probe points, not ceilings. An explicit draft zero inherits target ub.
+            if (!has("batch")) params.n_batch = has("ubatch") ? std::max<int>(256, params.n_ubatch) : 256;
+            if (!has("ubatch")) params.n_ubatch = std::min<int>(256, params.n_batch);
+            if (!has("draft_ubatch") && draft.n_ubatch == 0) draft.n_ubatch = 128;
+            if (params.n_batch > params.n_ctx || draft.n_ubatch < 0 ||
+                    (has("draft_ubatch") && draft.n_ubatch > params.n_batch) ||
+                    draft.n_max < 0 || draft.n_max >= params.n_batch ||
+                    (draft.n_ubatch ? draft.n_ubatch : params.n_ubatch) <= draft.n_max) {
+                throw std::invalid_argument("M4 batch cannot hold draft noise block or exceeds context");
+            }
+            if (has("fit_target")) params.ri753_guard = params.fit_params_target.at(0);
+            const char * res = plan.read("HARO_MIH1_RES_BUDGET_MIB");
+            const char * json_path = plan.read("HARO_MIH1_RES_EXPERTS_JSON");
+            if ((res && std::atoi(res) > 0) || (json_path && *json_path))
+                throw std::invalid_argument("Cannot price an extra residual overlay in the Lite base quote");
+            if (!has("confidence")) draft.p_min = 0.35f;
+            if (!has("key")) params.cache_type_k = GGML_TYPE_Q8_0;
+            if (!has("value")) params.cache_type_v = GGML_TYPE_Q4_0;
+            if (!has("flash")) params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            if (!has("unified")) params.kv_unified = false;
+            if (params.n_batch < 1 || params.n_ubatch < 1 || params.n_ubatch > params.n_batch ||
+                    !(draft.p_min >= 0 && draft.p_min <= 1)) throw std::invalid_argument("invalid M4 batch or confidence");
+            plan.fallback("HARO_VXDF_SHORTLIST_K","24576");
+            plan.fallback("HARO_SPLAT_KV_ENABLE","1");
+            plan.fallback("HARO_SPLAT_KV_MODE","kv4");
+            if (plan.value["HARO_SPLAT_KV_ENABLE"] == "0") plan.value["HARO_SPLAT_KV_MODE"] = "off";
+            else {
+                if (params.kv_unified || params.no_kv_offload || params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED)
+                    throw std::invalid_argument("M4 Splat needs non-unified offloaded flash attention");
+                plan.value["HARO_KV_SEAL_MEAN"] = "0";
+            }
+            plan.fallback("HARO_SPLAT_KV_CHUNK","2048");
+            plan.fallback("HARO_SPLAT_KV_SINK","256");
+            plan.fallback("HARO_SPLAT_KV_RECENT","4096");
+            plan.fallback("HARO_SPLAT_BH_ENABLE","1");
+            plan.fallback("HARO_SPLAT_SPILL","1");
+            plan.fallback("HARO_SPLAT_KV_VAR_U2","1");
+            const int ratio = ctx <= 131072 ? 16 : ctx <= 262144 ? 48 : ctx <= 524288 ? 128 : 256;
+            const char * sal = ctx <= 65536 ? "0.25" : ctx <= 131072 ? "0.12" : ctx <= 262144 ? "0.10" : ctx <= 524288 ? "0.08" : "0.05";
+            const char * alias = std::getenv("HARO_SPLAT_KV_TIER_RATIO");
+            plan.fallback("HARO_SPLAT_KV_RATIO",alias ? std::string(alias) : std::to_string(ratio));
+            plan.fallback("HARO_SPLAT_KV_SAL_FRAC",sal);
+            plan.fallback("RI739_VERIFY4","1");
+            plan.value["RI739_AUTO"] = "1";
+            std::fprintf(stderr,"RI739_PLAN backend=Metal requested=%d ctx=%lld slots=%d b=%d ub=%d k=%d shortlist=%s p_min=%.8g verify4=%s ratio=%s sal=%s\n",
+                int(params.n_ctx),(long long)ctx,int(params.n_parallel),int(params.n_batch),int(params.n_ubatch),int(draft.n_max),
+                plan.read("HARO_VXDF_SHORTLIST_K"),double(draft.p_min),plan.read("RI739_VERIFY4"),
+                plan.read("HARO_SPLAT_KV_RATIO"),plan.read("HARO_SPLAT_KV_SAL_FRAC"));
+            for (const auto & k : plan.supplied) std::fprintf(stderr,"RI739_OVERRIDE explicit=%s\n",k.c_str());
+        }
+        std::fprintf(stderr, "RI753_PLAN tier=%s draft=%d mem_bytes=%llu m4=%d slots=%d overlay=%d lite=%d ctx=%lld reason=%s "
+            "req_b=%d req_ub=%d req_ud=%d b=%d ub=%d ud=%d projector=%s K=%s V=%s\n",
+            g_m4_tier.c_str(), int(vx), (unsigned long long)bytes, int(m4), int(params.n_parallel),
+            int(overlay && *overlay), int(lite), (long long)ctx, params.ri753_auto ? "paired" : "control",
+            req_b,req_ub,req_ud,int(params.n_batch),int(params.n_ubatch),int(draft.n_ubatch),projector(),
+            ggml_type_name(params.cache_type_k),ggml_type_name(params.cache_type_v));
+    }
+#endif
+
+    ri739_live = ri739_args;
+    ggml_ri739_install([](const char * key) { return ri739_live.read(key); });
     return true;
 }
 
@@ -1664,6 +1815,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-b", "--batch-size"}, "N",
         string_format("logical maximum batch size (default: %d)", params.n_batch),
         [](common_params & params, int value) {
+            ri739_args.supplied.insert("batch");
             params.n_batch = value;
         }
     ).set_env("LLAMA_ARG_BATCH"));
@@ -1671,6 +1823,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-ub", "--ubatch-size"}, "N",
         string_format("physical maximum batch size (default: %d)", params.n_ubatch),
         [](common_params & params, int value) {
+            ri739_args.supplied.insert("ubatch");
             params.n_ubatch = value;
         }
     ).set_env("LLAMA_ARG_UBATCH"));
@@ -1721,6 +1874,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
         [](common_params & params, bool value) {
+            ri739_args.supplied.insert("unified");
             params.kv_unified = value;
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
@@ -1751,6 +1905,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                        string_format("set Flash Attention use ('on', 'off', or 'auto', default: '%s')",
                                      llama_flash_attn_type_name(params.flash_attn_type)),
                        [](common_params & params, const std::string & value) {
+                           ri739_args.supplied.insert("flash");
                            if (is_truthy(value)) {
                                params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
                            } else if (is_falsey(value)) {
@@ -2443,6 +2598,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             ggml_type_name(params.cache_type_k)
         ),
         [](common_params & params, const std::string & value) {
+            ri739_args.supplied.insert("key");
             params.cache_type_k = kv_cache_type_from_str(value);
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_K"));
@@ -2456,6 +2612,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             ggml_type_name(params.cache_type_v)
         ),
         [](common_params & params, const std::string & value) {
+            ri739_args.supplied.insert("value");
             params.cache_type_v = kv_cache_type_from_str(value);
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
@@ -2538,6 +2695,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 if (value == 0) {
                     throw std::invalid_argument("error: invalid value for n_parallel\n");
                 }
+                ri739_args.supplied.insert("slots");
                 params.n_parallel = value;
             }
         ).set_env("LLAMA_ARG_N_PARALLEL").set_examples({LLAMA_EXAMPLE_SERVER}));
@@ -2546,6 +2704,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             {"-np", "--parallel"}, "N",
             string_format("number of parallel sequences to decode (default: %d)", params.n_parallel),
             [](common_params & params, int value) {
+                ri739_args.supplied.insert("slots");
                 params.n_parallel = value;
             }
         ).set_env("LLAMA_ARG_N_PARALLEL"));
@@ -2710,32 +2869,41 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             else { throw std::invalid_argument("invalid value"); }
         }
     ).set_env("LLAMA_ARG_LAZY_MODE"));
+#if defined(__APPLE__)
+    add_opt(common_arg(
+        {"--tier"}, "auto|lite|balanced|pro|ultra",
+        "Apple Metal auto-per-tier runtime preset (default: auto; applies K*=3 + grouped_min_t=2 + mma_min_t=4 on <=24 GiB)",
+        [](common_params & /*params*/, const std::string & value) {
+            g_m4_tier = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+#endif
     add_opt(common_arg(
         {"--mih-overlay"}, "FNAME",
         "path to a native MIH1 v1 checkpoint to overlay 40-layer MoE base expert weights zero-copy on Metal",
         [](common_params & /*params*/, const std::string & value) {
-            setenv("HARO_MIH1_PATH", value.c_str(), 1);
+            ri739_args.set("HARO_MIH1_PATH", value);
         }
     ).set_env("HARO_MIH1_PATH"));
     add_opt(common_arg(
         {"--mih-base-only"},
         "load strictly the 7.969 GiB MIH1 v1 Base section (no residual section mapped)",
         [](common_params & /*params*/) {
-            setenv("HARO_MIH1_BASE_ONLY", "1", 1);
+            ri739_args.set("HARO_MIH1_BASE_ONLY", "1");
         }
     ));
     add_opt(common_arg(
         {"--mih-res-budget-mib"}, "N",
         "budget in MiB for selective Native MIH1 v1 RES2-LM residual experts on Metal (0 = pure MIH1 Base, default: 0)",
         [](common_params & /*params*/, int value) {
-            setenv("HARO_MIH1_RES_BUDGET_MIB", std::to_string(std::max(0, value)).c_str(), 1);
+            ri739_args.set("HARO_MIH1_RES_BUDGET_MIB", std::to_string(std::max(0, value)));
         }
     ).set_env("HARO_MIH1_RES_BUDGET_MIB"));
     add_opt(common_arg(
         {"--mih-res-experts-json"}, "FNAME",
         "JSON file containing ranked [layer, expert] pairs for activation-profiled RES2-LM promotion (capped by --mih-res-budget-mib)",
         [](common_params & /*params*/, const std::string & value) {
-            setenv("HARO_MIH1_RES_EXPERTS_JSON", value.c_str(), 1);
+            ri739_args.set("HARO_MIH1_RES_EXPERTS_JSON", value);
         }
     ).set_env("HARO_MIH1_RES_EXPERTS_JSON"));
     add_opt(common_arg(
@@ -2745,21 +2913,35 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             setenv("HARO_TRUNK_OVERLAY", value.c_str(), 1);
         }
     ).set_env("HARO_TRUNK_OVERLAY"));
+    add_opt(common_arg({"--splat-ratio"}, "N", "Cold members per Splat (uint32, at least two)",
+        [](common_params &, const std::string & value) { ri739_args.set("HARO_SPLAT_KV_RATIO", value); }));
+    add_opt(common_arg({"--splat-salience"}, "F", "Retained fraction strictly between zero and one",
+        [](common_params &, const std::string & value) { ri739_args.set("HARO_SPLAT_KV_SAL_FRAC", value); }));
+    add_opt(common_arg({"--metal-cb-drain"}, "0|1", "Synchronize target and draft at diagnostic boundaries (default 0)",
+        [](common_params &, const std::string & value) {
+            if (value != "0" && value != "1") throw std::invalid_argument("expected --metal-cb-drain 0 or 1");
+            ri739_args.set("RI753_DRAIN", value);
+        }));
+    add_opt(common_arg({"--metal-verify-4row"}, "0|1", "Specialize MIH1 four-row verification (M4 Lite auto 1, otherwise 0)",
+        [](common_params &, const std::string & value) {
+            if (value != "0" && value != "1") throw std::invalid_argument("expected --metal-verify-4row 0 or 1");
+            ri739_args.set("RI739_VERIFY4", value);
+        }));
     add_opt(common_arg(
         {"--splat-kv"}, "off|on|kv4",
         "enable opt-in Native Metal Splat-KV online cold compression & analytic Gaussian MGF attention on QSA layers (off|on|kv4, default: off)",
         [](common_params & /*params*/, const std::string & value) {
             if (value == "on" || value == "1" || value == "true") {
-                setenv("HARO_SPLAT_KV_ENABLE", "1", 1);
-                setenv("HARO_SPLAT_KV_MODE", "on", 1);
-                setenv("HARO_KV_SEAL_MEAN", "0", 1);
+                ri739_args.set("HARO_SPLAT_KV_ENABLE", "1");
+                ri739_args.set("HARO_SPLAT_KV_MODE", "on");
+                ri739_args.set("HARO_KV_SEAL_MEAN", "0");
             } else if (value == "kv4" || value == "4bit") {
-                setenv("HARO_SPLAT_KV_ENABLE", "1", 1);
-                setenv("HARO_SPLAT_KV_MODE", "kv4", 1);
-                setenv("HARO_KV_SEAL_MEAN", "0", 1);
+                ri739_args.set("HARO_SPLAT_KV_ENABLE", "1");
+                ri739_args.set("HARO_SPLAT_KV_MODE", "kv4");
+                ri739_args.set("HARO_KV_SEAL_MEAN", "0");
             } else if (value == "off" || value == "0" || value == "false") {
-                setenv("HARO_SPLAT_KV_ENABLE", "0", 1);
-                setenv("HARO_SPLAT_KV_MODE", "off", 1);
+                ri739_args.set("HARO_SPLAT_KV_ENABLE", "0");
+                ri739_args.set("HARO_SPLAT_KV_MODE", "off");
             } else {
                 throw std::invalid_argument("invalid --splat-kv value: " + value + " (expected off|on|kv4)");
             }
@@ -2769,19 +2951,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--splat-bh"}, "on|off",
         ": enable/disable Admissible Fanout-16 Barnes-Hut Splat-Tree bounding-box pruning in Metal (default: on in kv4)",
         [](common_params & /*params*/, const std::string & value) {
-            setenv("HARO_SPLAT_BH_ENABLE", (value == "on" || value == "1" || value == "true") ? "1" : "0", 1);
+            ri739_args.set("HARO_SPLAT_BH_ENABLE", ri739_switch(value) ? "1" : "0");
         }
     ).set_env("HARO_SPLAT_BH_ENABLE"));
     add_opt(common_arg(
         {"--splat-spill"}, "on|off",
         ": enable/disable Chunk-Staged Bidirectional GDN<->QSA Prefill Spillover max(z_gdn, z_qsa_key) (default: on in kv4)",
         [](common_params & /*params*/, const std::string & value) {
-            setenv("HARO_SPLAT_SPILL", (value == "on" || value == "1" || value == "true") ? "1" : "0", 1);
+            ri739_args.set("HARO_SPLAT_SPILL", ri739_switch(value) ? "1" : "0");
         }
     ).set_env("HARO_SPLAT_SPILL"));
     add_opt(common_arg(
         {"--haro-spec-turbo"},
-        "enable adaptive confidence-pruned neural drafting + Copy-Ptr + Engram (opt-in, default: off)",
+        "enable DFlash2 Turbo adaptive confidence-pruned neural drafting + Copy-Ptr + Engram (opt-in, default: off)",
         [](common_params & /*params*/) {
             setenv("HARO_SPEC_TURBO", "1", 1);
             setenv("HARO_DFLASH2_BLOCK_MAX", "8", 0);
@@ -3013,6 +3195,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("target margin per device for --fit, comma-separated list of values, "
             "single value is broadcast across all devices, default: %zu", params.fit_params_target[0]/(1024*1024)),
         [](common_params & params, const std::string & value) {
+            ri739_args.supplied.insert("fit_target");
             std::string arg_next = value;
 
             // split string by , and /
@@ -4346,6 +4529,9 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_max = value;
+#if defined(__APPLE__)
+            g_m4_spec_draft_n_max_explicit = true;
+#endif
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
@@ -4362,6 +4548,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             if (value < 0) {
                 throw std::invalid_argument("invalid value");
             }
+            ri739_args.supplied.insert("draft_ubatch");
             params.speculative.draft.n_ubatch = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_UBATCH"));
@@ -4409,6 +4596,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--spec-draft-p-min", "--draft-p-min", "--draft-conf"}, "P",
         string_format("minimum speculative decoding probability / confidence threshold (default: %.2f)", (double)params.speculative.draft.p_min),
         [](common_params & params, const std::string & value) {
+            ri739_args.supplied.insert("confidence");
             params.speculative.draft.p_min = std::stof(value);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
@@ -4419,7 +4607,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             if (value != "block-input" && value != "block-output") {
                 throw std::invalid_argument("--draft-tap must be 'block-input' or 'block-output'");
             }
-            setenv("HARO_DFLASH2_TAP_MODE", value.c_str(), 1);
+            ri739_args.set("HARO_DFLASH2_TAP_MODE", value);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("HARO_DFLASH2_TAP_MODE"));
     add_opt(common_arg(
@@ -4484,12 +4672,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_IMATRIX}).set_env("LLAMA_ARG_SPEC_DRAFT_MODEL"));
     add_opt(common_arg(
         {"--draft-vxdf"}, "FNAME",
-        "Native Apple Metal VXDF v5 draft container (e.g. Vortex-D v0.6, 0 B extra lm_head; replaces -md)",
+        "Native Apple Metal VXDF v5 draft container (e.g. DFlash2, 0 B extra lm_head; replaces -md)",
         [](common_params & params, const std::string & value) {
             params.speculative.draft.mparams.path = value;
             params.speculative.draft.mparams.hf_file = value;
-            setenv("HARO_VXDF_ACTIVE", "1", 1);
-            setenv("HARO_DFLASH2_TAP_MODE", "block-input", 0);
+#if defined(__APPLE__)
+            g_m4_vxdf_loaded = true;
+#endif
+            ri739_args.set("HARO_VXDF_ACTIVE", "1");
+            ri739_args.fallback("HARO_DFLASH2_TAP_MODE", "block-input");
             if (params.speculative.types.empty() || spec_types_is_default(params)) {
                 params.speculative.types = {COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH};
             }
@@ -4506,7 +4697,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--vxdf-shortlist-k"}, "K",
         "zero-copy prefix shortlist rows of shared target lm_head for VXDF v5 (default: 40960, 0 = full vocab)",
         [](common_params & /*params*/, int value) {
-            setenv("HARO_VXDF_SHORTLIST_K", std::to_string(std::max(0, value)).c_str(), 1);
+            if (value < 0) throw std::invalid_argument("negative shortlist");
+            ri739_args.set("HARO_VXDF_SHORTLIST_K", std::to_string(std::max(0, value)));
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("HARO_VXDF_SHORTLIST_K"));
     add_opt(common_arg(

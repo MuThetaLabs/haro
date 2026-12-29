@@ -44,7 +44,7 @@ struct Identity {
     bool valid() const noexcept;
 };
 
-// RI-343: Mih-Basis prefill tile admission & exact schedule cost accounting.
+// Mih-Basis prefill tile admission & exact schedule cost accounting.
 struct BasisTileShape {
     U arch = 89;         // 75, 86, 89, 120
     U rate_bits = 4;     // 4, 5, 6, 8
@@ -87,7 +87,7 @@ public:
     const Identity& owner() const noexcept { return owner_; }
 };
 
-// RI-336: Orthogonal carryover feedback at committed 8-token boundaries.
+// Orthogonal carryover feedback at committed 8-token boundaries.
 using Vec2048 = std::array<float, carryover_width>;
 
 U carryover_horizon(Z committed_pos);
@@ -118,7 +118,7 @@ public:
     Z logical_pos() const noexcept { return logical_pos_; }
 };
 
-// RI-332: Immutable signed-integer frozen checker organ with private per-slot slab & Bank-A rollback.
+// Immutable signed-integer frozen checker organ with private per-slot slab & Bank-A rollback.
 struct OrganHeader {
     U format = 0;
     U version = 0;
@@ -142,7 +142,7 @@ struct OrganSlotSlab {
     std::array<std::int32_t, organ_outputs> scores{};
     std::array<std::uint32_t, 8> status{};
 };
-static_assert(sizeof(OrganSlotSlab) == organ_private_slab_bytes, "RI-332 slab must be exactly 512 bytes");
+static_assert(sizeof(OrganSlotSlab) == organ_private_slab_bytes, "slab must be exactly 512 bytes");
 
 class FrozenOrgan final {
     Identity owner_;

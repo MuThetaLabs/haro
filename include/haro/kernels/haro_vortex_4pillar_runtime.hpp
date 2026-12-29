@@ -210,7 +210,7 @@ struct Vortex4Runtime {
         return B;
     }
 
-    // Real RI-362 Shared-Tape ZE (mode=1) / MZE (mode=2) Draft Sampler + Exact kSpecQStride Distribution Builder.
+    // Real Shared-Tape ZE (mode=1) / MZE (mode=2) Draft Sampler + Exact kSpecQStride Distribution Builder.
     // Builds top-16 calibrated q_j at target temperature, samples d_j on SplitMix64 tape keyed by (seed, pos0+j),
     // updates drafts[j] / dprob[j], and packs q_j into out_qbuf for lossless GPU sample_tokens_spec verification!
     bool prepare_ze_mze_draft_q(
@@ -263,59 +263,124 @@ struct Vortex4Runtime {
             }
             const double vmax = vals[0];
             double ex[16];
-            double sum = 0.0;
-            for (int k = 0; k < m; ++k) {
-                ex[k] = std::exp((vals[k] - vmax) * inv_t);
-                sum += ex[k];
-            }
-            const double inv_s = (sum > 0.0) ? (1.0 / sum) : 1.0;
-            for (int k = 0; k < m; ++k) ex[k] *= inv_s;
-
-            // Apply min_p and top_p cuts matching target sampler chain (preserving at least 1 token)
+            // (v1.2.1 Option A, rebased onto dyadic TV=0 grid):
+            // align non-greedy draft filter order with sampler.cu:921-966
+            // (top_p nucleus cut -> min_p logit threshold -> temperature softmax;
+            // greedy T<=0 exits at L230; exact c_k/2^23 projection follows below).
             int n_keep = m;
-            if (min_p > 0.0f && n_keep > 1) {
-                const double thresh = static_cast<double>(min_p) * ex[0];
-                int nk = 1;
-                while (nk < n_keep && ex[nk] >= thresh) ++nk;
-                n_keep = nk;
-            }
             if (top_p > 0.0f && top_p < 1.0f && n_keep > 1) {
+                double raw_sum = 0.0;
+                for (int k = 0; k < m; ++k) {
+                    ex[k] = std::exp(vals[k] - vmax);
+                    raw_sum += ex[k];
+                }
+                const double raw_inv = (raw_sum > 0.0) ? (1.0 / raw_sum) : 1.0;
                 double cum = 0.0;
                 int nk = 0;
                 while (nk < n_keep) {
-                    cum += ex[nk];
+                    cum += ex[nk] * raw_inv;
                     ++nk;
                     if (cum >= static_cast<double>(top_p)) break;
                 }
                 n_keep = std::max(1, nk);
             }
-            double kept_sum = 0.0;
-            for (int k = 0; k < n_keep; ++k) kept_sum += ex[k];
-            const double inv_k = (kept_sum > 0.0) ? (1.0 / kept_sum) : 1.0;
+            if (min_p > 0.0f && n_keep > 1) {
+                const double thresh = vals[0] + std::log(static_cast<double>(min_p));
+                int nk = 1;
+                while (nk < n_keep && vals[nk] >= thresh) ++nk;
+                n_keep = nk;
+            }
+            double smx = vals[0] * inv_t;
+            for (int k = 1; k < n_keep; ++k) {
+                const double sv = vals[k] * inv_t;
+                if (sv > smx) smx = sv;
+            }
             for (int k = 0; k < n_keep; ++k) {
-                ex[k] *= inv_k;
-                qrow[k] = ids[k];
-                qpr[k] = static_cast<float>(ex[k]);
+                ex[k] = std::exp((vals[k] * inv_t) - smx);
+            }
+            double kept_sum = 0.0;
+            for (int k = 0; k < n_keep; ++k) kept_sum += (std::isfinite(ex[k]) && ex[k] > 0.0) ? ex[k] : 0.0;
+            // Option 1 (zero ABI change, exact TV=0): project normalized probabilities onto the
+            // exact binary32 dyadic grid c_k / 2^23 (sum c_k == 2^23). Every qf[k] = float(c_k * 2^-23)
+            // is bit-exact in both float and double, so sum(double(qf[k])) == 1.0 identically and the
+            // drafter samples from the EXACT same distribution that the verifier reads.
+            constexpr int32_t kDyadM = 1 << 23;
+            constexpr double kDyadScale = static_cast<double>(kDyadM);
+            constexpr double kDyadInv = 1.0 / kDyadScale;
+            int32_t qc[16];
+            double qfrac[16];
+            if (!(kept_sum > 0.0) || !std::isfinite(kept_sum)) {
+                for (int k = 0; k < n_keep; ++k) { qc[k] = 0; qfrac[k] = 0.0; }
+                qc[0] = kDyadM;
+            } else {
+                const double inv_k = 1.0 / kept_sum;
+                int32_t csum = 0;
+                for (int k = 0; k < n_keep; ++k) {
+                    const double p_k = (std::isfinite(ex[k]) && ex[k] > 0.0) ? (ex[k] * inv_k) : 0.0;
+                    const double scaled = p_k * kDyadScale;
+                    int32_t ck = static_cast<int32_t>(std::floor(scaled));
+                    if (ck < 0) ck = 0;
+                    if (ck > kDyadM) ck = kDyadM;
+                    qc[k] = ck;
+                    qfrac[k] = scaled - static_cast<double>(ck);
+                    csum += ck;
+                }
+                int32_t rem = kDyadM - csum;
+                while (rem > 0) {
+                    int best = 0;
+                    double best_f = -1.0;
+                    for (int k = 0; k < n_keep; ++k) {
+                        if (qfrac[k] > best_f) { best_f = qfrac[k]; best = k; }
+                    }
+                    ++qc[best];
+                    qfrac[best] = -2.0;
+                    --rem;
+                }
+                while (rem < 0) {
+                    int best = 0;
+                    int32_t best_c = -1;
+                    for (int k = 0; k < n_keep; ++k) {
+                        if (qc[k] > best_c) { best_c = qc[k]; best = k; }
+                    }
+                    if (qc[best] <= 0) break;
+                    --qc[best];
+                    ++rem;
+                }
+            }
+            float qf[16];
+            int n_pack = 0;
+            int last_nz = 0;
+            for (int k = 0; k < n_keep; ++k) {
+                qf[k] = static_cast<float>(static_cast<double>(qc[k]) * kDyadInv);
+                ex[k] = static_cast<double>(qf[k]);
+                if (qc[k] > 0) {
+                    qrow[n_pack] = ids[k];
+                    qpr[n_pack] = qf[k];
+                    ++n_pack;
+                    last_nz = k;
+                }
             }
 
             const uint64_t pos = static_cast<uint64_t>(pos0 + j);
-            int pick = 0;
+            int pick = last_nz;
             if (cfg.ze_mze_mode == 1) {
-                // ZE (mode=1): Fixed-tape SplitMix64 Gumbel-Max sampling (slots 16..31 disjoint from verifier slots 0..2)
+                // ZE (mode=1): Fixed-tape SplitMix64 Gumbel-Max sampling over strictly positive packed qf[k]
                 double best_g = -1e300;
                 for (int k = 0; k < n_keep; ++k) {
-                    const double gk = std::log(std::max(ex[k], 1e-30)) + coupler.tape_gumbel(pos, 16u + (uint32_t) k);
+                    if (qc[k] <= 0) continue;
+                    const double gk = std::log(ex[k]) + coupler.tape_gumbel(pos, 16u + (uint32_t) k);
                     if (gk > best_g) {
                         best_g = gk;
                         pick = k;
                     }
                 }
             } else {
-                // MZE (mode=2): Monotone sorted inverse-CDF on SplitMix64 tape (slot 0; verifier uses slot 1 accept / slot 2 resid)
+                // MZE (mode=2): Monotone sorted inverse-CDF over exact packed (double)qf[k] (slot 0)
                 const double u = coupler.tape_uniform01(pos, 0u);
                 double cum = 0.0;
-                pick = n_keep - 1;
+                pick = last_nz;
                 for (int k = 0; k < n_keep; ++k) {
+                    if (qc[k] <= 0) continue;
                     cum += ex[k];
                     if (u < cum) {
                         pick = k;
@@ -324,7 +389,7 @@ struct Vortex4Runtime {
                 }
             }
             out_drafts[j] = ids[pick];
-            out_dprob[j] = static_cast<float>(ex[pick]);
+            out_dprob[j] = qf[pick];
             ++ze_tape_draws_live;
         }
         return true;

@@ -114,6 +114,7 @@ struct TierOverrides {
     bool indirect_batch_graph = false;
     bool batch_graph_cap = false;
     bool prefill_chunk = false;
+    bool batch_slot_runs = false;
 
     int count() const noexcept {
         return int(kv) + int(splat_kv) + int(splat_page_router) + int(splat_tree) +
@@ -124,7 +125,7 @@ struct TierOverrides {
                int(l2_evict_first) + int(haro_asym_pool) + int(haro_pinball) +
                int(haro_coda_batch) + int(mih_dual_codec_hot_k) + int(vortex_lop3_mask) +
                int(vortex_moe_union) + int(vortex_ze_mze) + int(vortex_entropy_b) + int(vram_reserve_mib) +
-               int(indirect_batch_graph) + int(batch_graph_cap) + int(prefill_chunk);
+               int(indirect_batch_graph) + int(batch_graph_cap) + int(prefill_chunk) + int(batch_slot_runs);
     }
 };
 
@@ -159,8 +160,18 @@ struct TierState {
     bool vram_reserve_given = false;
     bool indirect_batch_graph = false;
     int batch_graph_cap = 0;
+    bool fit_batch_workspace = false;
     int64_t prefill_chunk = 0;
     bool prefill_auto = false;
+    bool vision = false;  // M23: raise reserve floor >=1024 MiB on 16gb/96gb when vision=ON
+    bool batch_slot_runs = true;
+    int batch_df2_max_x = 0;
+    int draft_shortlist_k = 24576;
+    int cnd_threads = 1;
+    int wire_kv = 0;  // checked MIH1 header, zero until known
+    bool lite_high = false;
+    bool balanced_wddm = false;
+    bool shadow_topt738 = false; // observer only, never a price override
 };
 
 // Pure helper: computes ATH defaults for a resolved TierId without touching process env.
@@ -176,6 +187,12 @@ inline void compute_tier_defaults(
     env_out.clear();
     if (tier == TierId::None || tier == TierId::Invalid) return;
 
+    // defaults are starting points. Only allocation and ABI checks limit overrides.
+    if (!ov.batch_slot_runs) st.batch_slot_runs=true;
+    st.batch_df2_max_x=(tier==TierId::Gb24 && batch==2) ? 5 :
+                     ((tier==TierId::Gb24 || tier==TierId::Gb96) && batch>=2 ? 4 : 0);
+    st.balanced_wddm=is_windows && tier==TierId::Gb16 && st.wire_kv==5;
+    st.lite_high=tier==TierId::Gb16 && st.wire_kv==4 && !ov.prefill_chunk;
     auto set_env = [&](const char* k, const char* v) { env_out.push_back({k, v}); };
 
     if (tier == TierId::Gb8 || tier == TierId::Gb12) {
@@ -199,7 +216,7 @@ inline void compute_tier_defaults(
         if (!ov.vortex_moe_union) st.vortex_moe_union = 1;
         if (!ov.vortex_ze_mze) st.vortex_ze_mze = 1;
         if (tier == TierId::Gb12 && !ov.vram_reserve_mib) { st.vram_reserve_mib = 5250; st.vram_reserve_given = true; }
-        if (!ov.prefill_chunk) { st.prefill_chunk = (tier == TierId::Gb8) ? 512 : 1024; st.prefill_auto = false; }
+        if (!ov.prefill_chunk) { st.prefill_chunk = (tier == TierId::Gb8) ? 2048 : 3072; st.prefill_auto = false; }
         set_env("HARO_MIH6_FP32", "0");
         set_env("HARO_MIH6_APPROX", "1");
         set_env("HARO_MIH6_ASYNC", "1");
@@ -226,6 +243,8 @@ inline void compute_tier_defaults(
             if (!ov.splat_page_router) st.splat_page_router = "off";
         } else {
             // > 64K (128K..1M): Splat-Tree + GDN spillover + Fair-Head + CoDA CoW (+16%+ faster at 256K..1M!)
+            // F06 (Gate #59): match 16gb <=64K default q4_0 instead of falling back to fp16.
+            if (!ov.kv) { st.kv = "q4_0"; st.kv_given = true; }
             if (!ov.splat_kv) st.splat_kv = "on";
             if (!ov.splat_page_router) st.splat_page_router = "on";
             if (!ov.splat_tree) st.splat_tree = "on";
@@ -236,7 +255,8 @@ inline void compute_tier_defaults(
             set_env("HARO_SPLAT_COW_PAGES", "1");
             if (is_windows) set_env("HARO_SPLAT_COW_HOST_FLOOR_MIB", "2048");
         }
-        if (!ov.vram_reserve_mib) { st.vram_reserve_mib = 512; st.vram_reserve_given = true; }
+        // F03 (M23): bump 16gb reserve to 1024 MiB when vision=ON; preserve 512 MiB non-vision headroom.
+        if (!ov.vram_reserve_mib) { st.vram_reserve_mib = st.balanced_wddm ? 1536 : (st.vision ? 1024 : 512); st.vram_reserve_given = true; }
         if (!ov.host_kv_coda) st.host_kv_coda = 1;
         if (!ov.lop3_kv_scorer) st.lop3_kv_scorer = true;
         if (!ov.lop3_coda_sticky) st.lop3_coda_sticky = true;
@@ -247,7 +267,10 @@ inline void compute_tier_defaults(
         if (!ov.vortex_lop3_mask) st.vortex_lop3_mask = 1;
         if (!ov.vortex_moe_union) st.vortex_moe_union = 1;
         if (!ov.vortex_ze_mze) st.vortex_ze_mze = 1;
-        if (!ov.prefill_chunk) { st.prefill_chunk = 4096; st.prefill_auto = false; }
+        if (!ov.prefill_chunk) { st.prefill_chunk = 3072; st.prefill_auto = false; }
+        // EMPIRICAL_WALL: calibration covers only solo KV4/5 long-context traces.
+        st.shadow_topt738=batch<=1 && max_context>=65536 && max_context<=1048576 &&
+            (st.wire_kv==4 || st.wire_kv==5);
         set_env("HARO_AIMD_VRAM_CKPT", "0");
         set_env("HARO_SCALESHIFT_Q4", "1");
         set_env("HARO_SPLAT_PAGE_DEDUP", "1");
@@ -297,11 +320,17 @@ inline void compute_tier_defaults(
         if (!ov.vortex_entropy_b) st.vortex_entropy_b = 1;
         if (tier == TierId::Gb24 && !ov.vram_reserve_mib) { st.vram_reserve_mib = 1024; st.vram_reserve_given = true; }
         if (batch >= 2) {
-            if (!ov.prefill_chunk) { st.prefill_chunk = 1536; st.prefill_auto = false; }
+            if (!ov.prefill_chunk) {
+                // preferred 3090 tile, not an admission ceiling. Resolve
+                // the actual workspace after the model and slot sessions exist.
+                st.prefill_chunk=2048;
+                st.prefill_auto=false; // the expert-cache lending policy is separate
+                st.fit_batch_workspace=true;
+            }
             if (!ov.indirect_batch_graph) st.indirect_batch_graph = true;
             if (!ov.batch_graph_cap) st.batch_graph_cap = batch;
         } else {
-            if (!ov.prefill_chunk) { st.prefill_chunk = 4096; st.prefill_auto = false; }
+            if (!ov.prefill_chunk) { st.prefill_chunk = (tier==TierId::Gb24 ? 12288 : 4096); st.prefill_auto = false; }
         }
         // Splat-KV accuracy & recall fixes (v6 full r143c ATH restoration)
         set_env("HARO_SPLAT_ROUTER_TOPK_PAGES", "48");
@@ -358,7 +387,6 @@ inline void compute_tier_defaults(
         set_env("HARO_VXDF_MODE", "T_OPT");
         set_env("HARO_VXDF_CONF_TRIM", "1");
         set_env("HARO_VXDF_CONF_FLOOR", "0.00");
-        set_env("HARO_VXDF_SHORTLIST_K", "98304");
         set_env("HARO_VXDF_FALLBACK_PROB", "0.15");
         set_env("HARO_VXDF_TRIM_BASE", "10.0");
         set_env("HARO_VXDF_TRIM_SLOPE", "0.50");
@@ -387,9 +415,7 @@ inline void compute_tier_defaults(
         }
         if (batch >= 2) {
             set_env("HARO_BATCH_SPLAT_LANES", "1");
-            set_env("HARO_BATCH_SLOT_RUNS", "1");
             set_env("HARO_SUFFIX_AIMD", "off");
-            set_env("HARO_BATCH_DF2_MAXX", "4");
             set_env("HARO_BATCH_LM", "1");
             set_env("HARO_BATCH_DF2_CONF", "0.35");
             set_env("HARO_BATCH_GRAPH_LIMIT", "128");
@@ -400,6 +426,11 @@ inline void compute_tier_defaults(
         }
         if (tier == TierId::Gb96) {
             set_env("HARO_SPLAT_PAGES_VRAM", "1");
+            // F04 (M23): bump 96gb implicit 700 MiB reserve to 1024 MiB when vision=ON.
+            if (st.vision && !ov.vram_reserve_mib && st.vram_reserve_mib < 1024) {
+                st.vram_reserve_mib = 1024;
+                st.vram_reserve_given = true;
+            }
         }
     }
 }

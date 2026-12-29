@@ -1,7 +1,7 @@
 #pragma once
 // include/haro/core/haro_copy_engram.hpp
 // Clean-room Zero-VRAM (< 0.08 ms CPU) M2 Context Copy Pointer + M1 Anti-Loop Engram-Draft
-// integrated directly into Vortex-D v0.6's T=1..16 T_OPT hybrid tree verifier.
+// integrated directly into DFlash2 v0.6's T=1..16 T_OPT hybrid tree verifier.
 // Zero GPU VRAM allocation (0 B VRAM), 100% lossless greedy verification by target model.
 
 #include "haro/core/haro_engram_table.hpp"
@@ -405,7 +405,7 @@ struct CopyEngramState {
     }
 };
 
-/// Augment Vortex-D v0.6's calibrated T<=8 tree (`base_tree`) with M2 Context Copy Pointer and M1 Anti-Loop Engram
+/// Augment DFlash2 v0.6's calibrated T<=8 tree (`base_tree`) with M2 Context Copy Pointer and M1 Anti-Loop Engram
 /// up to `tree_max` (8, 12, or 16 nodes). Maintains exact spine-plus-leaves invariant and 0 B VRAM.
 inline VxdfTreeSpec augment_vxdf_tree_with_copy_engram(
     CopyEngramState& ce,
@@ -479,7 +479,7 @@ inline VxdfTreeSpec augment_vxdf_tree_with_copy_engram(
     bool modified_spine = false;
 
     // Rule 1a (Linear-First Verbatim Copy Extension):
-    // When M2 matches a >=4-gram verbatim context span AND agrees with Vortex-D's primary token 0:
+    // When M2 matches a >=4-gram verbatim context span AND agrees with DFlash2's primary token 0:
     //   - Stay in fused T<=8 unless match >= 5 AND cp_len >= 8 (or match >= 4, cp_len >= 10, p0 >= 0.85),
     //     because on a 256-expert MoE T=9..16 reads ~1.8x more unique experts and only wins on long verbatim copies!
     //   - Emit a PURE LINEAR spine (0 tree leaves) so we keep split_attn, qsa_sidem, ple_post, and megaops_df2_overlap!
@@ -496,7 +496,7 @@ inline VxdfTreeSpec augment_vxdf_tree_with_copy_engram(
         );
         const int eff_cap = allow_wide_t ? cap : fast_cap;
         const int target_spine_drafts = std::min<int>(eff_cap - 1, cp_len);
-        // Only override when CopyPtr genuinely extends beyond Vortex-D's calibrated spine (or strong >=5-gram verbatim copy)!
+        // Only override when CopyPtr genuinely extends beyond DFlash2's calibrated spine (or strong >=5-gram verbatim copy)!
         if (target_spine_drafts > base_tree.spine_len - 1 || (cp_match >= 5 && target_spine_drafts >= base_tree.spine_len)) {
             ++ce.stats.copy_proposals;
             out.n_nodes = 1;
@@ -523,7 +523,7 @@ inline VxdfTreeSpec augment_vxdf_tree_with_copy_engram(
             modified_spine = true;
         }
     }
-    // Rule 1b (Ultra-Strong >=6-gram Context Override when Vortex-D is uncertain):
+    // Rule 1b (Ultra-Strong >=6-gram Context Override when DFlash2 is uncertain):
     // Fires ONLY on genuine verbatim file/block copies (cp_match >= 6, cp_len >= 6, p0 < 0.65).
     else if (cp_len >= 6 && cp_match >= 6 && (vx0 < 0 || cp_toks[0] != vx0) && p0 < 0.65f && cap >= 4) {
         ++ce.stats.copy_proposals;
@@ -602,9 +602,9 @@ inline VxdfTreeSpec augment_vxdf_tree_with_copy_engram(
     }
 
     // Rule 3 (Agreement-Gated Zero-Penalty M1 Anti-Loop Engram):
-    //   - Linear spine extension ONLY when BOTH Vortex-D AND Engram independently agree on the first 2 tokens
+    //   - Linear spine extension ONLY when BOTH DFlash2 AND Engram independently agree on the first 2 tokens
     //     (vx0 == eg[0] && vx1 == eg[1]); with HARO_FUSED_N16=1 + ADAPTIVE_T16=1 allow up to min(cap, 12) when eg_len >= 4!
-    //   - 1-hop Engram leaf ONLY when out.has_branches() is ALREADY true AND Vortex-D is uncertain (p0 < 0.50).
+    //   - 1-hop Engram leaf ONLY when out.has_branches() is ALREADY true AND DFlash2 is uncertain (p0 < 0.50).
     if (ce.engram_on && eg_len >= 3 && eg_bkt >= 0) {
         const int eg_cap = (cap > 8 && eg_len >= 4 && !ce.adaptive_t16) ? std::min<int>(cap, 12) : fast_cap;
         if (!modified_spine && !out.has_branches() && vx0 >= 0 && vx1 >= 0 &&

@@ -1,4 +1,4 @@
-"""Phase 60 (RI-248) Prefill-While-Typing & Attachment/Image Pre-Prefill Controller for Haro v1.1.
+"""Prefill-While-Typing & Attachment/Image Pre-Prefill Controller for Haro v1.1.
 
 Backed by the Lean-4-certified C++17 haro_typing_branch.h policy (via haro_typing_branch.dll when present).
 - Flag-gated OFF by default (`mode="off"`).
@@ -159,7 +159,7 @@ class _SessionState:
 
 
 class TypingBranchController:
-    """Thread-safe RI-248 prefill-while-typing & attachment/image pre-encode controller (private draft strictly OFF)."""
+    """Thread-safe prefill-while-typing & attachment/image pre-encode controller (private draft strictly OFF)."""
 
     def __init__(
         self,
@@ -176,7 +176,7 @@ class TypingBranchController:
             raise ValueError(f"unsupported typing mode {mode!r} (only 'off' and 'read' allowed; private draft disabled)")
         self.mode = mode
         self.poll_ms = int(poll_ms)
-        self.draft_ms = 0  # RI-248: private draft strictly OFF
+        self.draft_ms = 0  # private draft strictly OFF
         self.chunk_align = max(0, int(chunk_align))
         self.dll = _TypingDll(dll_path)
         self.tokenize_fn = tokenize_fn

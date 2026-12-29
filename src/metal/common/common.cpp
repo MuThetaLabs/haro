@@ -1237,7 +1237,8 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
 }
 
 void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
-    if (!params.fit_params) {
+    // --fit off skips generic tuning, never the M4 joint admission check.
+    if (!params.fit_params && !params.ri753_auto) {
         return;
     }
 
@@ -1263,15 +1264,25 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.mparams      =*/ &mparams_dft,
         /*.cparams      =*/ &cparams_dft,
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
+        /*require both fit estimates*/ params.ri753_auto,
+        /*.vision_bytes =*/ params.ri753_vision,
+        /*.vision_device_bytes =*/ params.ri753_vision_device,
+        /*.guard_bytes =*/ params.ri753_guard,
+        /*.draft_charge =*/ &params.ri753_draft,
     };
 
-    common_fit_params(params.model.get_paths(), &mparams, &cparams,
+    if (params.ri753_auto && (!has_draft || spec_mtp || (!params.mmproj.path.empty() && !params.ri753_vision))) {
+        throw std::runtime_error("RI753 unresolved draft or vision footprint");
+    }
+    const auto status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
         params.tensor_split,
         params.tensor_buft_overrides.data(),
         params.fit_params_target.data(),
         params.fit_params_min_ctx,
         has_draft || spec_mtp ? &extra : nullptr,
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+    if (params.ri753_auto && status != COMMON_PARAMS_FIT_STATUS_SUCCESS)
+        throw std::runtime_error("RI753 paired M4 admission declined before allocation");
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
@@ -1279,7 +1290,13 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
-    common_fit_apply(params, mparams, cparams);
+    try {
+        common_fit_apply(params, mparams, cparams);
+    } catch (const std::exception & e) {
+        if (!params.ri753_auto) throw;
+        COM_ERR("RI753 startup refused: %s\n", e.what());
+        return;
+    }
 
     llama_model * model = common_model_load(params.model.get_paths(), mparams);
     if (model == NULL) {
@@ -1400,8 +1417,13 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     set_process_priority(params.cpuparams.priority);
 
-    pimpl->threadpools.init(lctx, params);
+    if (!pimpl->threadpools.init(lctx, params)) {
+        COM_ERR("RI739 threadpool startup failed for %s\n", params.model.path.c_str());
+        fail_startup();
+    }
 }
+
+void common_init_result::fail_startup() { pimpl->context.reset(); }
 
 llama_model * common_init_result::model() {
     return pimpl->model.get();
@@ -1531,7 +1553,11 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 
         if (llama_model_has_encoder(model)) {
             common_batch batch = common_batch_get_one(lctx, tmp);
-            llama_process(lctx, LLAMA_PROCESS_TYPE_ENCODE, batch.get());
+            if (llama_process(lctx, LLAMA_PROCESS_TYPE_ENCODE, batch.get()) != 0) {
+                COM_ERR("RI739 warmup failed for %s\n", params.model.path.c_str());
+                res->fail_startup();
+                return res;
+            }
             llama_token decoder_start_token_id = llama_model_decoder_start_token(model);
             if (decoder_start_token_id == LLAMA_TOKEN_NULL) {
                 decoder_start_token_id = bos;
@@ -1544,7 +1570,11 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             common_batch batch = common_batch_get_one(lctx, tmp);
             std::vector<float> zeros;
             common_batch_set_zero_state(batch, model, zeros);
-            llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                COM_ERR("RI739 warmup failed for %s\n", params.model.path.c_str());
+                res->fail_startup();
+                return res;
+            }
         }
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);
@@ -1808,11 +1838,11 @@ common_threadpools::~common_threadpools() {
     if (!free_fn) {
         return;
     }
-    free_fn(threadpool);
-    free_fn(threadpool_batch);
+    if (threadpool) free_fn(threadpool);
+    if (threadpool_batch) free_fn(threadpool_batch);
 }
 
-void common_threadpools::init(llama_context * ctx, const common_params & params) {
+bool common_threadpools::init(llama_context * ctx, const common_params & params) {
     GGML_ASSERT(!threadpool);
     GGML_ASSERT(!threadpool_batch);
 
@@ -1821,11 +1851,16 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
     auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (!cpu_dev) {
         COM_WRN("%s", "no CPU backend found\n");
-        return;
+        return false;
     }
     auto * reg = ggml_backend_dev_backend_reg(cpu_dev);
+    if (!reg) { COM_ERR("%s\n", "missing CPU backend registry"); return false; }
     auto * ggml_threadpool_new_fn = (decltype(ggml_threadpool_new) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_new");
     free_fn = (decltype(ggml_threadpool_free) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_free");
+    if (!ggml_threadpool_new_fn || !free_fn) {
+        COM_ERR("missing CPU hook %s\n", !ggml_threadpool_new_fn ? "ggml_threadpool_new" : "ggml_threadpool_free");
+        return false;
+    }
 
     struct ggml_threadpool_params tpp_batch =
             ggml_threadpool_params_from_cpu_params(params.cpuparams_batch);
@@ -1838,7 +1873,7 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
         threadpool_batch = ggml_threadpool_new_fn(&tpp_batch);
         if (!threadpool_batch) {
             COM_WRN("batch threadpool create failed : n_threads %d\n", tpp_batch.n_threads);
-            return;
+            return false;
         }
 
         // start the non-batch threadpool in the paused state
@@ -1848,12 +1883,14 @@ void common_threadpools::init(llama_context * ctx, const common_params & params)
     threadpool = ggml_threadpool_new_fn(&tpp);
     if (!threadpool) {
         COM_WRN("threadpool create failed : n_threads %d\n", tpp.n_threads);
-        free_fn(threadpool_batch);
+        if (threadpool_batch) free_fn(threadpool_batch);
         threadpool_batch = nullptr;
-        return;
+        return false;
     }
 
     llama_attach_threadpool(ctx, threadpool, threadpool_batch);
+    COM_INF("RI739 pool attached ctx=%p\n", (void *)ctx);
+    return true;
 }
 
 //

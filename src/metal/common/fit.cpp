@@ -14,6 +14,15 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <utility>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#ifdef __APPLE__
+#include <unistd.h>
+#include "../src/haro-splat-kv.hpp"
+#endif
 
 // this enum is only used in llama_params_fit_impl but needs to be defined outside of it to fix a Windows compilation issue
 // enum to identify part of a layer for distributing its tensors:
@@ -55,6 +64,12 @@ private:
     ggml_log_level min_level;
 };
 
+// Destruction order matters. The draft borrows the embedding/output tensors in the target.
+struct ri753_owner {
+    llama_model_ptr model;
+    llama_context_ptr ctx;
+};
+
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -64,23 +79,20 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         uint32_t & hp_ngl_skip,
         uint32_t & hp_n_ctx_train,
         uint32_t & hp_n_expert,
-        ggml_log_level log_level) {
+        ggml_log_level log_level, ri753_owner * keep = nullptr) {
     common_fit_log_scope log_scope(log_level);
 
     llama_model_params mparams_copy = *mparams;
     mparams_copy.no_alloc  = true;
     mparams_copy.load_mode = LLAMA_LOAD_MODE_NONE;
 
-    llama_model * model = common_model_load(paths_model, mparams_copy);
-    if (model == nullptr) {
-        throw std::runtime_error("failed to load model");
-    }
-
-    llama_context * ctx = llama_init_from_model(model, *cparams);
-    if (ctx == nullptr) {
-        llama_model_free(model);
-        throw std::runtime_error("failed to create llama_context from model");
-    }
+    ri753_owner owned;
+    owned.model.reset(common_model_load(paths_model, mparams_copy));
+    auto * model = owned.model.get();
+    if (!model) throw std::runtime_error("failed to load model");
+    owned.ctx.reset(llama_init_from_model(model, *cparams));
+    auto * ctx = owned.ctx.get();
+    if (!ctx) throw std::runtime_error("failed to create llama_context from model");
 
     const size_t nd = llama_model_n_devices(model);
     std::vector<llama_device_memory_data> ret(nd + 1);
@@ -160,8 +172,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 
     common_memory_breakdown_print(ctx);
 
-    llama_free(ctx);
-    llama_model_free(model);
+    if (keep) *keep = std::move(owned);
 
     return ret;
 }
@@ -261,10 +272,160 @@ common_device_memory_data_vec common_get_device_memory_data(
     return ret;
 }
 
+#ifdef __APPLE__
+// Fixed shape only. A failed joint quote must never enter the optional-model fallback.
+static void ri753_fit_pair(const std::vector<std::string> & paths, const llama_model_params * model_params,
+        const llama_context_params * shape, const common_fit_extra_model & extra, ggml_log_level level) {
+    using u64 = uint64_t;
+    const long granule = sysconf(_SC_PAGESIZE);
+    if (granule <= 0 || !shape->n_ctx || shape->n_seq_max != 1 || extra.shares_model ||
+            !extra.cparams || !extra.mparams || extra.vision_device_bytes > extra.vision_bytes)
+        throw std::runtime_error("RI753 incomplete pair");
+    const u64 page = u64(granule);
+    const auto add = [](u64 a, u64 b) {
+        if (b > UINT64_MAX-a) throw std::overflow_error("RI753 byte sum");
+        return a+b;
+    };
+    const auto mul = [](u64 a, u64 b) {
+        if (b && a > UINT64_MAX/b) throw std::overflow_error("RI753 byte product");
+        return a*b;
+    };
+    const auto aligned = [&](u64 n) { return mul(add(n,page-1)/page,page); };
+    const auto fits = [](u64 limit, u64 fixed, u64 guard, u64 more) {
+        return fixed <= limit && guard <= limit-fixed && more <= limit-fixed-guard;
+    };
+    ggml_backend_dev_t metal = nullptr;
+    for (size_t k = 0; k < ggml_backend_dev_count(); ++k) {
+        auto * dev = ggml_backend_dev_get(k);
+        if (std::strncmp(ggml_backend_dev_name(dev),"MTL",3) == 0) { metal = dev; break; }
+    }
+    if (!metal || !ggml_ri753_pressure("prequote",0,true))
+        throw std::runtime_error("RI753 Metal or host budget unavailable");
+    size_t free0 = 0, total0 = 0;
+    ggml_backend_dev_memory(metal,&free0,&total0);
+    if (!free0 || free0 > total0) throw std::runtime_error("RI753 missing recommendation");
+
+    ri753_owner target, draft;
+    std::vector<ggml_backend_dev_t> devices;
+    uint32_t ngl = 0, nsk = 0, train = 0, nex = 0;
+    common_get_device_memory_data_impl(paths,model_params,shape,devices,ngl,nsk,train,nex,level,&target);
+    if (llama_model_n_embd(target.model.get()) != 2048 || llama_model_n_layer(target.model.get()) != 40 ||
+            llama_n_batch(target.ctx.get()) != shape->n_batch || llama_n_ubatch(target.ctx.get()) != shape->n_ubatch)
+        throw std::runtime_error("RI753 unsupported target geometry");
+    // Mirror common_speculative_init_result. Never mutate the caller's params or retain a borrowed ctx_other.
+    auto candidate = *extra.cparams;
+    candidate.n_ctx = llama_n_ctx(target.ctx.get());
+    candidate.n_rs_seq = 0;
+    candidate.ctx_other = target.ctx.get();
+    common_get_device_memory_data_impl(extra.paths_model,extra.mparams,&candidate,devices,ngl,nsk,train,nex,level,&draft);
+    if (llama_n_ctx(draft.ctx.get()) != candidate.n_ctx ||
+            llama_n_ubatch(draft.ctx.get()) != std::min(candidate.n_batch,candidate.n_ubatch) ||
+            llama_n_ubatch(draft.ctx.get()) < candidate.n_outputs_max ||
+            llama_n_rs_seq(draft.ctx.get()) != 0)
+        throw std::runtime_error("RI753 mismatched draft geometry");
+
+    u64 device = 0, host = 0, graphs = 0;
+    auto measure = [&](const ri753_owner & owner, const char * role) {
+        u64 weights = 0, cache = 0, graph = 0, kv_device = 0;
+        for (const auto & [buft, part] : llama_get_memory_breakdown(owner.ctx.get())) {
+            const auto dev = ggml_backend_buft_get_device(buft);
+            const u64 bytes = add(aligned(part.model),add(aligned(part.context),aligned(part.compute)));
+            if (dev == metal) { device = add(device,bytes); kv_device = add(kv_device,part.context); }
+            else if (ggml_backend_buft_is_host(buft)) host = add(host,bytes);
+            else if (bytes) throw std::runtime_error("RI753 unpriced backend");
+            weights = add(weights,part.model);
+            cache = add(cache,part.context);
+            graph = add(graph,part.compute);
+        }
+        if (!weights || !cache || !graph || !kv_device) throw std::runtime_error("RI753 missing model, context or graph quote");
+        std::fprintf(stderr, "RI753_QUOTE role=%s model_B=%llu context_B=%llu graph_B=%llu rs=%u W=%d layers=%d kv_heads=%d\n",
+            role,(unsigned long long)weights,(unsigned long long)cache,(unsigned long long)graph,
+            unsigned(llama_n_rs_seq(owner.ctx.get())),int(llama_model_n_swa(owner.model.get())),
+            int(llama_model_n_layer(owner.model.get())),int(llama_model_n_head_kv(owner.model.get())));
+        graphs = add(graphs,graph);
+        return weights;
+    };
+    // The MIH1 base and shared target head are already in target.memory_breakdown().
+    if (measure(target,"target") < 8556380160ull) throw std::runtime_error("RI753 missing Lite plane");
+    const u64 target_total = add(device,host);
+    measure(draft,"draft");
+    const u64 draft_total = add(device,host)-target_total;
+    if (!device) throw std::runtime_error("RI753 no Metal reservation");
+    const u64 taps = aligned(mul(40960,shape->n_batch)); // v5 five FP32 taps x 2048
+    const auto outputs = [&](const llama_context_params & cp) {
+        const auto count = cp.n_outputs_max ? cp.n_outputs_max : cp.n_batch;
+        const int vocab = llama_vocab_n_tokens(llama_model_get_vocab(target.model.get()));
+        if (vocab <= 0) throw std::runtime_error("RI753 unknown vocabulary");
+        return aligned(mul(mul(4,add(mul(4,u64(vocab)),1)),count));
+    };
+    const u64 sampler = add(outputs(*shape),outputs(candidate));
+    device = add(device,add(taps,extra.vision_device_bytes));
+    host = add(host,add(sampler,extra.vision_bytes-extra.vision_device_bytes));
+    // The lazy file is not wired. Charge a full Engram cache including tags, plus touched batch pages.
+    const char * env = std::getenv("LLAMA_ENGRAM_CACHE_MB");
+    const long mb = env ? std::atol(env) : 0;
+    const u64 cache_cap = mul(mb >= 16 && mb <= 1024 ? u64(mb) : 256,1ull<<20); // mirror ggml-engram-cache.cpp
+    const char * slot_env = std::getenv("LLAMA_ENGRAM_SLOT_BYTES");
+    const long sz = slot_env ? std::atol(slot_env) : 0;
+    const u64 set_bytes = mul(4,add(sz >= 64 && sz <= 512 ? u64(sz) : 80,9));
+    u64 sets = 1;
+    while (sets <= cache_cap/set_bytes/2) sets *= 2;
+    const u64 engram = aligned(mul(sets,set_bytes));
+    host = add(host,engram);
+    const auto cfg = haro_splat_kv_get_config();
+    u64 compact = 0;
+    if (cfg.enabled) {
+        uint32_t ns = 0, nm = 0;
+        haro_splat_kv_chunk_counts(cfg,ns,nm);
+        const u64 p = haro_splat_kv_phys_size(candidate.n_ctx,cfg,std::max(shape->n_batch,shape->n_ubatch));
+        host = add(host,aligned(mul(8,p))); // CPU metadata mirror
+        const u64 span = add(add(cfg.chunk_size,cfg.recent_len),shape->n_batch)-1;
+        const u64 both = add(mul(2,span)-cfg.chunk_size,add(ns,nm));
+        const u64 kv = mul(10,add(ggml_row_size(shape->type_k,512),ggml_row_size(shape->type_v,512)));
+        const u64 scratch = mul(mul(6,4),cfg.chunk_size); // existing six compaction workers
+        const u64 pass2 = add(mul(both,kv),mul(scratch,1024));
+        const u64 pass3 = add(mul(both,add(kv,mul(10,ggml_row_size(shape->type_k,256)))),mul(scratch,256));
+        compact = add(std::max(pass2,pass3),mul(4,add(mul(2,span),mul(32,cfg.chunk_size))));
+    }
+    // Schedule reserves already cover forward graphs. Bound simultaneous host scratch separately.
+    const u64 prefill = mul(shape->n_batch,page);
+    const u64 injection = mul(51200,llama_n_ubatch(draft.ctx.get()));
+    const u64 rollback = mul(page,add(shape->n_rs_seq,1));
+    const u64 peak = std::max({compact,prefill,injection,rollback});
+    size_t free1 = 0, total1 = 0;
+    ggml_backend_dev_memory(metal,&free1,&total1);
+    if (!free1 || total0 != total1 || free1 > total1) throw std::runtime_error("RI753 unstable recommendation");
+    const u64 guard = std::max<u64>(extra.guard_bytes,add(page,free0 > free1 ? free0-free1 : 0));
+    const u64 fixed = add(device,host);
+    const u64 policy = 12ull << 30; // M4 16 GiB serving policy, independent of the Metal recommendation
+    const bool device_ok = fits(std::min(free0,free1),device,guard,injection);
+    const bool policy_ok = fits(policy,fixed,guard,peak);
+    const bool host_ok = ggml_ri753_pressure("paired",add(add(fixed,guard),peak),true);
+    std::fprintf(stderr, "RI753_FIT ctx=%u b=%u ub=%u ud=%u K=%s V=%s swa_full=%d metal_B=%llu host_B=%llu "
+        "taps_B=%llu sampler_B=%llu graph_B=%llu vision_B=%llu compact_B=%llu prefill_B=%llu inject_B=%llu rollback_B=%llu "
+        "engram_B=%llu recommended_B=%zu free_B=%zu guard_B=%llu device_ok=%d policy_ok=%d host_ok=%d\n",
+        candidate.n_ctx,shape->n_batch,shape->n_ubatch,llama_n_ubatch(draft.ctx.get()), ggml_type_name(candidate.type_k),
+        ggml_type_name(candidate.type_v),int(candidate.swa_full),(unsigned long long)device,(unsigned long long)host,
+        (unsigned long long)taps,(unsigned long long)sampler,(unsigned long long)graphs,(unsigned long long)extra.vision_bytes,
+        (unsigned long long)compact,(unsigned long long)prefill,(unsigned long long)injection,(unsigned long long)rollback,
+        (unsigned long long)engram,total1,free1,(unsigned long long)guard,int(device_ok),int(policy_ok),int(host_ok));
+    if (!device_ok || !policy_ok || !host_ok) throw std::runtime_error("RI753 insufficient joint headroom");
+    if (!extra.draft_charge) throw std::runtime_error("RI753 missing draft budget owner");
+    *extra.draft_charge = add(draft_total,outputs(candidate));
+    ggml_ri753_reserve(add(peak,guard));
+}
+#endif
+
 static void common_params_fit_impl(
         const std::vector<std::string> & paths_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
         size_t * margins_s, uint32_t n_ctx_min, const common_fit_extra_model * extra, enum ggml_log_level log_level) {
+#ifdef __APPLE__
+    if (extra && extra->ri753_required) {
+        ri753_fit_pair(paths_model,mparams,cparams,*extra,log_level);
+        return; // quoted without reducing context, changing layers, or estimating the draft in isolation
+    }
+#endif
     if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");
     }

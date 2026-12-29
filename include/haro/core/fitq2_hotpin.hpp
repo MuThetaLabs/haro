@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// fitq2_hotpin.hpp - Pure C++ RI-554 hot-expert VRAM ordering and placement planner for FITQ 2.0 MoE.
+// fitq2_hotpin.hpp - Pure C++ hot-expert VRAM ordering and placement planner for FITQ 2.0 MoE.
 // Zero CUDA / GPU dependencies so it can be unit-tested directly on CPU hosts.
 #pragma once
 

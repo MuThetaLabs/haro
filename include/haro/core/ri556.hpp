@@ -34,7 +34,7 @@ struct Header {
 constexpr unsigned header_offset=480512, job_offset=header_offset+sizeof(Header);
 static_assert(sizeof(Header)==256 && sizeof(Job)==16 && job_offset+384*sizeof(Job)==486912);
 // Version 3 separates mode 4 from the old ticket bit at 18. The low byte
-// carries the arithmetic, copy and RI-554 mapping policy. Freeze variants at init.
+// carries the arithmetic, copy and mapping policy. Freeze variants at init.
 constexpr uint32_t schedule(Mode mode,bool ticket,unsigned sm,unsigned options,bool paired=false,bool tree=false) {
     return (3u<<24)|(unsigned(tree)<<22)|(unsigned(paired)<<21)|(unsigned(ticket)<<20)|
            (unsigned(mode)<<16)|(sm<<8)|options;
@@ -148,4 +148,4 @@ struct Flight6 {
         phase=Phase::free;return true;
     }
 };
-} // namespace haro::ri556
+} // namespace haro::

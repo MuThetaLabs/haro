@@ -11,7 +11,7 @@ Confirm your toolchain and download only verified public artifacts.
 | Linux CUDA toolchain | CMake `>= 3.24`, Ninja, GCC `>= 11`, CUDA `>= 12.4` (`>= 12.8` for `sm_120`) | Required for CUDA |
 | Windows CUDA toolchain | VS 2022 (`x64` tools), CMake `>= 3.24`, Ninja, CUDA `>= 12.4` | Required for Windows |
 | macOS Metal toolchain | Xcode Command Line Tools (`clang`), CMake `>= 3.24` (`arm64`) | Required for Apple M4 |
-| `Pro-24GB` (`MIH1 kv=6`, Step 5) | `12,582,915,072 B` (`11.72 GiB` routed overlay) | Available (HF PR #1 open) |
+| `Pro-24GB` (`MIH1 kv=6`, Pro-24GB (MIH1 kv=6)) | `12,582,915,072 B` (`11.72 GiB` routed overlay) | Available (HF PR #1 open) |
 | `Lite-8GB` (`MIH1 kv=4`, Damped-TAP) | `8,556,383,232 B` (`7.97 GiB` routed overlay) | Packing now (silicon eval pending) |
 | `Balanced-16GB` (`MIH1 kv=5`, Damped-TAP) | `10,569,649,152 B` (`9.84 GiB` routed overlay) | Packed / HF PR uploading (`fast70` KL `0.1363`, `87.26%` fid; Stage-2 pending) |
 | `Ultra-24GB` (`MIH1 kv=8`, Damped-TAP) | `16,609,446,912 B` (`15.47 GiB` routed overlay) | Queued (not released) |
@@ -145,8 +145,8 @@ Our public ledger contains **146 `Lean 4.36.0` gates (`7,611` proven theorems, `
 
 Do not cite pending items as completed results until their public receipts land and pass audit.
 
-- **Verified `LiveCodeBench-v6` (`175/175`):** `119/175 (68.00%, +9 vs prior kv6 110/175; Hard 41/80 [+14], 362.75 tok/s, 98.29% EOS, 0 B leak)` on `250.00 W` RTX 3090 (`Pro-24GB` Step 5; two-part merge post grader fix; text-only, BF16 vision verified in Stage-1).
-- **Completed `hybrid_fast` + Step 5 `AIME-60`:** Verified at **`54/60 (90.0%)`** ATH (`A24=27/30`, `A25=27/30`, `154.99` sust / `177.76` mean `tok/s`, `82.2%` res., `0` env vars, `0` breaches, `0` leak; text-only pass) on `80.000 W` Laptop RTX 4090.
+- **Verified `LiveCodeBench-v6` (`175/175`):** `119/175 (68.00%, +9 vs prior kv6 110/175; Hard 41/80 [+14], 362.75 tok/s, 98.29% EOS, 0 B leak)` on `250.00 W` RTX 3090 (`Pro-24GB` Pro-24GB (MIH1 kv=6); two-part merge post grader fix; text-only, BF16 vision verified in Stage-1).
+- **Completed `hybrid_fast` + Pro-24GB (MIH1 kv=6) `AIME-60`:** Verified at **`54/60 (90.0%)`** ATH (`A24=27/30`, `A25=27/30`, `154.99` sust / `177.76` mean `tok/s`, `82.2%` res., `0` env vars, `0` breaches, `0` leak; text-only pass) on `80.000 W` Laptop RTX 4090.
 - **Pending `Qwen4-35B-A3B` 13-task `RULER`:** Current `96.15%` `64K` `RULER` score (`500.8 MiB`, `18.40x`) was measured on `Qwen3-8B` (`52` prompts), not `Qwen4-35B-A3B`.
 - **Pending paired `MLX` baseline on `16 GB` Mac Mini M4:** No matched same-machine `MLX` `0K..1M` comparison is claimed yet.
 - **`MIH1` HF PRs:** `Pro-24GB` (`kv=6`) live at PR #1; `Balanced-16GB` (`kv=5`, `fast70` KL `0.13628612`, `87.2593%` fid, Stage-2 pending) open at PR #2; `Lite-8GB` (`kv=4`, `8,556,383,232 B`, `fast70` KL `0.22504654`, `79.8479%` fid, Stage-2 pending) open at [HF PR #3](https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/3) (`refs/pr/3` verified); `Ultra-24GB` (`kv=8`) packing on Blackwell.

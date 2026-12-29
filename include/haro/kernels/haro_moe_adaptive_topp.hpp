@@ -1,5 +1,5 @@
 #pragma once
-// haro_moe_adaptive_topp.hpp - RI-465 Adaptive Top-P MoE Expert Skipping (Dynamic k=8 -> 4..8).
+// haro_moe_adaptive_topp.hpp - Adaptive Top-P MoE Expert Skipping (Dynamic k=8 -> 4..8).
 //
 // Strictly default-OFF header-only C++17/CUDA module:
 //   CLI flags : --haro-moe-topp-skip 0|1

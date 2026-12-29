@@ -46,7 +46,7 @@ constexpr int RG = 4;
 constexpr int RPG = S / RG;
 
 static int gdn_state_fmt() {
-    return haro::core::haro_gdn_state_fmt();   // 0=FP32, 1=BF16, 2=Q8-128 (RI-351a)
+    return haro::core::haro_gdn_state_fmt();   // 0=FP32, 1=BF16, 2=Q8-128 
 }
 
 __device__ __forceinline__ float gdn_bf16_to_f32(uint16_t h) {
@@ -3940,7 +3940,7 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
 }
 #endif
 
-// ---- Vortex-D v0.5 Spine-Plus-Leaves T<=8 Tree Verification Kernels ----
+// ---- DFlash2 v0.5 Spine-Plus-Leaves T<=8 Tree Verification Kernels ----
 namespace {
 
 __global__ void __launch_bounds__(S) gdn_conv_l2_tree_kernel(const float* __restrict__ hist,

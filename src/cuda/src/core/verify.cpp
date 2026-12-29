@@ -1839,12 +1839,27 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         bool ok2 = true;
         if (device_plan_)
             ok2 = cudaMalloc((void**) &skip_, 64) == cudaSuccess && cudaMemset(skip_, 0, 64) == cudaSuccess;
+        const bool mixed_kv_active = (mih_ != nullptr && mih_->active() && mih_->reader().is_per_layer_kv());
+        if (mixed_kv_active) {
+            const int64_t expected_slots = mih_->n_experts_total();
+            if (hits.slot_off == nullptr || expected_slots <= 0 || hits.n_slots != expected_slots) {
+                err = "verify: per-layer mixed-KV requires complete L*E slot_off table; refusing nominal header-kv fallback";
+                return false;
+            }
+        }
         if (ok2 && hits.slot_off != nullptr && hits.n_slots > 0) {
             ok2 = cudaMalloc((void**) &slot_off_d_, (size_t) hits.n_slots * sizeof(unsigned long long)) == cudaSuccess &&
                   cudaMemcpy(slot_off_d_, hits.slot_off, (size_t) hits.n_slots * sizeof(unsigned long long),
                              cudaMemcpyHostToDevice) == cudaSuccess;
         }
-        if (!ok2) { cudaGetLastError(); all_resident_ = false; device_plan_ = false; device_hits_ = false; }
+        if (!ok2) {
+            cudaGetLastError();
+            if (mixed_kv_active) {
+                err = "verify: failed allocating/uploading per-layer mixed-KV slot_off table; refusing silent fallback";
+                return false;
+            }
+            all_resident_ = false; device_plan_ = false; device_hits_ = false;
+        }
     }
     if (mih6_generation_ && (!descriptors6_ || !all_resident_ || !h_plan_err_ || !m_plan_err_ ||
         !haro::kernels::mih7::valid_pitch(hits.blob,mih_->is_mih7()) ||
@@ -2053,14 +2068,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int G = !proposal && ((split_ && T >= 2) || T > kVerifyMaxT) && !batch_rec_ && !tree_rec_ ? 2 : 1;
     // Pipelined windows must wait for the host verdict/snapshot fence before mutating state.
     const bool self_commit = (!proposal && self6(T)) || (!proposal && T == 1 && !always_publish_ && !batch_rec_ && !tree_rec_ && !mih6_generation_ && one_token_self_commit());   // see Verifier::commit
-    static const bool dec_batch = [] { const char* v = std::getenv("HARO_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
-    // A batch window's rows that belong to one slot (its token, then its proposals: --batch-mtp, the pipelined groups'
-    // drafts) take the solo window's launches over that run: the K/V and indexer appends, the block scores, the top-k,
-    // a streamed K/V's resolve and the attention once per run instead of once per row.  They are the same kernels with
-    // n rows instead of 1, as the solo window runs them over its rows.  Opt-in (#5864, off until the two-card
-    // measurement): HARO_BATCH_SLOT_RUNS=1; unset, row by row, as before.
-    static const bool slot_runs_env = [] { const char* v = std::getenv("HARO_BATCH_SLOT_RUNS"); return v != nullptr && std::atoi(v) != 0; }();
-    const bool slot_runs = batch_rec_ && dec_batch && slot_runs_env;
+    const auto& plan727=haro::core::batch_plan727();
+    const bool dec_batch=plan727.dec_batch;
+    // No combining separated occurrences of a slot, even in a tiled batch.
+    const bool slot_runs = batch_rec_ && dec_batch && plan727.batch_slot_runs;
     // the end of the run of rows of row `first`'s slot in [first, end) (one row when the runs are off)
     auto run_end = [&](int first, int end, bool on) {
         int t = first + 1;
@@ -2819,7 +2830,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 };
                 float* idx_raw = idx_raw_L_ + (size_t) qi * MT * ID;
                 // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the
-                // window's rows each - row-wise identical arithmetic (HARO_DEC_BATCH=0: token by token)
+                // window's rows each - row-wise identical arithmetic (dec_batch=false: token by token)
                 // HARO_DF_QB_Q4 (default on since 0.1.45; HARO_DF_QB_Q4=0 gives the old token-by-token path): a Q4_0 KV cache
                 // takes the batched window too - its one per-token extra, the query's rotation, is row-wise and the batched
                 // path rotates (270650e).  The generated ids are identical (p620 gfx1201, A4000 sm_86, P100 sm_60, short and
@@ -4105,7 +4116,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         }
         // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
-        // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (HARO_DEC_BATCH=0: old)
+        // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (dec_batch=false: old)
         const WeightRef* w_router = v.get("ffn_gate_inp.weight");
         // S26 HARO_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
@@ -4378,7 +4389,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         } else
             quantize_q8_0_scaled(xm, hit_xq_ + (size_t) tb * (N / 32) * 34, hit_xs_ + (size_t) tb * (N / 32), (int64_t) n * N, cs);
         stamp(l, 18, grp);
-        // RI-352 (HARO_SHADOW_RAM_FRAME=1): predictive lookahead DMA for next cold host-resident MIH1 layer (l + 1).
+        // (HARO_SHADOW_RAM_FRAME=1): predictive lookahead DMA for next cold host-resident MIH1 layer (l + 1).
         if (opp_state_ != nullptr && haro::core::shadow_ram_frame_enabled() && mih_ != nullptr && mih_->active() &&
             l + 1 < le_ && (!haro::core::actship_ram_enabled() || n >= 4)) {
             const auto& d_next = mih_base_only_ ? mih_->layer_dispatch_base(l + 1) : mih_->layer_dispatch(l + 1);
@@ -4386,7 +4397,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 haro_opp_launch_shadow_lookahead(opp_state_, (int) (l + 1), n, K, N, d_next, mixed_ + (size_t) tb * N, cs);
             }
         }
-        // r96 Sealed Part-B (RI-413 L+1 Lookahead): ping-pong Bank A/B prefetch for next cold host-resident layer (l + 1).
+        // r96 Sealed Part-B (L+1 Lookahead): ping-pong Bank A/B prefetch for next cold host-resident layer (l + 1).
         // In r97 hot-pin mode (~188/256 experts/layer already VRAM-resident), restrict compact 1-expert lookahead to top 4 layers.
         if (partb_state_ != nullptr && mih_ != nullptr && mih_->active() && !mih_base_only_ &&
             mih_->lookahead().active() && l + 1 < le_ &&
@@ -6116,7 +6127,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
-    // Laptop r98 RI-419: Threshold-Gated Unbound Context Router (strictly default-OFF when threshold == 0).
+    // Threshold-Gated Unbound Context Router (strictly default-OFF when threshold == 0).
     // Keeps full_index VRAM ATH speed <= threshold, switches dynamically to Splat-Tree + ScaleShift Q4 > threshold
     // on one live server without restarting (graph invalidation occurs ONLY on the rare transition).
     if (mih_ != nullptr && mih_->unbound_gate().active() && ss.qsa_states != nullptr) {
@@ -6180,8 +6191,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             }
         }
     }
-    // Laptop r100 Century Build: live NVML RI-431 Power Router, live RI-424 CUDA 13.0 GraphCond,
-    // live RI-420/428 HENG v1 Engram+Bloom probe, and 8-hop RI-432 GPU I/O Profiler (ALL default-OFF).
+    // Laptop r100 Century Build: live NVML Power Router, live CUDA 13.0 GraphCond,
+    // live HENG v1 Engram+Bloom probe, and 8-hop GPU I/O Profiler (ALL default-OFF).
     if (mih_ != nullptr) {
         if (mih_->power_router().active()) {
             const auto phase = (T > 8) ? haro::core::power_router::Phase::kPrefillCompute
@@ -7290,7 +7301,7 @@ bool Verifier::commit_tree(int spine_keep, int accepted_leaf, std::string& err) 
         tree_copy_layer_rows_f32(gate_L_ + (size_t) gdn_ord0 * MT * HV, MT * HV, HV, src_row, dst_row, (int) n_gdn, cs_);
         tree_copy_layer_rows_f32(beta_L_ + (size_t) gdn_ord0 * MT * HV, MT * HV, HV, src_row, dst_row, (int) n_gdn, cs_);
     }
-    // 2. Promote accepted leaf's drafter tap row so DFlash2 sees the exact accepted path.
+    // 2. Promote accepted leaf's drafter tap row so DFlash2/DFlash2 sees the exact accepted path.
     if (tap_dev_ != nullptr && !tap_layers_.empty()) {
         const int64_t tap_stride = (int64_t) tap_layers_.size() * g.n_embd;
         tree_copy_layer_rows_f32(tap_dev_, tap_stride * MT, tap_stride, src_row, dst_row, 1, cs_);
@@ -7662,11 +7673,11 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         }
     }
     {   // (A12): the batch row grouping and the Splat-KV indexer skip, as the runner asserts them
-        const char* sr = std::getenv("HARO_BATCH_SLOT_RUNS");
+        const auto& bp727=haro::core::batch_plan727();
         const char* sk = std::getenv("HARO_BATCH_SPLAT_SKIP_SEL");
-        std::fprintf(stderr, "haro verify: batch slot runs %s (HARO_BATCH_SLOT_RUNS), Splat-KV rows skip the indexer "
+        std::fprintf(stderr, "haro verify: batch slot runs %s (--batch-slot-runs), Splat-KV rows skip the indexer "
                              "top-k %s (HARO_BATCH_SPLAT_SKIP_SEL)\n",
-                     (sr != nullptr && std::atoi(sr) != 0) ? "on" : "off", (sk != nullptr && sk[0] == '0') ? "off" : "on");
+                     (bp727.dec_batch && bp727.batch_slot_runs) ? "on" : "off", (sk != nullptr && sk[0] == '0') ? "off" : "on");
     }
     std::fprintf(stderr, "haro verify: batch windows of up to %lld sequences (layers [%lld, %lld))%s\n", (long long) S,
                  (long long) lb_, (long long) le_, g_batch_self_commit ? ", one-row windows keep their rows" : "");
@@ -8454,7 +8465,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         static bool warned_stub = false;
         if (!upload_slot_map && !warned_stub) {
             warned_stub = true;
-            std::fprintf(stderr, "haro verify: RI-472 indirect slot-map upload gated off (not yet consumed by kernels; HARO_INDIRECT_SLOT_MAP_UPLOAD=1 overrides)\n");
+            std::fprintf(stderr, "haro verify: indirect slot-map upload gated off (not yet consumed by kernels; HARO_INDIRECT_SLOT_MAP_UPLOAD=1 overrides)\n");
         }
 #if !defined(HARO_GPU_METAL)
         if (upload_slot_map) {
@@ -8831,7 +8842,7 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err, mih5_comm
     }
     journal6_ready_=false;
     const bool requested=mih5_commit_requested();
-    // Even synchronous RI549 commits must recheck the exact verified ticket.
+    // Even synchronous commits must recheck the exact verified ticket.
     const bool ticketed=(ri549_tile_ || requested) && commit_done_;
     if (mih5_batch_tile_) {
         if (ticketed && (mih5_flight_state_.load(std::memory_order_acquire)!=mih5_commit::verified ||
@@ -8891,7 +8902,7 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err, mih5_comm
         if (le != cudaSuccess) return fault6(err,cudaGetErrorString(le));
     }
     // Flush newly cold Splat-KV hot-ring pages for every committed batch slot (prevents hot_ring wraparound
-    // on long batch generations and enables compact RI-351a hot_cap=1024 with 100% lossless cold paging!).
+    // on long batch generations and enables compact hot_cap=1024 with 100% lossless cold paging!).
     bool splat_flushed = false;
     {
         const ModelGeometry& g = *g_;
@@ -9428,8 +9439,8 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (T < 1 || T > max_t_ || T > haro::kernels::kVerifyMaxT) { err = "verify: window size out of range"; return false; }
     SessionState& ss = *ss_;
-    // Laptop r100 Century Build: live NVML RI-431 Power Router, live RI-424 CUDA 13.0 GraphCond,
-    // live RI-420/428 HENG v1 Engram+Bloom probe, and 8-hop RI-432 GPU I/O Profiler (ALL default-OFF).
+    // Laptop r100 Century Build: live NVML Power Router, live CUDA 13.0 GraphCond,
+    // live HENG v1 Engram+Bloom probe, and 8-hop GPU I/O Profiler (ALL default-OFF).
     if (mih_ != nullptr) {
         if (mih_->power_router().active()) {
             const auto phase = (T > 8) ? haro::core::power_router::Phase::kPrefillCompute
@@ -10245,7 +10256,7 @@ bool Verifier::project_R_argmax(const float* R_rows, int T, int32_t* out, std::s
 }
 
 // ============================================================================
-// RI-352 (Cold-MoE Shadow RAM Frame) & RI-350 (ActShip RAM Co-Processor)
+// (Cold-MoE Shadow RAM Frame) & (ActShip RAM Co-Processor)
 // Strictly opt-in (HARO_SHADOW_RAM_FRAME=1 / HARO_ACTSHIP_RAM=1, default OFF).
 // Zero allocations & zero launches when OFF or when all MIH1 layers fit in VRAM.
 // ============================================================================
@@ -10292,7 +10303,7 @@ struct OppositePivotState {
     bool shadow_ready = false;
     bool actship_ready = false;
 
-    // RI-352 Cold-MoE Double-Buffered VRAM Shadow Banks + Async DMA Stream
+    // Cold-MoE Double-Buffered VRAM Shadow Banks + Async DMA Stream
     uint8_t* d_shadow_bank[2] = {nullptr, nullptr};
     uint8_t* h_shadow_bank[2] = {nullptr, nullptr};
     int32_t* d_sh_ids[2] = {nullptr, nullptr};
@@ -10315,7 +10326,7 @@ struct OppositePivotState {
     int last_pack_n[2] = {0, 0};
     bool graph_dma_touched = false;
 
-    // RI-350 ActShip Host Co-Processor Staging + Bounded <=8 Thread Pool
+    // ActShip Host Co-Processor Staging + Bounded <=8 Thread Pool
     float* h_act_in_x = nullptr;
     int32_t* h_act_plan = nullptr;
     int32_t* h_act_fb_plan = nullptr;
@@ -10622,7 +10633,7 @@ static void CUDART_CB actship_moe_host_cb(void* user_data) {
 
 void Verifier::ensure_opposite_pivot() {
     if (opp_state_ != nullptr) return;
-    const bool want_sh = shadow_ram_frame_enabled();
+    bool want_sh = shadow_ram_frame_enabled();
     const bool want_as = actship_ram_enabled();
     const bool want_ddr4 = ddr4_route_enabled();
     if (want_ddr4) {
@@ -10632,6 +10643,11 @@ void Verifier::ensure_opposite_pivot() {
     }
     if (!want_sh && !want_as) return;
     if (mih_ == nullptr || !mih_->active() || mih_->stats().base_host_layers <= 0) return;
+    if (want_sh && mih_->reader().is_per_layer_kv()) {
+        std::fprintf(stderr, "haro shadow-ram: blocked HARO_SHADOW_RAM_FRAME on per-layer mixed-KV overlay (uniform header-kv stride unsafe)\n");
+        want_sh = false;
+        if (!want_as) return;
+    }
     if (g_ == nullptr || wt_ == nullptr) return;
 
     const ModelGeometry& g = *g_;
@@ -11059,7 +11075,7 @@ void haro_opposite_stats_reset() {
 
 // ============================================================================
 // Laptop r96 Sealed Part-B Cold-MoE Verifier State
-// (RI-411 UMF v2 DMA + RI-413 L+1 Lookahead + RI-366b Shadow-LRU Expert Heat)
+// (UMF v2 DMA + L+1 Lookahead + Shadow-LRU Expert Heat)
 // ============================================================================
 namespace {
 
@@ -11108,6 +11124,15 @@ struct PartBVerifyState {
     cudaEvent_t ev_ready[2] = {nullptr, nullptr};
     cudaEvent_t ev_done[2] = {nullptr, nullptr};
     cudaEvent_t ev_join = nullptr;
+    // Mode A (default OFF, --dma-mode-a 1): same-layer fork/join events + <16 KiB cold split descriptors.
+    cudaEvent_t ev_modea_fork = nullptr;
+    cudaEvent_t ev_modea_join = nullptr;
+    uint8_t* d_cold_split_slab = nullptr;
+    unsigned long long* d_cold_gp = nullptr;
+    int32_t* d_cold_gs = nullptr;
+    int32_t* d_cold_gn = nullptr;
+    int32_t* d_cold_p_dst = nullptr;
+    int32_t* d_cold_p_tok = nullptr;
     uint8_t* h_la_stage[2] = {nullptr, nullptr};
     int32_t* h_la_ids[2] = {nullptr, nullptr};
     int32_t* d_la_ids[2] = {nullptr, nullptr};
@@ -11155,7 +11180,7 @@ static void CUDART_CB partb_lookahead_pack_cb(void* user_data) {
     float* scores = st->pred_scores.data();
     for (int e = 0; e < E; ++e) scores[e] = -1e30f;
 
-    // Predict L+1 router logits from Layer L hidden states (same zero-VRAM predictor as RI-352)
+    // Predict L+1 router logits from Layer L hidden states (same zero-VRAM predictor as )
     for (int t = 0; t < a->n_tok; ++t) {
         const float* h_curr = st->h_la_pred_x[bank] + static_cast<size_t>(t) * static_cast<size_t>(D);
         for (int e = 0; e < E; ++e) {
@@ -11164,7 +11189,7 @@ static void CUDART_CB partb_lookahead_pack_cb(void* user_data) {
         }
     }
 
-    // RI-366b Shadow-LRU cooperation: skip any expert already hot-resident in VRAM!
+    // Shadow-LRU cooperation: skip any expert already hot-resident in VRAM!
     const uint64_t* skip_mask = a->mih->expert_heat().active()
         ? a->mih->expert_heat().layer_resident_mask(static_cast<uint32_t>(a->layer))
         : nullptr;
@@ -11210,9 +11235,13 @@ static bool partb_apply_committed_layer(PartBVerifyState* st, haro::core::MihRun
     }
     if (!st || !st->heat_ready || !mih || ids == nullptr || n_ids == 0u) return true;
     if (mih->mih1_hotpin_global()) {
+        static const bool hotpin_freeze = [] {
+            const char* e = std::getenv("HARO_HOTPIN_FREEZE");
+            return e != nullptr && e[0] == '1';
+        }();
         haro::core::mih1_hotpin::Mih1HotpinSwap swaps[2];
         const size_t n_sw = mih->mih1_hotpin().observe_layer_routing(
-            static_cast<uint32_t>(layer), ids, n_ids, swaps, 2u);
+            static_cast<uint32_t>(layer), ids, n_ids, swaps, hotpin_freeze ? 0u : 2u);
         if (n_sw == 0u) return true;
         const auto& disp_l = mih->layer_dispatch(layer);
         const uint32_t E_g = static_cast<uint32_t>(disp_l.n_experts);
@@ -11225,25 +11254,27 @@ static bool partb_apply_committed_layer(PartBVerifyState* st, haro::core::MihRun
                 disp_p.base_layer_host + static_cast<uint64_t>(sw.promote_expert) * disp_p.base_expert_bytes;
             const uint64_t ring_dev = mih->mih1_dma_stage_lookup(sw.promote_layer, sw.promote_expert);
             if (ring_dev != 0ull) {
-                (void) cudaMemcpyAsync(dst_vram, reinterpret_cast<const void*>(ring_dev),
-                                       static_cast<size_t>(disp_p.base_expert_bytes),
-                                       cudaMemcpyDeviceToDevice, cs);
+                if (cudaMemcpyAsync(dst_vram, reinterpret_cast<const void*>(ring_dev),
+                                    static_cast<size_t>(disp_p.base_expert_bytes),
+                                    cudaMemcpyDeviceToDevice, cs) != cudaSuccess) return false;
             } else {
-                (void) cudaMemcpyAsync(dst_vram, src_host, static_cast<size_t>(disp_p.base_expert_bytes),
-                                       cudaMemcpyHostToDevice, cs);
+                if (cudaMemcpyAsync(dst_vram, src_host, static_cast<size_t>(disp_p.base_expert_bytes),
+                                    cudaMemcpyHostToDevice, cs) != cudaSuccess) return false;
             }
-            (void) mih->hotpin_global_update_slot_offset(sw.evict_layer, sw.evict_expert, -1);
-            (void) mih->hotpin_global_update_slot_offset(sw.promote_layer, sw.promote_expert, sw.slot);
+            if (!mih->hotpin_global_update_slot_offset(sw.evict_layer, sw.evict_expert, -1) ||
+                !mih->hotpin_global_update_slot_offset(sw.promote_layer, sw.promote_expert, sw.slot)) {
+                return false;
+            }
             if (slot_off_d && mih->slot_offsets()) {
                 const size_t ev_row = static_cast<size_t>(sw.evict_layer) * E_g;
                 const size_t pr_row = static_cast<size_t>(sw.promote_layer) * E_g;
-                (void) cudaMemcpyAsync(slot_off_d + pr_row, mih->slot_offsets() + pr_row,
-                                       static_cast<size_t>(E_g) * sizeof(unsigned long long),
-                                       cudaMemcpyHostToDevice, cs);
+                if (cudaMemcpyAsync(slot_off_d + pr_row, mih->slot_offsets() + pr_row,
+                                    static_cast<size_t>(E_g) * sizeof(unsigned long long),
+                                    cudaMemcpyHostToDevice, cs) != cudaSuccess) return false;
                 if (ev_row != pr_row) {
-                    (void) cudaMemcpyAsync(slot_off_d + ev_row, mih->slot_offsets() + ev_row,
-                                           static_cast<size_t>(E_g) * sizeof(unsigned long long),
-                                           cudaMemcpyHostToDevice, cs);
+                    if (cudaMemcpyAsync(slot_off_d + ev_row, mih->slot_offsets() + ev_row,
+                                        static_cast<size_t>(E_g) * sizeof(unsigned long long),
+                                        cudaMemcpyHostToDevice, cs) != cudaSuccess) return false;
                 }
             }
         }
@@ -11426,11 +11457,43 @@ void Verifier::ensure_partb_state() {
     }
     st->heat_ready = want_heat;
 
+    const bool want_mode_a = haro::core::batch_plan727().dma_mode_a;
+    if (want_mode_a) {
+        constexpr size_t kCap = static_cast<size_t>(haro::kernels::mih::kCndMaxGpuCap);
+        constexpr size_t kOffGs = kCap * sizeof(unsigned long long);             // 4096
+        constexpr size_t kOffGn = kOffGs + (((kCap + 1u) * sizeof(int32_t) + 15u) & ~size_t(15u));  // 6160
+        constexpr size_t kOffDst = kOffGn + 4u * sizeof(int32_t);                // 6176
+        constexpr size_t kOffTok = kOffDst + kCap * sizeof(int32_t);             // 8224
+        constexpr size_t kTotalBytes = kOffTok + kCap * sizeof(int32_t);         // 10272 (< 16 KiB; 0 B when off)
+        const bool ma_ok = (st->dma_stream != nullptr || cudaStreamCreateWithFlags(&st->dma_stream, cudaStreamNonBlocking) == cudaSuccess) &&
+                           (cudaEventCreateWithFlags(&st->ev_modea_fork, cudaEventDisableTiming) == cudaSuccess) &&
+                           (cudaEventCreateWithFlags(&st->ev_modea_join, cudaEventDisableTiming) == cudaSuccess) &&
+                           (cudaMalloc(&st->d_cold_split_slab, kTotalBytes) == cudaSuccess);
+        if (ma_ok) {
+            (void) cudaMemset(st->d_cold_split_slab, 0, kTotalBytes);
+            st->d_cold_gp = reinterpret_cast<unsigned long long*>(st->d_cold_split_slab);
+            st->d_cold_gs = reinterpret_cast<int32_t*>(st->d_cold_split_slab + kOffGs);
+            st->d_cold_gn = reinterpret_cast<int32_t*>(st->d_cold_split_slab + kOffGn);
+            st->d_cold_p_dst = reinterpret_cast<int32_t*>(st->d_cold_split_slab + kOffDst);
+            st->d_cold_p_tok = reinterpret_cast<int32_t*>(st->d_cold_split_slab + kOffTok);
+            static bool s_modea_logged = false;
+            if (!s_modea_logged) {
+                s_modea_logged = true;
+                std::fprintf(stderr, "haro ri569_mode_a: active=1 slab_bytes=%zu\n", kTotalBytes);
+            }
+        } else {
+            (void) cudaGetLastError();
+            if (st->ev_modea_fork) { cudaEventDestroy(st->ev_modea_fork); st->ev_modea_fork = nullptr; }
+            if (st->ev_modea_join) { cudaEventDestroy(st->ev_modea_join); st->ev_modea_join = nullptr; }
+            if (st->d_cold_split_slab) { cudaFree(st->d_cold_split_slab); st->d_cold_split_slab = nullptr; }
+        }
+    }
+
     if (want_la) {
         const uint32_t max_st = mih_->lookahead().config().max_staged_per_bank;
         st->la_max_staged = max_st;
         const size_t bank_b = static_cast<size_t>(max_st) * static_cast<size_t>(max_cold_eb);
-        bool la_ok = (cudaStreamCreateWithFlags(&st->dma_stream, cudaStreamNonBlocking) == cudaSuccess) &&
+        bool la_ok = (st->dma_stream != nullptr || cudaStreamCreateWithFlags(&st->dma_stream, cudaStreamNonBlocking) == cudaSuccess) &&
                      (cudaEventCreateWithFlags(&st->ev_join, cudaEventDisableTiming) == cudaSuccess) &&
                      (cudaMalloc(&st->d_la_stats, 5 * sizeof(unsigned long long)) == cudaSuccess);
         for (int b = 0; b < 2 && la_ok; ++b) {
@@ -11498,6 +11561,9 @@ void Verifier::destroy_partb_state() {
     if (st->dma_stream) cudaStreamDestroy(st->dma_stream);
     if (st->aux_stream) cudaStreamDestroy(st->aux_stream);
     if (st->ev_join) cudaEventDestroy(st->ev_join);
+    if (st->ev_modea_fork) cudaEventDestroy(st->ev_modea_fork);
+    if (st->ev_modea_join) cudaEventDestroy(st->ev_modea_join);
+    if (st->d_cold_split_slab) cudaFree(st->d_cold_split_slab);
     for (int b = 0; b < 2; ++b) {
         if (st->ev_fork[b]) cudaEventDestroy(st->ev_fork[b]);
         if (st->ev_ready[b]) cudaEventDestroy(st->ev_ready[b]);
@@ -11602,8 +11668,13 @@ static void haro_partb_exec_cold_moe(void* partb_ptr, haro::core::MihRuntime* mi
     const int32_t* cur_p_dst = p_dst;
     const int32_t* cur_p_tok = p_tok;
 
-    // 0. RI-586/RI-590 Compute-Near-Data Split-MoE: claim cold groups with cnt <= cnd_max_ta
+    // 0. Compute-Near-Data Split-MoE: claim cold groups with cnt <= cnd_max_ta
     // onto P-core CPU workers in parallel with GPU hot-expert execution (zero DMA staging for claimed groups).
+    const int bank = layer & 1;
+    const bool use_la = (st != nullptr && st->lookahead_ready && mih != nullptr &&
+                         st->last_prefetched_layer[bank] == layer && st->last_pack_n[bank] > 0 &&
+                         mih->lookahead().bank_dev_ptr(static_cast<uint32_t>(bank)) != nullptr);
+    const bool dma_mode_a_flag = haro::core::batch_plan727().dma_mode_a;
     const bool cnd_on = (mih != nullptr && mih->cnd_active() &&
                          layer >= 0 &&
                          n_tok > 0 && n_tok <= static_cast<int>(haro::kernels::mih::kCndMaxToks) &&
@@ -11611,6 +11682,15 @@ static void haro_partb_exec_cold_moe(void* partb_ptr, haro::core::MihRuntime* mi
                          disp.res_tier == 0 && disp.base_layer_dev != nullptr &&
                          disp.base_expert_bytes > 0 &&
                          mih->cnd_layer_base_bytes(static_cast<uint32_t>(layer)) > 0ull);
+    const bool mode_a_req = (dma_mode_a_flag && cnd_on && !use_la &&
+                             mih->hotpin_active() && mih->mih1_hotpin_global() &&
+                             mih->mih1_decode_stage_active() && st != nullptr &&
+                             st->dma_stream != nullptr && st->ev_modea_fork != nullptr &&
+                             st->ev_modea_join != nullptr && st->d_cold_gp != nullptr &&
+                             st->d_ptr_heat != nullptr && layer < st->n_layers &&
+                             cap <= static_cast<int64_t>(st->max_t) * static_cast<int64_t>(st->K) &&
+                             mih->mih1_decode_ring_ctr_layer(static_cast<uint32_t>(layer)) != nullptr);
+    bool mode_a_split = false;
     if (cnd_on) {
         const auto& csc = mih->cnd_scratch();
         if (haro::kernels::mih::cnd_ring_doorbell_cuda(
@@ -11624,21 +11704,29 @@ static void haro_partb_exec_cold_moe(void* partb_ptr, haro::core::MihRuntime* mi
                 csc.d_q4_slot,
                 csc.d_seq_ctr, csc.d_active_seq,
                 csc.d_gpu_gp, csc.d_gpu_gs, csc.d_gpu_gn, csc.d_gpu_p_dst, csc.d_gpu_p_tok,
-                mih->cnd_mailbox_dev(), cs) == 0) {
+                mih->cnd_mailbox_dev(), cs,
+                mode_a_req ? st->d_cold_gp : nullptr,
+                mode_a_req ? st->d_cold_gs : nullptr,
+                mode_a_req ? st->d_cold_gn : nullptr,
+                mode_a_req ? st->d_cold_p_dst : nullptr,
+                mode_a_req ? st->d_cold_p_tok : nullptr) == 0) {
             cur_gp = csc.d_gpu_gp;
             cur_gs = csc.d_gpu_gs;
             cur_gn = csc.d_gpu_gn;
             cur_p_dst = csc.d_gpu_p_dst;
             cur_p_tok = csc.d_gpu_p_tok;
+            mode_a_split = mode_a_req;
         }
     }
 
-    // 1. RI-366b Shadow-LRU Hot-Expert VRAM Cache remap (0 graph recaptures, 500 GB/s GDDR6X hits)
+    // 1. Shadow-LRU Hot-Expert VRAM Cache remap (0 graph recaptures, 500 GB/s GDDR6X hits)
     // In r97 hot-pin mode, slot_off_d_ ALREADY maps all K_vram (~188/256) experts directly into hotpin_vram_slab_
     // with ZERO remap kernel overhead, and disp_run.base_resident=true selects the fastest XOR-swizzled register kernel!
-    if (mih != nullptr && mih->hotpin_active()) {
+    if (mode_a_split) {
         disp_run.base_resident = true;
-        // RI-569b: In-graph coalesced uint4 cold-miss staging into mih1_dma_slab_ (reuses unused st->d_ptr_heat).
+    } else if (mih != nullptr && mih->hotpin_active()) {
+        disp_run.base_resident = true;
+        // In-graph coalesced uint4 cold-miss staging into mih1_dma_slab_ (reuses unused st->d_ptr_heat).
         if (mih->mih1_hotpin_global() && mih->mih1_decode_stage_active() && st != nullptr &&
             st->d_ptr_heat != nullptr && layer >= 0 && layer < st->n_layers &&
             cap > 0 && cap <= static_cast<int64_t>(st->max_t) * static_cast<int64_t>(st->K)) {
@@ -11668,11 +11756,7 @@ static void haro_partb_exec_cold_moe(void* partb_ptr, haro::core::MihRuntime* mi
         }
     }
 
-    // 2. RI-413 L+1 Ping-Pong Lookahead Bank acquire & remap (0 RW hazards via ev_ready/ev_done fences)
-    const int bank = layer & 1;
-    const bool use_la = (st != nullptr && st->lookahead_ready && mih != nullptr &&
-                         st->last_prefetched_layer[bank] == layer && st->last_pack_n[bank] > 0 &&
-                         mih->lookahead().bank_dev_ptr(static_cast<uint32_t>(bank)) != nullptr);
+    // 2. L+1 Ping-Pong Lookahead Bank acquire & remap (0 RW hazards via ev_ready/ev_done fences)
     if (use_la) {
         uint8_t* dev_bank = mih->lookahead().bank_dev_ptr(static_cast<uint32_t>(bank));
         cudaStreamWaitEvent(cs, st->ev_ready[bank], 0);
@@ -11686,7 +11770,41 @@ static void haro_partb_exec_cold_moe(void* partb_ptr, haro::core::MihRuntime* mi
         disp_run.shadow_exp_id = st->d_la_ids[bank];
     }
 
-    if (grouped_v2) {
+    if (mode_a_split) {
+        // Mode A (same-layer only): fork cold uint4 staging onto st->dma_stream while hot GEMV runs on cs.
+        cudaEventRecord(st->ev_modea_fork, cs);
+        cudaStreamWaitEvent(st->dma_stream, st->ev_modea_fork, 0);
+        uint32_t* ctr = mih->mih1_decode_ring_ctr_layer(static_cast<uint32_t>(layer));
+        const unsigned long long* cold_gp_run = st->d_cold_gp;
+        if (haro::kernels::mih::mih1_stage_cold_groups_cuda(
+                st->d_cold_gp, st->d_cold_gn,
+                mih->mih1_hotpin_vram_slab(), mih->hotpin_vram_bytes(),
+                mih->mih1_dma_slab(), mih->mih1_dma_ring_slots(),
+                disp.base_expert_bytes, static_cast<int>(cap),
+                ctr, st->d_ptr_heat, st->dma_stream) == 0) {
+            cold_gp_run = st->d_ptr_heat;
+        }
+        cudaEventRecord(st->ev_modea_join, st->dma_stream);
+        if (grouped_v2) {
+            (void) haro::kernels::mih::mih_expert_grouped_v2_cuda(
+                disp_run, cur_gp, cur_gs, cur_gn, cur_p_dst, cur_p_tok, cap, (int64_t) n_tok,
+                d_x_f32, hit_scratch, dst_buf, cs);
+        } else {
+            (void) haro::kernels::mih::mih_expert_grouped_cuda(
+                disp_run, cur_gp, cur_gs, cur_gn, cur_p_dst, cur_p_tok, cap, (int64_t) n_tok,
+                d_x_f32, hit_scratch, dst_buf, cs);
+        }
+        cudaStreamWaitEvent(cs, st->ev_modea_join, 0);
+        if (grouped_v2) {
+            (void) haro::kernels::mih::mih_expert_grouped_v2_cuda(
+                disp_run, cold_gp_run, st->d_cold_gs, st->d_cold_gn, st->d_cold_p_dst, st->d_cold_p_tok,
+                cap, (int64_t) n_tok, d_x_f32, hit_scratch, dst_buf, cs);
+        } else {
+            (void) haro::kernels::mih::mih_expert_grouped_cuda(
+                disp_run, cold_gp_run, st->d_cold_gs, st->d_cold_gn, st->d_cold_p_dst, st->d_cold_p_tok,
+                cap, (int64_t) n_tok, d_x_f32, hit_scratch, dst_buf, cs);
+        }
+    } else if (grouped_v2) {
         (void) haro::kernels::mih::mih_expert_grouped_v2_cuda(
             disp_run, cur_gp, cur_gs, cur_gn, cur_p_dst, cur_p_tok, cap, (int64_t) n_tok,
             d_x_f32, hit_scratch, dst_buf, cs);

@@ -1,5 +1,6 @@
 // src/prefill/kernels.cu - see include/haro/prefill/kernels.hpp.
 #include "haro/core/v095_policy.hpp"
+#include "haro/prefill/gemm.hpp"
 #include "haro/prefill/kernels.hpp"
 #include "haro/prefill/gdn_chunk.hpp"
 #include "haro/prefill/gdn_probe.hpp"
@@ -15,6 +16,7 @@
 #include <algorithm>
 
 #include <algorithm>
+#include <vector>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -32,6 +34,10 @@ constexpr int N = haro::core::kCompiledGeometry.n_embd, HC = haro::core::kCompil
 constexpr int KU = haro::core::kCompiledGeometry.n_expert_used;   // routed experts per token (10 for Flash-Next)
 constexpr int64_t FFC = haro::core::kCompiledGeometry.n_ff;   // the routed (and shared) expert width: 640 for Flash-Next
 constexpr int S = haro::core::kCompiledGeometry.ssm_state_size, HK = haro::core::kCompiledGeometry.ssm_k_heads, HV = haro::core::kCompiledGeometry.ssm_v_heads, C = haro::core::kCompiledGeometry.ssm_conv_channels;
+
+constexpr int QH=haro::core::kCompiledGeometry.n_head, QD=haro::core::kCompiledGeometry.head_dim, QW=QH*QD;
+static_assert(QH>0 && QD==256 && QW==haro::core::kCompiledGeometry.ssm_value_dim,
+              "RI721: QSA split/gate ABI must agree with the allocated GDN value width");
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -344,6 +350,18 @@ __global__ void gr_silu_kernel(const float* __restrict__ lo, uint16_t* __restric
     lo16[i] = h;
     if (lo16_lo) lo16_lo[i] = bf_lo(v, h);
 }
+// A CTA consumes one joined BF16 projection row. Match gr_silu_kernel's
+// FP32 division, exponential and activation rounding. Preserve raw injection.
+__global__ void ri728_di_extract_kernel(const float* __restrict__ joint,
+                                       uint16_t* __restrict__ lo16,float* __restrict__ inj) {
+    const int i=threadIdx.x;
+    const size_t t=blockIdx.x;
+    const float* row=joint+t*260;
+    const float x=row[i]/4.0f;
+    lo16[t*256+i]=act16(x/(1.0f+__expf(-x)));
+    if (i<4) inj[t*4+i]=row[256+i];
+}
+
 __global__ void gr_mix_kernel(const float* __restrict__ xn, const float* __restrict__ g, float* __restrict__ mixed,
                               uint16_t* __restrict__ mixed16, int64_t T, uint16_t* __restrict__ mixed_h,
                               uint16_t* __restrict__ mixed16_lo) {
@@ -391,6 +409,7 @@ __global__ void gdn_gates_kernel(const float* __restrict__ ab, const float* __re
     beta[i] = sigm(ab[t * 2 * HV + HV + h]);
 }
 // one thread per channel, walks the chunk; then a second kernel normalises
+template<int QPitch=C>
 __global__ void gdn_conv_kernel(float* __restrict__ hist, const float* __restrict__ qkv, const float* __restrict__ w,
                                 float* __restrict__ h, int64_t T) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -398,7 +417,7 @@ __global__ void gdn_conv_kernel(float* __restrict__ hist, const float* __restric
     float v0 = hist[c * 3], v1 = hist[c * 3 + 1], v2 = hist[c * 3 + 2];
     const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
     for (int64_t t = 0; t < T; ++t) {
-        const float x = qkv[t * C + c];
+        const float x = qkv[t * QPitch + c];
         const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
         h[t * C + c] = s / (1.0f + __expf(-s));
         v0 = v1; v1 = v2; v2 = x;
@@ -409,6 +428,7 @@ __global__ void gdn_conv_kernel(float* __restrict__ hist, const float* __restric
 // chunk (or the history before it) instead of carrying them - the conv reads inputs, not its own outputs, so the
 // tiles are independent. The same expression per element (so the same bits); the history is written afterwards.
 constexpr int CONV_TILE = 64;
+template<int QPitch=C>
 __global__ void gdn_conv_tiled_kernel(const float* __restrict__ hist, const float* __restrict__ qkv,
                                       const float* __restrict__ w, float* __restrict__ h, int64_t T) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -416,11 +436,11 @@ __global__ void gdn_conv_tiled_kernel(const float* __restrict__ hist, const floa
     const int64_t t0 = (int64_t) blockIdx.y * CONV_TILE;
     if (t0 >= T) return;
     const int64_t t1 = t0 + CONV_TILE < T ? t0 + CONV_TILE : T;
-    auto input = [&](int64_t t) -> float { return t >= 0 ? qkv[t * C + c] : hist[c * 3 + (int) (t + 3)]; };
+    auto input = [&](int64_t t) -> float { return t >= 0 ? qkv[t * QPitch + c] : hist[c * 3 + (int) (t + 3)]; };
     float v0 = input(t0 - 3), v1 = input(t0 - 2), v2 = input(t0 - 1);
     const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
     for (int64_t t = t0; t < t1; ++t) {
-        const float x = qkv[t * C + c];
+        const float x = qkv[t * QPitch + c];
         const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
         h[t * C + c] = s / (1.0f + __expf(-s));
         v0 = v1; v1 = v2; v2 = x;
@@ -430,17 +450,18 @@ __global__ void gdn_conv_tiled_kernel(const float* __restrict__ hist, const floa
 // are the 128 channels of one head, so for the q / k heads (block < 2 HK) the norm's sum of squares is the block's:
 // the same warp_sum, the same four partials added in the same order, the same v * rsqrtf(ss + eps) on the same
 // stored value - the same bits, without writing h and reading it back (16 tokens per round).
+template<int QPitch=C>
 __global__ void gdn_conv_l2_kernel(const float* __restrict__ hist, const float* __restrict__ qkv,
                                    const float* __restrict__ w, float* __restrict__ h, int64_t T, float eps) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t t0 = (int64_t) blockIdx.y * CONV_TILE;
     if (t0 >= T) return;
     const int64_t t1 = t0 + CONV_TILE < T ? t0 + CONV_TILE : T;
-    auto input = [&](int64_t t) -> float { return t >= 0 ? qkv[t * C + c] : hist[c * 3 + (int) (t + 3)]; };
+    auto input = [&](int64_t t) -> float { return t >= 0 ? qkv[t * QPitch + c] : hist[c * 3 + (int) (t + 3)]; };
     float v0 = input(t0 - 3), v1 = input(t0 - 2), v2 = input(t0 - 1);
     const float w0 = w[c * 4], w1 = w[c * 4 + 1], w2 = w[c * 4 + 2], w3 = w[c * 4 + 3];
     for (int64_t t = t0; t < t1; ++t) {   // gdn_conv_tiled_kernel's loop, verbatim
-        const float x = qkv[t * C + c];
+        const float x = qkv[t * QPitch + c];
         const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
         h[t * C + c] = s / (1.0f + __expf(-s));
         v0 = v1; v1 = v2; v2 = x;
@@ -473,6 +494,7 @@ __global__ void gdn_conv_l2_kernel(const float* __restrict__ hist, const float* 
 // added in another order than gdn_l2_kernel's (FP32-level difference).  The first three inputs of a run are re-read from
 // qkv (L2 hits; 3 / CONVW_TOK extra reads).  Bytes a token: 41 KB read, 41 KB written, against 114 KB for conv + l2.
 constexpr int CONVW_TOK = 32;
+template<int QPitch=C>
 __global__ void __launch_bounds__(128) gdn_conv_w_kernel(const float* __restrict__ hist, const float* __restrict__ qkv,
                                                          const float* __restrict__ w, float* __restrict__ h, int64_t T,
                                                          float eps) {
@@ -489,14 +511,18 @@ __global__ void __launch_bounds__(128) gdn_conv_w_kernel(const float* __restrict
         for (int k = 0; k < 4; ++k) wr[i][k] = w[(c0 + i) * 4 + k];
     float4 p0, p1, p2;   // inputs t - 3, t - 2, t - 1
     auto input = [&](int64_t t) -> float4 {
-        if (t >= 0) return *reinterpret_cast<const float4*>(qkv + t * C + c0);
+        if (t >= 0) return *reinterpret_cast<const float4*>(qkv + t * QPitch + c0);
         return make_float4(hist[(c0 + 0) * 3 + (int) (t + 3)], hist[(c0 + 1) * 3 + (int) (t + 3)],
                            hist[(c0 + 2) * 3 + (int) (t + 3)], hist[(c0 + 3) * 3 + (int) (t + 3)]);
     };
     p0 = input(tb - 3); p1 = input(tb - 2); p2 = input(tb - 1);
-#pragma unroll 4
+    // sm_89's tight 8192-pitch control spilled 20 B of stores and
+    // 28 B of loads with four live iterations. Keep the same float4 and
+    // accumulation order, only serialize the tight loop's iterations.
+    constexpr int unroll742 = QPitch==8192 ? 1 : 4;
+#pragma unroll (unroll742)
     for (int64_t t = tb; t < te; ++t) {
-        const float4 x = *reinterpret_cast<const float4*>(qkv + t * C + c0);
+        const float4 x = *reinterpret_cast<const float4*>(qkv + t * QPitch + c0);
         const float xv[4] = {x.x, x.y, x.z, x.w}, a0[4] = {p0.x, p0.y, p0.z, p0.w}, a1[4] = {p1.x, p1.y, p1.z, p1.w},
                     a2[4] = {p2.x, p2.y, p2.z, p2.w};
         float o[4];
@@ -519,13 +545,14 @@ __global__ void __launch_bounds__(128) gdn_conv_w_kernel(const float* __restrict
     }
 }
 // the history after the chunk: its last three inputs (the older history where the chunk is shorter than 3)
+template<int QPitch=C>
 __global__ void gdn_conv_hist_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int64_t T) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     float v[3];
     for (int k = 0; k < 3; ++k) {
         const int64_t t = T - 3 + k;
-        v[k] = t >= 0 ? qkv[t * C + c] : hist[c * 3 + (int) (t + 3)];
+        v[k] = t >= 0 ? qkv[t * QPitch + c] : hist[c * 3 + (int) (t + 3)];
     }
     hist[c * 3] = v[0]; hist[c * 3 + 1] = v[1]; hist[c * 3 + 2] = v[2];
 }
@@ -542,6 +569,111 @@ __global__ void gdn_l2_kernel(float* __restrict__ h, float eps) {
     const float ss = part[0] + part[1] + part[2] + part[3];
     x[threadIdx.x] = v * rsqrtf(ss + eps);
 }
+#if !defined(__HIPCC__)
+// HW_INVARIANT: one 128-channel head per CTA. Tiling changes
+// neither the causal input nor the warp order of gdn_l2_kernel.
+template<int QPitch=C>
+__global__ void __launch_bounds__(128) ri722_conv_fuse_kernel(
+        const float* __restrict__ hist, const float* __restrict__ qkv,
+        const float* __restrict__ w, float* __restrict__ h, int64_t T, float eps) {
+    __shared__ float part[8][4];
+    const int lane=threadIdx.x, c=blockIdx.x*128+lane;
+    const bool normalize=blockIdx.x < 2*HK;
+    const float w0=w[4*c], w1=w[4*c+1], w2=w[4*c+2], w3=w[4*c+3];
+    for (int64_t t0=int64_t(blockIdx.y)*CONV_TILE; t0<T; t0+=int64_t(gridDim.y)*CONV_TILE) {
+        auto input=[&](int64_t t) { return t>=0 ? qkv[t*QPitch+c] : hist[c*3+int(t+3)]; };
+        float v0=input(t0-3), v1=input(t0-2), v2=input(t0-1);
+        const int64_t end=T<t0+CONV_TILE ? T : t0+CONV_TILE;
+#pragma unroll 1
+        for (int64_t t=t0; t<end; t+=8) {
+            float vals[8];
+#pragma unroll
+            for (int i=0;i<8;++i) {
+                if (t+i<end) {
+                    const float x=qkv[(t+i)*QPitch+c];
+                    const float s=v0*w0 + v1*w1 + v2*w2 + x*w3;
+                    const float v=s/(1.0f+__expf(-s));
+                    v0=v1; v1=v2; v2=x;
+                    vals[i]=v;
+                    if (normalize) {
+                        const float sum=warp_sum(v*v);
+                        if ((lane&31)==0) part[i][lane>>5]=sum;
+                    } else h[(t+i)*C+c]=v;
+                }
+            }
+            if (normalize) {
+                __syncthreads();
+#pragma unroll
+                for (int i=0;i<8;++i) {
+                    if (t+i<end) {
+                        const float ss=part[i][0]+part[i][1]+part[i][2]+part[i][3];
+                        h[(t+i)*C+c]=vals[i]*rsqrtf(ss+eps);
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+}
+//, pitched specialization. Each lane owns one column across both
+// barriers. Keep the tight kernel and its register-only path unchanged.
+__global__ void __launch_bounds__(128) ri742_conv_fuse_kernel(
+        const float* __restrict__ hist, const float* __restrict__ qkv,
+        const float* __restrict__ w, float* __restrict__ h, int64_t T, float eps) {
+    constexpr int QPitch=12288;
+    __shared__ volatile float saved[8][128];
+    __shared__ float part[8][4];
+    const int lane=threadIdx.x, c=blockIdx.x*128+lane;
+    const bool normalize=blockIdx.x < 2*HK;
+    const float w0=w[4*c], w1=w[4*c+1], w2=w[4*c+2], w3=w[4*c+3];
+    for (int64_t t0=int64_t(blockIdx.y)*CONV_TILE; t0<T; t0+=int64_t(gridDim.y)*CONV_TILE) {
+        auto input=[&](int64_t t) { return t>=0 ? qkv[t*QPitch+c] : hist[c*3+int(t+3)]; };
+        float v0=input(t0-3), v1=input(t0-2), v2=input(t0-1);
+        const int64_t end=T<t0+CONV_TILE ? T : t0+CONV_TILE;
+#pragma unroll 1
+        for (int64_t t=t0; t<end; t+=8) {
+            const float* row=qkv+t*int64_t(QPitch)+c;
+#pragma unroll
+            for (int i=0;i<8;++i) {
+                if (t+i<end) {
+                    const float x=row[i*QPitch];
+                    const float s=v0*w0 + v1*w1 + v2*w2 + x*w3;
+                    const float v=s/(1.0f+__expf(-s));
+                    v0=v1; v1=v2; v2=x;
+                    if (normalize) {
+                        saved[i][lane]=v;
+                        const float sum=warp_sum(v*v);
+                        if ((lane&31)==0) part[i][lane>>5]=sum;
+                    } else h[(t+i)*C+c]=v;
+                }
+            }
+            if (normalize) {
+                __syncthreads();
+#pragma unroll
+                for (int i=0;i<8;++i) {
+                    if (t+i<end) {
+                        const float ss=part[i][0]+part[i][1]+part[i][2]+part[i][3];
+                        h[(t+i)*C+c]=saved[i][lane]*rsqrtf(ss+eps);
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+}
+template<int QPitch=C>
+static void ri722_fused_launch(float* hist,const float* qkv,const float* w,float* h,
+                               int64_t T,float eps,cudaStream_t cs) {
+    // HW_INVARIANT: grid.y max 65535, extra strips use the grid-stride loop.
+    const unsigned tiles=unsigned(std::min<int64_t>(65535,1+(T-1)/CONV_TILE));
+    if constexpr (QPitch==12288)
+        ri742_conv_fuse_kernel<<<dim3(C/128,tiles),128,0,cs>>>(hist,qkv,w,h,T,eps);
+    else
+        ri722_conv_fuse_kernel<QPitch><<<dim3(C/128,tiles),128,0,cs>>>(hist,qkv,w,h,T,eps);
+}
+#endif
+
+
 constexpr int RG = 4, RPG = S / RG;
 constexpr int CB = 32, NCB = S / CB;  // value columns per block kernel / blocks per head
 // v100/gdn-chunk: Volta-only (sm_70), inside the experimental build.  Main's recurrence kernels above are
@@ -1008,6 +1140,164 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
         for (int r = 0; r < RPG; ++r) base[r * rs] = s[j][r];
     }
 }
+// HW_INVARIANT for this specialization. Other layouts keep their dispatch.
+constexpr bool ri722_geometry = S==128 && HK==16 && HV==32 && C==8192 &&
+                                 RG==4 && CB==32 && RPG==32 && NCB==4 && GDN_TB==8;
+__device__ __forceinline__ float ri722_ordered(float x, int l) {
+    // All 32 lanes participate. The KH cross-row sum is left-associated.
+    const int c=l&7;
+    const float p0=__shfl_sync(0xffffffffu,x,c);
+    const float p1=__shfl_sync(0xffffffffu,x,8+c);
+    const float p2=__shfl_sync(0xffffffffu,x,16+c);
+    const float p3=__shfl_sync(0xffffffffu,x,24+c);
+    return ((p0+p1)+p2)+p3;
+}
+struct __align__(16) Ri722Tile {
+    float sq[2][8][4][36], sk[2][8][4][36];
+    float sv[2][8][2][32], sg[2][8][2], sb[2][8][2];
+    float d2[2][8][32];
+};
+static_assert(sizeof(Ri722Tile)==24832,"RI722 KH static shared memory");
+template<int Heads>
+__global__ void __launch_bounds__(128) ri722_kh_warp_kernel(
+        float* __restrict__ state, const float* __restrict__ h,
+        const float* __restrict__ gate, const float* __restrict__ beta,
+        float* __restrict__ oc_out, int64_t T, float* __restrict__ part) {
+    static_assert(Heads==2,"paired heads");
+    constexpr int TB=8, NT=128, QKP=32, VP=8;
+    __shared__ Ri722Tile tile;
+    const int qh=blockIdx.x/NCB, cb=blockIdx.x%NCB;
+    const int tid=threadIdx.y*32+threadIdx.x, w=tid/32, l=tid%32;
+    const int rg=l/8, c=8*w+(l&7), col=32*cb+c;
+    const size_t rs=size_t(HV)*S;
+    float s[Heads][32];
+#pragma unroll
+    for (int j=0;j<Heads;++j) {
+        const float* base=state+((size_t(rg*32)*HV+qh+j*HK)*S+col);
+#pragma unroll
+        for (int r=0;r<32;++r) s[j][r]=base[r*rs];
+    }
+    const int64_t blocks=1+(T-1)/TB;
+    auto stage=[&](int64_t k) {
+        const int b=int(k&1);
+        const int64_t t0=k*TB;
+#pragma unroll
+        for (int p=tid;p<TB*2*QKP;p+=NT) {
+            const int i=p/(2*QKP), isk=(p/QKP)&1, jj=(p%QKP)*4;
+            if (t0+i<T)
+                gdn_cp16(isk ? &tile.sk[b][i][jj/32][jj%32] : &tile.sq[b][i][jj/32][jj%32],
+                         h+(t0+i)*C+(isk?HK*S:0)+qh*S+jj);
+        }
+        const int i=tid/(Heads*VP), j=(tid/VP)%Heads, jj=(tid%VP)*4;
+        if (t0+i<T)
+            gdn_cp16(&tile.sv[b][i][j][jj],h+(t0+i)*C+2*HK*S+(qh+j*HK)*S+cb*CB+jj);
+        if (tid<2*TB*Heads) {
+            const int isb=tid/(TB*Heads), t=(tid/Heads)%TB, a=tid%Heads;
+            if (t0+t<T)
+                gdn_cp4(isb?&tile.sb[b][t][a]:&tile.sg[b][t][a],
+                        (isb?beta:gate)+(t0+t)*HV+qh+a*HK);
+        }
+    };
+    auto drain=[&](int64_t k) {
+        if (w==0) {
+            const int b=int(k&1);
+#pragma unroll
+            for (int i=0;i<TB;++i) {
+                const int64_t t=k*TB+i;
+                if (t<T) {
+                    const float score=warp_sum(tile.d2[b][i][l]);
+                    if (l==0) part[size_t(t)*gridDim.x+blockIdx.x]=score;
+                }
+            }
+        }
+    };
+    stage(0);
+    gdn_cp_commit();
+#pragma unroll 1
+    for (int64_t k=0;k<blocks;++k) {
+        // Commit an empty group so wait_group 1 completes the current tile.
+        // Publish before staging k+1. Issuing that copy earlier would race
+        // the slowest warp's last read of k-1 after eliminating per-row barriers.
+        gdn_cp_commit();
+        gdn_cp_wait_prev();
+        __syncthreads();
+        if (k+1<blocks) {
+            stage(k+1);
+            gdn_cp_commit();
+        }
+        if (k) drain(k-1);
+        const int b=int(k&1), n=int(T-k*TB<TB?T-k*TB:TB);
+#pragma unroll 1
+        for (int i=0;i<n;++i) {
+            const int64_t t=k*TB+i;
+            float kc[32], g[Heads], kv[Heads], delta[Heads], o[Heads];
+#pragma unroll
+            for (int r=0;r<32;++r) kc[r]=tile.sk[b][i][rg][r];
+#pragma unroll
+            for (int j=0;j<Heads;++j) {
+                g[j]=__expf(tile.sg[b][i][j]); kv[j]=0.0f; o[j]=0.0f;
+            }
+#pragma unroll
+            for (int r=0;r<32;++r)
+#pragma unroll
+                for (int j=0;j<Heads;++j) kv[j]=fmaf(s[j][r],kc[r],kv[j]);
+#pragma unroll
+            for (int j=0;j<Heads;++j) {
+                const float kv_col=ri722_ordered(kv[j],l);
+                delta[j]=(tile.sv[b][i][j][c]-g[j]*kv_col)*tile.sb[b][i][j];
+            }
+            if (rg==0) {
+                float d2=0.0f;
+#pragma unroll
+                for (int j=0;j<Heads;++j) d2=fmaf(delta[j],delta[j],d2);
+                tile.d2[b][i][c]=d2;
+            }
+#pragma unroll
+            for (int r=0;r<32;++r) {
+                const float qr=tile.sq[b][i][rg][r];
+#pragma unroll
+                for (int j=0;j<Heads;++j) {
+                    s[j][r]=fmaf(g[j],s[j][r],kc[r]*delta[j]);
+                    o[j]=fmaf(s[j][r],qr,o[j]);
+                }
+            }
+#pragma unroll
+            for (int j=0;j<Heads;++j) {
+                const float sum=ri722_ordered(o[j],l);
+                if (rg==j) oc_out[t*HV*S+(qh+j*HK)*S+col]=sum*rsqrtf((float)S);
+            }
+        }
+    }
+    __syncthreads();
+    drain(blocks-1);
+#pragma unroll
+    for (int j=0;j<Heads;++j) {
+        float* base=state+((size_t(rg*32)*HV+qh+j*HK)*S+col);
+#pragma unroll
+        for (int r=0;r<32;++r) base[r*rs]=s[j][r];
+    }
+}
+static bool ri722_resident() {
+    if (!ri722_geometry) return false;
+    int dev=-1;
+    if (cudaGetDevice(&dev)!=cudaSuccess) { (void)cudaGetLastError(); return false; }
+    static thread_local int last=-1;
+    static thread_local bool ok=false;
+    if (dev==last) return ok;
+    int major=0, sms=0, per=0;
+    cudaFuncAttributes a{};
+    ok=cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,dev)==cudaSuccess && major>=8 &&
+       cudaDeviceGetAttribute(&sms,cudaDevAttrMultiProcessorCount,dev)==cudaSuccess &&
+       cudaFuncGetAttributes(&a,ri722_kh_warp_kernel<2>)==cudaSuccess &&
+       a.localSizeBytes==0 && a.sharedSizeBytes==sizeof(Ri722Tile) &&
+       cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per,ri722_kh_warp_kernel<2>,128,0)==cudaSuccess &&
+       int64_t(per)*sms>=HK*NCB;
+    if (!ok) (void)cudaGetLastError();
+    last=dev;
+    return ok;
+}
+
+
 // gdn_rec_kh_kernel where it pays: a CUDA card with cp.async (sm_80+) that holds all 64 of its blocks at once (each
 // walks the whole chunk, so blocks left for a second wave would double the time).  The busiest SM sets the pace: from
 // 64 SMs up this kernel has one block per SM, below that two on some SMs, while the kernel before has ceil(192 / SMs).
@@ -2360,7 +2650,7 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
     _Float16* tp = reinterpret_cast<_Float16*>(y);
     _Float16* h16 = reinterpret_cast<_Float16*>(hbuf);   // the FP32 h buffer holds the FP16 one
     gdn_conv_l2_h16_kernel<<<dim3(C / 128, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE)), 128, 0, s>>>(history, qkv, conv_w, h16, T, l2eps);
-    gdn_conv_hist_kernel<<<C / 128, 128, 0, s>>>(history, qkv, T);   // the history after the chunk (the conv above read the old one)
+    gdn_conv_hist_kernel<C><<<C / 128, 128, 0, s>>>(history, qkv, T);   // the history after the chunk (the conv above read the old one)
     gdn_w12_prep_kernel<true><<<dim3(HK, (unsigned) nch), 32 * GW_VPK, 0, s>>>(nullptr, h16, gate, beta, tp, T);
     static const bool lb = [] { const char* v = std::getenv("HARO_GDN_W12_LB"); return v == nullptr || std::atoi(v) != 0; }();
     if (lb)
@@ -2373,6 +2663,7 @@ bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float
     return true;
 }
 #endif   // __HIPCC__
+template<int ZPitch=HV*S>
 __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                          float eps, float* __restrict__ y, uint16_t* __restrict__ y16,
                                                          int64_t ld16) {
@@ -2385,7 +2676,7 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
     if ((col & 31) == 0) wsum[col >> 5] = sp;
     __syncthreads();
     const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-    const float v = oc * rsqrtf(ss / (float) S + eps) * gamma[col] * sigm(z[t * HV * S + head * S + col]);
+    const float v = oc * rsqrtf(ss / (float) S + eps) * gamma[col] * sigm(z[t * ZPitch + head * S + col]);
     y16[(size_t) t * ld16 + (size_t) head * S + col] = hf(v);   // (the FP32 normalized value is not stored: nothing reads it)
 }
 
@@ -2736,18 +3027,98 @@ __global__ void __launch_bounds__(256) rms_rope_tqt_rot128_rows_kernel(
         *reinterpret_cast<float4*>(o) = make_float4(v[0], v[1], v[2], v[3]);
     }
 }
-__global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * 24 * 256) return;
-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
-    q[i] = qf[t * 24 * 512 + h * 512 + d];
+// One CTA owns all four streams of one token. The channel
+// loop is deliberately serial, the eight bo loads stay outside it.
+template<bool Norm>
+__device__ __forceinline__ void ri721_write_body(
+    float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj,
+    int64_t inj_ld, const float* __restrict__ w, float eps, float* __restrict__ rs_out,
+    uint16_t* __restrict__ xn16, int64_t ldx, bool f16img, float* sh) {
+    const int64_t t = blockIdx.x, u = threadIdx.x;
+    float b[8];
+#pragma unroll
+    for (int i=0; i<8; ++i) b[i] = bo[t*2048 + u + 256*i];
+#pragma unroll 1
+    for (int c=0; c<4; ++c) {
+        const int64_t row = 4*t+c;
+        const float sc = 2.0f * sigm(inj[t*inj_ld+c] / (float)HC);
+        float v[8], ss = 0.0f;
+#pragma unroll
+        for (int i=0; i<8; ++i) {
+            const int64_t j = row*2048 + u + 256*i;
+            const float x = fmaf(b[i], sc, R[j]);
+            R[j] = x;
+            if constexpr (Norm) {
+                v[i] = x;
+                ss += x*x;
+            }
+        }
+        if constexpr (Norm) {
+            const float rs = rsqrtf(block_sum(ss, sh) / (float)N + eps);
+            if (u == 0) rs_out[row] = rs;
+#pragma unroll
+            for (int i=0; i<8; ++i) {
+                const int64_t d = u + 256*i;
+                const float y = v[i] * rs * w[c*2048+d];
+                const uint16_t hi = act16(y);
+                xn16[t*ldx+c*2048+d] = f16img ? bf_to_hf_conv(hi) : hi;
+            }
+        }
+    }
 }
-__global__ void gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
-                                 int64_t T, int64_t ld16) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * 24 * 256) return;
-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
-    o16[t * ld16 + h * 256 + d] = hf(a[i] * (1.0f / (1.0f + expf(-qf[t * 24 * 512 + h * 512 + 256 + d]))));
+
+__global__ void __launch_bounds__(256) ri721_write_norm_kernel(
+    float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w,
+    float eps, float* rs, uint16_t* image, int64_t ldx, bool f16img) {
+    __shared__ float sh[32];
+    ri721_write_body<true>(R,bo,inj,inj_ld,w,eps,rs,image,ldx,f16img,sh);
+}
+__global__ void __launch_bounds__(256) ri721_write_plain_kernel(
+    float* R, const float* bo, const float* inj, int64_t inj_ld) {
+    ri721_write_body<false>(R,bo,inj,inj_ld,nullptr,0.0f,nullptr,nullptr,0,false,nullptr);
+}
+
+// Half-open live spans, including inter-row padding. Check arithmetic
+// before narrowing or computing addresses, also for borrowed scratch.
+struct Ri721Spans {
+    uintptr_t lo[6], hi[6];
+    int count = 0;
+    template<class T>
+    bool add(const T* p,int64_t rows,int64_t width,int64_t pitch) {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(p);
+        if (!p || base%alignof(T) || rows<=0 || width<=0 || pitch<width || count>=6) return false;
+        const uint64_t room = (UINTPTR_MAX-base)/sizeof(T);
+        if (uint64_t(width)>room || uint64_t(rows-1)>(room-width)/pitch) return false;
+        const uintptr_t end = base+((rows-1)*pitch+width)*sizeof(T);
+        for (int i=0;i<count;++i) if (base<hi[i] && end>lo[i]) return false;
+        lo[count]=base; hi[count++]=end;
+        return true;
+    }
+};
+
+template<int Heads>
+bool ri721_extent(int64_t T,int64_t pitch,int64_t capacity,int64_t allocated) {
+    constexpr int64_t W=int64_t(Heads)*QD;
+    // HW_INVARIANT: CUDA grid.x has at most INT32_MAX blocks on sm_86/89.
+    // Sizes are in elements. A padded image has at most one extra 64-half line.
+    return T>=0 && T<=capacity && T<=INT32_MAX/Heads && pitch>=W &&
+           pitch<=allocated && allocated<=W+64 &&
+           uint64_t(capacity)<=(SIZE_MAX-511)/(2*W*sizeof(float));
+}
+template<int Heads>
+__global__ void split_q_kernel(const float* __restrict__ qf,float* __restrict__ q,int64_t T) {
+    const int64_t b=blockIdx.x, d=threadIdx.x;
+    if (b>=T*Heads) return;
+    const int64_t i=b*QD+d, j=b*(2*QD)+d;
+    q[i]=qf[j];
+}
+template<int Heads>
+__global__ void gate_attn_kernel(const float* __restrict__ a,const float* __restrict__ qf,
+                                 uint16_t* __restrict__ o16,int64_t T,int64_t pitch16) {
+    const int64_t b=blockIdx.x, d=threadIdx.x;
+    if (b>=T*Heads) return;
+    const int64_t t=b/Heads, h=b%Heads, i=b*QD+d, j=b*(2*QD)+d;
+    o16[t*pitch16+h*QD+d]=hf(a[i]*(1.0f/(1.0f+expf(-qf[j+QD]))));
 }
 
 // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
@@ -2950,6 +3321,7 @@ __device__ __forceinline__ void uc_mma(float (&d)[4], const unsigned (&a)[4], un
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 #endif
+template<bool Stage742>
 __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* __restrict__ lo16,
                                                               const uint16_t* __restrict__ wu,
                                                               const float* __restrict__ R, const float* __restrict__ rs,
@@ -2965,6 +3337,20 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
     // reads run along rows)
     const int64_t t0 = (int64_t) blockIdx.y * UC_BM;
     const int d0 = blockIdx.x * UC_BD;
+    // No extra stage or barrier. Full-CTA initialization precedes the
+    // first stage wait. The same pairs of epilogue columns consume these values.
+    __shared__ __align__(16) float norm742[HC][UC_BD];
+    __shared__ float scale742[UC_BM][HC];
+    if constexpr (Stage742) {
+        static_assert(UC_BM==128 && UC_BD==32 && HC==4);
+        if (tid<128) norm742[tid/32][tid%32]=w[(tid/32)*N+d0+tid%32];
+#pragma unroll
+        for (int j=0;j<2;++j) {
+            const int u=tid+256*j;
+            const int64_t row=t0+u/4;
+            scale742[u/4][u%4]=row<T ? rs[row*HC+u%4] : 0.f;
+        }
+    }
     // the epilogue's R rows (128 tokens x 4 streams x 128 bytes) asked into L2 now, so they arrive under the GEMM
     for (int i = tid; i < UC_BM * HC; i += 256) {
         const int64_t t = t0 + i / HC;
@@ -3033,8 +3419,10 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
 #pragma unroll
                 for (int c = 0; c < HC; ++c) {
                     const float2 r2 = *reinterpret_cast<const float2*>(R + t * D + c * N + d);
-                    const float2 w2 = *reinterpret_cast<const float2*>(w + c * N + d);
-                    const float rsc = rs[t * HC + c];
+                    const float2 w2 = Stage742
+                        ? *reinterpret_cast<const float2*>(&norm742[c][d-d0])
+                        : *reinterpret_cast<const float2*>(w+c*N+d);
+                    const float rsc = Stage742 ? scale742[t-t0][c] : rs[t*HC+c];
                     const float x0 = r2.x * rsc * w2.x, x1 = r2.y * rsc * w2.y;   // gr_mix_r_kernel's order
                     sm[0] = fmaf(x0, sigm(acc[mt][c][s][h * 2 + 0]), sm[0]);
                     sm[1] = fmaf(x1, sigm(acc[mt][c][s][h * 2 + 1]), sm[1]);
@@ -3166,8 +3554,13 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         cudaGetLastError();
     }
     if (ok_dev[dev] != 1) return false;
-    gr_upmix_cuda_kernel<<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
-        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+    const dim3 grid(N/UC_BD,unsigned(1+(T-1)/UC_BM));
+    if (haro::v095::ri708().upmix742)
+        gr_upmix_cuda_kernel<true><<<grid,256,0,(cudaStream_t)stream>>>(
+            lo16,w_up,R,rs,w_norm,mixed,mixed16,mixed_h,T);
+    else
+        gr_upmix_cuda_kernel<false><<<grid,256,0,(cudaStream_t)stream>>>(
+            lo16,w_up,R,rs,w_norm,mixed,mixed16,mixed_h,T);
     check("gr_upmix");
     return true;
 #endif
@@ -3186,6 +3579,11 @@ void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t 
         R, bo, inj, inj_ld, v_l, s_l, on, mode, w_norm_next, eps, rs, xn16, xn16_lo, ldx > 0 ? ldx : D, f16img ? 1 : 0);
     check("gr_write_cvec_norm_rs");
 }
+void ri728_extract(const float* joint,uint16_t* lo16,float* inj,int64_t rows,void* stream) {
+    ri728_di_extract_kernel<<<(unsigned)rows,256,0,(cudaStream_t)stream>>>(joint,lo16,inj);
+    check("RI728 HC extraction");
+}
+
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
     gr_silu_kernel<<<blocks_for(T * LR), 256, 0, (cudaStream_t) stream>>>(lo, lo16, lo16_lo, T * LR);
     check("gr_silu");
@@ -3207,33 +3605,74 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
     gdn_gates_kernel<<<blocks_for(T * HV), 256, 0, (cudaStream_t) stream>>>(ab, dt, ssm_a, gate, beta, T);
     check("gdn_gates");
 }
-void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream) {
-    static const bool serial = std::getenv("HARO_GDN_CONV_SERIAL") != nullptr;   // the old walk (A/B)
-    if (serial || T <= CONV_TILE) {
-        gdn_conv_kernel<<<C / 128, 128, 0, (cudaStream_t) stream>>>(history, qkv, conv_w, h, T);
-    } else {
-        static const int fused_mode = [] { const char* v = std::getenv("HARO_GDN_CONVL2"); return v ? std::atoi(v) : 0; }();
-        const bool fused = fused_mode != 0;
-        if (fused_mode >= 2) {
-            gdn_conv_w_kernel<<<dim3(C / 128, (unsigned) ((T + 4 * CONVW_TOK - 1) / (4 * CONVW_TOK))), 128, 0,
-                                (cudaStream_t) stream>>>(history, qkv, conv_w, h, T, eps);
-            gdn_conv_hist_kernel<<<C / 128, 128, 0, (cudaStream_t) stream>>>(history, qkv, T);
-            check("gdn_conv");
-            return;
-        }
-        if (fused) {
-            gdn_conv_l2_kernel<<<dim3(C / 128, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE)), 128, 0,
-                                 (cudaStream_t) stream>>>(history, qkv, conv_w, h, T, eps);
-            gdn_conv_hist_kernel<<<C / 128, 128, 0, (cudaStream_t) stream>>>(history, qkv, T);
-            check("gdn_conv");
-            return;
-        }
-        gdn_conv_tiled_kernel<<<dim3(C / 128, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE)), 128, 0,
-                                (cudaStream_t) stream>>>(history, qkv, conv_w, h, T);
-        gdn_conv_hist_kernel<<<C / 128, 128, 0, (cudaStream_t) stream>>>(history, qkv, T);
+bool ri728_views_ok() {
+#if defined(__HIPCC__) || defined(HARO_EXPERIMENTAL_SM60)
+    return false;
+#else
+    // The serial scan and TC probes can inline a tightly packed Z consumer.
+    return !std::getenv("HARO_GDN_REC_HEADS") && !gdn_probe_get();
+#endif
+}
+
+template<int QPitch>
+static void conv728(float* history,const float* qkv,const float* conv_w,float* h,
+                 int64_t T,float eps,void* stream,Ri722Meter* meter) {
+    const cudaStream_t cs=(cudaStream_t)stream;
+    static const bool serial=std::getenv("HARO_GDN_CONV_SERIAL")!=nullptr;
+    static const int inherited=[] {
+        const char* v=std::getenv("HARO_GDN_CONVL2");
+        return v ? std::atoi(v) : 0;
+    }();
+    const auto& cfg=haro::v095::ri708();
+    const int mode=(meter && cfg.conv_mode>=0) ? cfg.conv_mode :
+                   (meter && cfg.conv_fuse) ? 0 : inherited;
+    if (meter) {
+        meter->mark(Ri722Meter::Conv);
+        meter->conv_mode=mode;
+        ++meter->calls;
+        meter->rows+=T;
+        meter->last_t=T;
+        if (T>meter->max_t) meter->max_t=T;
     }
-    gdn_l2_kernel<<<dim3(2 * HK, (unsigned) T), S, 0, (cudaStream_t) stream>>>(h, eps);
+#if !defined(__HIPCC__)
+    if (meter && cfg.conv_fuse && !serial && mode==0 && T>0 && ri722_geometry) {
+        ri722_fused_launch<QPitch>(history,qkv,conv_w,h,T,eps,cs);
+        ++meter->fused;
+        meter->fused_rows+=T;
+        meter->mark(Ri722Meter::History);
+        gdn_conv_hist_kernel<QPitch><<<C/128,128,0,cs>>>(history,qkv,T);
+        check("ri722_conv");
+        return;
+    }
+#endif
+    if (serial || T<=CONV_TILE) {
+        if (meter) ++meter->serial;
+        gdn_conv_kernel<QPitch><<<C/128,128,0,cs>>>(history,qkv,conv_w,h,T);
+    } else {
+        if (mode>=2)
+            gdn_conv_w_kernel<QPitch><<<dim3(C/128,(unsigned)((T+4*CONVW_TOK-1)/(4*CONVW_TOK))),128,0,cs>>>(
+                    history,qkv,conv_w,h,T,eps);
+        else if (mode!=0)
+            gdn_conv_l2_kernel<QPitch><<<dim3(C/128,(unsigned)((T+CONV_TILE-1)/CONV_TILE)),128,0,cs>>>(
+                    history,qkv,conv_w,h,T,eps);
+        else
+            gdn_conv_tiled_kernel<QPitch><<<dim3(C/128,(unsigned)((T+CONV_TILE-1)/CONV_TILE)),128,0,cs>>>(
+                    history,qkv,conv_w,h,T);
+        if (meter) meter->mark(Ri722Meter::History);
+        gdn_conv_hist_kernel<QPitch><<<C/128,128,0,cs>>>(history,qkv,T);
+        if (mode!=0) { check("gdn_conv"); return; }
+    }
+    if (meter) meter->mark(Ri722Meter::Norm);
+    gdn_l2_kernel<<<dim3(2*HK,(unsigned)T),S,0,cs>>>(h,eps);
     check("gdn_conv");
+}
+void ri722_conv(float* history,const float* qkv,const float* conv_w,float* h,
+                int64_t T,float eps,void* stream,Ri722Meter* meter,bool joined728) {
+    if (joined728) conv728<C+HV*S>(history,qkv,conv_w,h,T,eps,stream,meter);
+    else conv728<C>(history,qkv,conv_w,h,T,eps,stream,meter);
+}
+void gdn_conv(float* history,const float* qkv,const float* conv_w,float* h,int64_t T,float eps,void* stream) {
+    ri722_conv(history,qkv,conv_w,h,T,eps,stream,nullptr);
 }
 // HARO_GDN_STATE_BF16=1 prefill unpack/pack kernels (2 us/layer; keeps 100% full FP32 accumulation inside every chunk!)
 __global__ void gdn_pf_bf16_to_f32_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst, int64_t n) {
@@ -3248,7 +3687,7 @@ __global__ void gdn_pf_f32_to_bf16_kernel(const float* __restrict__ src, uint16_
         else { u += 0x7fffu + ((u >> 16) & 1u); dst[i] = (uint16_t) (u >> 16); }
     }
 }
-// RI-351a Q8-128 GDN prefill unpack/pack kernels (per-column-128 int8 + FP16 scale = 532,480 B/layer; full FP32 inside chunk!)
+// Q8-128 GDN prefill unpack/pack kernels (per-column-128 int8 + FP16 scale = 532,480 B/layer; full FP32 inside chunk!)
 __global__ void __launch_bounds__(128) gdn_pf_q8_to_f32_kernel(const uint8_t* __restrict__ src, float* __restrict__ dst) {
     const int hc = (int) blockIdx.x;   // head * S + col in [0, HV * S)
     const int r = (int) threadIdx.x;   // 0..127
@@ -3335,9 +3774,10 @@ static float* gdn_surp_part_scratch(size_t need_floats, cudaStream_t cs) {
 }
 static void gdn_recurrence_impl(int variant, float* state, const float* h, const float* gate, const float* beta,
                                 const float* z, const float* gamma, float eps, float* y, uint16_t* y16, int64_t T,
-                                void* stream, int64_t ld16, bool with_out, float* delta_sq_out = nullptr) {
+                                void* stream, int64_t ld16, bool with_out, float* delta_sq_out = nullptr, Ri722Meter* meter=nullptr,bool joined728=false) {
     float* const orig_state = state;
     const int state_fmt = pf_gdn_state_fmt();
+    if (meter) meter->state_fmt=state_fmt;
     if (state_fmt == 2) {
         float* tmp = pf_gdn_bf16_scratch();
         gdn_pf_q8_to_f32_kernel<<<(unsigned) (HV * S), S, 0, (cudaStream_t) stream>>>(
@@ -3382,7 +3822,7 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
         if (T > 0) {
             gdn_rec_quad_kernel<<<HV * (S / QCB), QTH, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
             if (with_out)
-                gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
+                gdn_out_norm_kernel<HV*S><<<dim3((unsigned) T, HV), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
         }
         return;
     }
@@ -3449,7 +3889,7 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
             gdn_rec_cols_pipe_kernel<<<HV * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(
                 state, h + T64 * C, gate + T64 * HV, beta + T64 * HV, y + T64 * (size_t) HV * S, T - T64);
         if (with_out)
-            gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
+            gdn_out_norm_kernel<HV*S><<<dim3((unsigned) T, HV), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
     } else if (warp_rec) {
         // =2: the 4-accumulator chain split on the pipelined structure (FP32-level, not bit-exact);
         // =1: the sync-free bit-exact warp reduction (measured slower - kept as the bitwise control)
@@ -3459,7 +3899,7 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
         else
             gdn_rec_cols_warp_kernel<<<HV * NCB, S, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
         if (with_out)
-            gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
+            gdn_out_norm_kernel<HV*S><<<dim3((unsigned) T, HV), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
     } else
 #endif
     if ((serial && with_out) || T <= 0 || variant == 2) {   // the fused kernel needs z/gamma: only with the output
@@ -3487,7 +3927,7 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
         static const bool tc_fuse = [] { const char* v = std::getenv("HARO_GDN_TC_FUSE"); return v == nullptr || std::atoi(v) != 0; }();
         const GdnTcNorm tcn = {z, gamma, eps, y16, ld16};
         const int tcl = gdn_tc_tiles();
-        const GdnTcNorm* tcnp = with_out && tc_fuse && tcl == 1 ? &tcn : nullptr;   // 2 tiles a head: the norm kernel (a head's norm spans both)
+        const GdnTcNorm* tcnp = with_out && !joined728 && tc_fuse && tcl == 1 ? &tcn : nullptr;   // 2 tiles a head: the norm kernel (a head's norm spans both)
         if (force != kGdnAuto) {
             if (force == kGdnTc || force == kGdnTcSplit || force == kGdnTcS2 || force == kGdnTcS1) {
                 const bool sp = force != kGdnTc;
@@ -3512,8 +3952,11 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                 sel = kGdnCols;
             } else why = "unknown path";
         } else {
-            static const bool wy_score = haro::v095::enabled("HARO_PREFILL_WY_SCORE");
-            static const bool reassoc = haro::v095::enabled("HARO_PREFILL_WY_REASSOC");
+            const int wy_cli=haro::v095::ri708().wy;
+            static const bool wy_env=haro::v095::enabled("HARO_PREFILL_WY_SCORE");
+            static const bool re_env=haro::v095::enabled("HARO_PREFILL_WY_REASSOC");
+            const bool wy_score=wy_cli<0 ? wy_env : wy_cli==1;
+            const bool reassoc=wy_cli<0 && re_env;
             const bool requested = wy_score && delta_sq_out && T >= kGdnChunkedMin;
             // Triangular solves and 16-column score groups reassociate FP32.
             // Reserve them for explicit drift tests, including two-wave GPUs.
@@ -3556,11 +3999,32 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                 const int dp = part != nullptr ? 1 : 0;
                 int nblk = 0;
                 if (pipe && gdn_keyhead_ok()) {   // the value heads of a key head in one thread (same bits)
-                    if (requested && dp && gdn_keyhead_ok<true>()) {
+                    // Only ordinary scored prefill receives a meter. Do not
+                    // redirect probes, reduced state, missing scratch or forced paths.
+                    const bool warp=meter && haro::v095::ri708().kh_warp &&
+                        with_out && variant==0 && !pr && state_fmt==0 && T>0 &&
+                        dp && delta_sq_out && ri722_geometry && ri722_resident();
+                    const bool delayed=!warp && requested && dp && gdn_keyhead_ok<true>();
+                    if (meter) {
+                        const int64_t tiles=1+(T-1)/GDN_TB;
+                        meter->tiles+=tiles;
+                        meter->barriers+=warp?tiles+1:delayed?T+2*tiles:2*T+tiles;
+                        if (dp) meter->scored+=T;
+                        if (warp) ++meter->warp;
+                        else if (delayed) ++meter->delayed;
+                        else ++meter->stock;
+                        meter->mark(Ri722Meter::Kh);
+                    }
+                    if (warp) {
+                        ri722_kh_warp_kernel<2><<<HK*NCB,dim3(CB,RG),0,cs>>>(
+                                state,h,gate,beta,y,T,part);
+                    } else if (delayed) {
                         gdn_rec_kh_kernel<true><<<HK * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T, dsq, dp);
+                        if (haro::v095::ri708().active()) ++haro::v095::ri708_trace().ordered;
                         haro::v095::trace("wy_score_ordered_kh", T, HK * NCB);
                     } else {
                         gdn_rec_kh_kernel<false><<<HK * NCB, dim3(CB, RG), 0, cs>>>(state, h, gate, beta, y, T, dsq, dp);
+                        if (haro::v095::ri708().active()) ++haro::v095::ri708_trace().control;
                         if (requested) haro::v095::trace("wy_score_fallback_kh", T, dp);
                     }
                     sel = kGdnKeyHead;
@@ -3577,6 +4041,7 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                 if (requested && sel != kGdnKeyHead) haro::v095::trace("wy_score_fallback_cols", T, nblk);
                 if (part != nullptr && T > 0) {
                     const unsigned nb = (unsigned) std::min<int64_t>((T + 255) / 256, 1024);
+                    if (meter) meter->mark(Ri722Meter::Reduce);
                     gdn_surp_reduce_kernel<<<nb, 256, 0, cs>>>(part, nblk, T, delta_sq_out);
                 }
                 if (wanted == kGdnAuto) wanted = sel;
@@ -3591,8 +4056,13 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
         else
             gdn_rec_cols_kernel<<<HV * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
 #endif
-        if (with_out && !normed_any)
-            gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S, 0, (cudaStream_t) stream>>>(z, gamma, eps, y, y16, ld16);
+        if (meter && with_out && !normed_any) meter->mark(Ri722Meter::Out);
+        if (with_out && !normed_any) {
+            if (joined728)
+                gdn_out_norm_kernel<C+HV*S><<<dim3((unsigned)T,HV),S,0,(cudaStream_t)stream>>>(z,gamma,eps,y,y16,ld16);
+            else
+                gdn_out_norm_kernel<HV*S><<<dim3((unsigned)T,HV),S,0,(cudaStream_t)stream>>>(z,gamma,eps,y,y16,ld16);
+        }
     }
     check("gdn_recurrence");
 }
@@ -3601,15 +4071,20 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
                             void* stream, int64_t ld16) {
     gdn_recurrence_impl(variant, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16, /*with_out=*/true);
 }
-void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
+void ri722_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
                     const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream, int64_t ld16,
-                    float* delta_sq_out) {
+                    float* delta_sq_out, Ri722Meter* meter,bool joined728) {
     // Aurora (S23): four lanes per column + the grid-stride norm, the same bits (tests/hip/gdn_rec_head.cpp);
     // HARO_GDN_HEAD=1 (on by default on gfx1151; off with HARO_GDN_HEAD=0 or HARO_GDN_REC_HEADS) takes them
     // (AMD builds only; the arch defaults set HARO_GDN_HEAD=1 on gfx1151 and leave other cards on the earlier kernels)
     static const bool head = [] { const char* v = std::getenv("HARO_GDN_HEAD"); return v != nullptr && std::atoi(v) != 0; }();
     static const bool serial = std::getenv("HARO_GDN_REC_HEADS") != nullptr;
-    gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16, true, delta_sq_out);
+    gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16, true, delta_sq_out,meter,joined728);
+}
+void gdn_recurrence(float* state,const float* h,const float* gate,const float* beta,const float* z,
+                    const float* gamma,float eps,float* y,uint16_t* y16,int64_t T,void* stream,int64_t ld16,
+                    float* delta_sq_out) {
+    ri722_recurrence(state,h,gate,beta,z,gamma,eps,y,y16,T,stream,ld16,delta_sq_out,nullptr);
 }
 /// KVA: the same recurrence, bit for bit, without the output normalisation (its readers - the output projection
 /// and the gated residual write - have no consumer when only the state advances).  `y` is still the scratch the
@@ -3912,14 +4387,577 @@ void rms_rope_tqt_rot128_rows(const float* in, int64_t in_ts, int64_t in_hs, flo
             in, in_ts, in_hs, out, out_ts, w, heads, eps, pos0, ap, haro::kernels::mrope_table(), rt);
     check("rms_rope_tqt_rot128_rows");
 }
+bool ri721_qsa_views(const float* qf,const float* q,const float* a,const uint16_t* o,
+                     int64_t T,int64_t capacity,int64_t ld16,int64_t allocated) {
+    const int64_t pitch=ld16==0 ? QW : ld16;
+    if (!ri721_extent<QH>(T,pitch,capacity,allocated)) return false;
+    Ri721Spans s;
+    return !T || (s.add(qf,T,2*QW,2*QW) && s.add(q,T,QW,QW) &&
+                  s.add(a,T,QW,QW) && s.add(o,T,QW,pitch));
+}
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
-    split_q_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);
+    if (!T) return;
+    Ri721Spans s;
+    if (!ri721_extent<QH>(T,QW,T,QW) || !s.add(q_full,T,2*QW,2*QW) || !s.add(q,T,QW,QW)) {
+        haro::core::exit_device_error("prefill split_q", "invalid RI721 input, extent or alias");
+        return;
+    }
+    split_q_kernel<QH><<<unsigned(T*QH),QD,0,(cudaStream_t)stream>>>(q_full,q,T);
     check("split_q");
 }
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16) {
-    gate_attn_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T,
-                                                                                ld16 > 0 ? ld16 : 24 * 256);
+    const int64_t pitch=ld16==0 ? QW : ld16;
+    Ri721Spans s;
+    if (!ri721_extent<QH>(T,pitch,T,pitch) ||
+        (T && (!s.add(q_full,T,2*QW,2*QW) || !s.add(attn,T,QW,QW) || !s.add(out16,T,QW,pitch)))) {
+        haro::core::exit_device_error("prefill gate_attn", "invalid RI721 input, extent, alias or pitch");
+        return;
+    }
+    if (!T) return;
+    gate_attn_kernel<QH><<<unsigned(T*QH),QD,0,(cudaStream_t)stream>>>(attn,q_full,out16,T,pitch);
     check("gate_attn");
+}
+
+bool ri721_hc_views(const float* R,const float* bo,const float* inj,int64_t inj_ld,
+                     int64_t T,const float* w,const float* rs,const uint16_t* image,
+                     int64_t ldx,bool f16img) {
+    if (N!=2048 || HC!=4 || T<1 || T>INT32_MAX || inj_ld<HC) return false;
+    if (ldx==0) ldx=D;
+    Ri721Spans s;
+    if (!s.add(R,T,D,D) || !s.add(bo,T,N,N) || !s.add(inj,T,HC,inj_ld)) return false;
+    if (!w && !rs && !image) return !f16img;
+    return (ldx==D || (ldx==D+64 && !f16img)) &&
+           s.add(w,1,D,D) && s.add(rs,T,HC,HC) && s.add(image,T,D,ldx);
+}
+void gr_write_norm_rs_reuse(float* R,const float* bo,const float* inj,int64_t inj_ld,const float* w,float eps,
+                            float* rs,uint16_t* image,int64_t T,void* stream,uint16_t* low,int64_t ldx,bool f16img) {
+    if (!T) return;
+    if (!w || low || !ri721_hc_views(R,bo,inj,inj_ld,T,w,rs,image,ldx,f16img)) {
+        haro::core::exit_device_error("RI721 fused", "invalid live views");
+        return;
+    }
+    ri721_write_norm_kernel<<<unsigned(T),256,0,(cudaStream_t)stream>>>
+        (R,bo,inj,inj_ld,w,eps,rs,image,ldx==0 ? D : ldx,f16img);
+    check("gr_write_norm_rs_reuse");
+}
+void gr_write_reuse(float* R,const float* bo,const float* inj,int64_t inj_ld,int64_t T,void* stream) {
+    if (!T) return;
+    if (!ri721_hc_views(R,bo,inj,inj_ld,T,nullptr,nullptr,nullptr,0,false)) {
+        haro::core::exit_device_error("RI721 plain", "invalid live views");
+        return;
+    }
+    ri721_write_plain_kernel<<<unsigned(T),256,0,(cudaStream_t)stream>>>(R,bo,inj,inj_ld);
+    check("gr_write_reuse");
+}
+
+#if !defined(__HIPCC__)
+namespace {
+// Independent row/formula oracle, including a tight-vs-padded image check.
+// No attention kernel, norm, table or model is needed for this canary.
+__global__ void ri721_reference_kernel(const float* full,const float* a,float* q,uint16_t* out,
+                                       int width,int pitch) {
+    const int64_t r=blockIdx.x;
+    for (int col=threadIdx.x; col<width; col+=blockDim.x) {
+        const int64_t f=2*r*width+512*(col/256)+(col%256);
+        q[r*width+col]=full[f];
+        out[r*pitch+col]=hf(a[r*width+col]*(1.0f/(1.0f+expf(-full[f+256]))));
+    }
+}
+
+template<typename T> struct Guard721 {
+    std::vector<T> init, got;
+    T* raw=nullptr;
+    size_t start=0, size=0;
+    ~Guard721() { if (raw) (void)cudaFree(raw); }
+    T* ptr() { return raw+start; }
+    bool alloc(size_t n,bool scalar=false,size_t tail=32) {
+        start=32+unsigned(scalar);
+        size=n;
+        init.resize(start+n+tail);
+        std::memset(init.data(),0xa5,init.size()*sizeof(T));
+        got.resize(init.size());
+        return cudaMalloc((void**)&raw,init.size()*sizeof(T))==cudaSuccess;
+    }
+    void fill(int salt) {
+        for (size_t i=0;i<size;++i)
+            init[start+i]=T((int((i*307+salt*29+i/17)%2039)-1019)/256.0f);
+    }
+    bool push() {
+        return cudaMemcpy(raw,init.data(),init.size()*sizeof(T),cudaMemcpyHostToDevice)==cudaSuccess;
+    }
+    bool read(bool immutable=false) {
+        if (cudaMemcpy(got.data(),raw,got.size()*sizeof(T),cudaMemcpyDeviceToHost)!=cudaSuccess) return false;
+        const size_t stop=start+size;
+        return std::memcmp(got.data(),init.data(),(immutable ? init.size() : start)*sizeof(T))==0 &&
+               std::memcmp(got.data()+stop,init.data()+stop,(init.size()-stop)*sizeof(T))==0;
+    }
+    bool equals(Guard721& b) {
+        return read() && b.read() && got.size()==b.got.size() &&
+               std::memcmp(got.data(),b.got.data(),got.size()*sizeof(T))==0;
+    }
+    bool padding(int rows,int width,int pitch) {
+        for (int t=0;t<rows;++t) {
+            const size_t at=start+size_t(t)*pitch+width;
+            if (std::memcmp(got.data()+at,init.data()+at,(pitch-width)*sizeof(T))) return false;
+        }
+        return true;
+    }
+};
+template<int Heads>
+bool ri721_gate_case(int T,int pad,unsigned long long& words) {
+    constexpr int W=Heads*QD;
+    const int pitch=W+pad;
+    if (!ri721_extent<Heads>(T,pitch,T,pitch) ||
+        ri721_extent<Heads>(T,W-1,T,W) || ri721_extent<Heads>(T,pitch,T-1,pitch)) return false;
+    Guard721<float> full,a,q,qr;
+    Guard721<uint16_t> image,ref;
+    const size_t n=size_t(T)*W,guard=size_t(T)*2048+32;
+    if (!full.alloc(2*n,false,2*guard) || !a.alloc(n,false,guard) ||
+        !q.alloc(n,false,guard) || !qr.alloc(n,false,guard) ||
+        !image.alloc(size_t(T)*pitch,false,guard) || !ref.alloc(size_t(T)*pitch,false,guard)) return false;
+    full.fill(5); a.fill(11);
+    if (!full.push() || !a.push() || !q.push() || !qr.push() || !image.push() || !ref.push()) return false;
+    ri721_reference_kernel<<<T,256>>>(full.ptr(),a.ptr(),qr.ptr(),ref.ptr(),W,pitch);
+    if constexpr (Heads==QH) {
+        split_q(full.ptr(),q.ptr(),T,nullptr);
+        gate_attn(a.ptr(),full.ptr(),image.ptr(),T,nullptr,pad ? pitch : 0);
+    } else {
+        split_q_kernel<Heads><<<T*Heads,QD>>>(full.ptr(),q.ptr(),T);
+        gate_attn_kernel<Heads><<<T*Heads,QD>>>(a.ptr(),full.ptr(),image.ptr(),T,pitch);
+    }
+    if (cudaGetLastError()!=cudaSuccess || !q.equals(qr) || !image.equals(ref) ||
+        !image.padding(T,W,pitch) || !a.read(true) || !full.read(true)) return false;
+    words+=2*n;
+    return true;
+}
+bool ri721_hc_case(int T,bool scalar,int pad,bool fp16,unsigned long long& words) {
+    const int pitch=D+pad;
+    const int ld=scalar ? HC+1 : HC;
+    Guard721<float> bo,inj,w,r0,r1,s0,s1;
+    Guard721<uint16_t> x0,x1;
+    if (!bo.alloc(T*N,scalar) || !inj.alloc(T*ld) || !w.alloc(D,scalar) ||
+        !r0.alloc(T*D,scalar) || !r1.alloc(T*D,scalar) || !s0.alloc(T*HC) ||
+        !s1.alloc(T*HC) || !x0.alloc(T*pitch,scalar) || !x1.alloc(T*pitch,scalar)) return false;
+    bo.fill(1); inj.fill(2); w.fill(3); r0.fill(4); r1.fill(4);
+    if (!bo.push() || !inj.push() || !w.push() || !r0.push() || !r1.push() ||
+        !s0.push() || !s1.push() || !x0.push() || !x1.push()) return false;
+    if (ri721_hc_views(r0.ptr(),r0.ptr(),inj.ptr(),ld,T,nullptr,nullptr,nullptr,0,false) ||
+        ri721_hc_views(r0.ptr(),bo.ptr(),inj.ptr(),HC-1,T,nullptr,nullptr,nullptr,0,false)) return false;
+    for (int pass=0;pass<2;++pass) {
+        const int stride=pad ? pitch : 0;
+        gr_write_norm_rs(r0.ptr(),bo.ptr(),inj.ptr(),ld,w.ptr(),1.e-6f,s0.ptr(),x0.ptr(),
+                         T,nullptr,nullptr,stride,fp16);
+        gr_write_norm_rs_reuse(r1.ptr(),bo.ptr(),inj.ptr(),ld,w.ptr(),1.e-6f,s1.ptr(),x1.ptr(),
+                               T,nullptr,nullptr,stride,fp16);
+        if (!r0.equals(r1) || !s0.equals(s1) || !x0.equals(x1) || !x1.padding(T,D,pitch)) return false;
+        gr_write(r0.ptr(),bo.ptr(),inj.ptr(),ld,T,nullptr);
+        gr_write_reuse(r1.ptr(),bo.ptr(),inj.ptr(),ld,T,nullptr);
+        if (!r0.equals(r1) || !s0.equals(s1) || !x0.equals(x1) || !x1.padding(T,D,pitch)) return false;
+        words+=size_t(T)*(3*D+HC);
+    }
+    return bo.read(true) && inj.read(true) && w.read(true);
+}
+template<class Kernel>
+bool ri721_resources(const char* name,Kernel k,int smem) {
+    cudaFuncAttributes attr{};
+    int blocks=0;
+    if (cudaFuncGetAttributes(&attr,k)!=cudaSuccess ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,k,256,0)!=cudaSuccess) return false;
+    std::fprintf(stderr,"RI721_RESOURCE kernel=%s regs=%d smem=%llu local=%llu blocks_per_sm=%d\n",
+        name,attr.numRegs,(unsigned long long)attr.sharedSizeBytes,(unsigned long long)attr.localSizeBytes,blocks);
+    return attr.numRegs>0 && !attr.localSizeBytes && attr.sharedSizeBytes==size_t(smem) && blocks>0;
+}
+} // namespace
+#endif
+int ri721_device_test(bool hc) {
+#if defined(__HIPCC__)
+    return 2;
+#else
+    if (!ri721_resources("split16",split_q_kernel<16>,0) ||
+        !ri721_resources("split24",split_q_kernel<24>,0) ||
+        !ri721_resources("gate16",gate_attn_kernel<16>,0) ||
+        !ri721_resources("gate24",gate_attn_kernel<24>,0)) return 2;
+    if (hc && (N!=2048 || HC!=4 ||
+        !ri721_resources("fused",ri721_write_norm_kernel,128) ||
+        !ri721_resources("plain",ri721_write_plain_kernel,0))) return 2;
+    unsigned long long gate_words=0,hc_words=0;
+    split_q(nullptr,nullptr,0,nullptr);
+    gate_attn(nullptr,nullptr,nullptr,0,nullptr);
+    const int lens[]={1,2,3,63,64,65};
+    for (int T:lens) {
+        for (int pad:{0,64})
+            if (!ri721_gate_case<16>(T,pad,gate_words) || !ri721_gate_case<24>(T,pad,gate_words)) return 2;
+        if (hc) for (bool scalar:{false,true})
+            if (!ri721_hc_case(T,scalar,0,false,hc_words) || !ri721_hc_case(T,scalar,64,false,hc_words) ||
+                !ri721_hc_case(T,scalar,0,true,hc_words)) return 2;
+    }
+    if (cudaDeviceSynchronize()!=cudaSuccess) return 2;
+    std::fprintf(stderr,"RI721_CANARY gate_words=%llu hc_words=%llu bad=0 guards=PASS\n",gate_words,hc_words);
+    return 0;
+#endif
+}
+
+#if !defined(__HIPCC__)
+namespace {
+template<class T> struct Ri722Buffer {
+    T* p=nullptr;
+    bool alloc(size_t n) { return cudaMalloc((void**)&p,n*sizeof(T))==cudaSuccess; }
+    ~Ri722Buffer() { if (p) (void)cudaFree(p); }
+};
+struct Ri722Run {
+    Ri722Buffer<float> s,hist,h,y,part,score;
+    Ri722Buffer<uint16_t> norm;
+    bool alloc(size_t n) {
+        return s.alloc(size_t(HV)*S*S) && hist.alloc(C*3) && h.alloc(n*C) && y.alloc(n*HV*S) &&
+               part.alloc(n*HK*NCB) && score.alloc(n) && norm.alloc(n*HV*S);
+    }
+};
+} // namespace
+#endif
+int ri722_device_test() {
+#if defined(__HIPCC__)
+    return 2;
+#else
+    // Exercise the real kernels with no model. The reference runs one
+    // contiguous interval. Test chunks retain state and raw input history.
+    if (!ri722_geometry || !gdn_keyhead_ok()) {
+        std::fprintf(stderr,"RI722 canary: KH unavailable or unsafe\n");
+        return 2;
+    }
+    cudaFuncAttributes kh{},conv{};
+    int dev=-1,major=0,minor=0,per=0;
+    if (cudaGetDevice(&dev)!=cudaSuccess ||
+        cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,dev)!=cudaSuccess ||
+        cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,dev)!=cudaSuccess ||
+        cudaFuncGetAttributes(&kh,ri722_kh_warp_kernel<2>)!=cudaSuccess ||
+        cudaFuncGetAttributes(&conv,ri722_conv_fuse_kernel<C>)!=cudaSuccess ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per,ri722_kh_warp_kernel<2>,128,0)!=cudaSuccess) return 2;
+    std::fprintf(stderr,"RI722_RESOURCES sm=%d kh_regs=%d kh_smem=%llu kh_local=%llu blocks_per_sm=%d "
+                 "conv_regs=%d conv_smem=%llu conv_local=%llu\n",10*major+minor,kh.numRegs,
+                 (unsigned long long)kh.sharedSizeBytes,(unsigned long long)kh.localSizeBytes,per,
+                 conv.numRegs,(unsigned long long)conv.sharedSizeBytes,(unsigned long long)conv.localSizeBytes);
+    if (kh.localSizeBytes || conv.localSizeBytes || kh.sharedSizeBytes!=sizeof(Ri722Tile) ||
+        conv.sharedSizeBytes!=128 || per<=0 || !ri722_resident()) return 2;
+    const int lens[]={1,2,7,8,9,15,16,17,63,64,65,127,128,129,257};
+    constexpr int M=257, Z=HV*S, NS=Z*S, NB=HK*NCB;
+    constexpr float eps=1.0e-6f;
+    Ri722Buffer<float> x,w,gate,beta,z,gamma;
+    Ri722Run ref,test;
+    if (!x.alloc(M*C) || !w.alloc(C*4) || !gate.alloc(M*HV) || !beta.alloc(M*HV) ||
+        !z.alloc(M*Z) || !gamma.alloc(S) || !ref.alloc(M) || !test.alloc(M)) return 2;
+    // Host fixture generation. The initial three inputs and state are nonzero.
+    auto fill=[](float* dst,size_t n,int salt,auto fn) {
+        std::vector<float> a(n);
+        uint32_t seed=uint32_t(salt);
+        for (size_t i=0;i<n;++i) {
+            seed=1664525u*seed+1013904223u;
+            a[i]=fn(i,(float(int(seed>>24)-128))*(1.0f/256));
+        }
+        return cudaMemcpy(dst,a.data(),n*sizeof(float),cudaMemcpyHostToDevice)==cudaSuccess;
+    };
+    auto ident=[](size_t,float v){return v;};
+    if (!fill(x.p,M*C,1,[](size_t i,float v) { return i/C<5 && i%C>=HK*S && i%C<2*HK*S ? 0.f : v; }) ||
+        !fill(w.p,4*C,2,ident) ||
+        !fill(gate.p,M*HV,3,[](size_t i,float v){return i%3==0 ? 0.f : (i%3==1 ? -1.f/8192 : -v*v);}) ||
+        !fill(beta.p,M*HV,4,[](size_t i,float v){return i%11==0 ? 0.f : 0.5f+v;}) ||
+        !fill(z.p,M*Z,5,ident) || !fill(gamma.p,S,6,ident)) return 2;
+    long long words=0,bad=0;
+    int cases=0, launches=0;
+    auto same=[&](const char* field,const void* a,const void* b,size_t n,bool is_half) {
+        const size_t bytes=n*(is_half?2:4);
+        std::vector<uint32_t> lhs((bytes+3)/4),rhs((bytes+3)/4);
+        if (cudaMemcpy(lhs.data(),a,bytes,cudaMemcpyDeviceToHost)!=cudaSuccess ||
+            cudaMemcpy(rhs.data(),b,bytes,cudaMemcpyDeviceToHost)!=cudaSuccess) return false;
+        for (size_t i=0;i<lhs.size();++i) {
+            const uint32_t u=lhs[i];
+            const bool invalid=is_half ? ((u&0x7c00)==0x7c00 || (u&0x7c000000)==0x7c000000) :
+                                      (u&0x7f800000)==0x7f800000;
+            if (invalid || u!=rhs[i]) {
+                if (!bad) std::fprintf(stderr,"RI722 mismatch field=%s case=%d word=%llu ref=%08x got=%08x\n",
+                                       field,cases,(unsigned long long)i,u,rhs[i]);
+                ++bad;
+            }
+        }
+        words+=(long long)lhs.size();
+        return true;
+    };
+    auto init=[&](Ri722Run& a,int T,int seed) {
+        return fill(a.hist.p,3*C,11,ident) && fill(a.s.p,NS,12,ident) &&
+               fill(a.score.p,T,13,[&](size_t,float v){return seed ? v*v : 0.f;}) &&
+               cudaMemset(a.h.p,255,T*C*4)==cudaSuccess && cudaMemset(a.y.p,255,T*Z*4)==cudaSuccess &&
+               cudaMemset(a.norm.p,255,T*Z*2)==cudaSuccess && cudaMemset(a.part.p,255,T*NB*4)==cudaSuccess;
+    };
+    auto launch=[&](Ri722Run& a,int start,int n,bool warp,bool fuse) {
+        float* h=a.h.p+start*C;
+        float* y=a.y.p+start*Z;
+        float* p=a.part.p+start*NB;
+        if (!fuse && n<=CONV_TILE) {
+            // Match the short-tail control, which updates history in place.
+            gdn_conv_kernel<C><<<C/128,128>>>(a.hist.p,x.p+start*C,w.p,h,n);
+        } else {
+            if (fuse) ri722_fused_launch(a.hist.p,x.p+start*C,w.p,h,n,eps,nullptr);
+            else gdn_conv_tiled_kernel<C><<<dim3(C/128,(n+63)/64),128>>>(a.hist.p,x.p+start*C,w.p,h,n);
+            gdn_conv_hist_kernel<C><<<C/128,128>>>(a.hist.p,x.p+start*C,n);
+        }
+        if (!fuse) gdn_l2_kernel<<<dim3(2*HK,n),S>>>(h,eps);
+        if (warp)
+            ri722_kh_warp_kernel<2><<<NB,dim3(32,4)>>>(a.s.p,h,gate.p+start*HV,beta.p+start*HV,y,n,p);
+        else
+            gdn_rec_kh_kernel<false><<<NB,dim3(32,4)>>>(a.s.p,h,gate.p+start*HV,beta.p+start*HV,y,n,p,1);
+        gdn_surp_reduce_kernel<<<(n+255)/256,256>>>(p,NB,n,a.score.p+start);
+        gdn_out_norm_kernel<HV*S><<<dim3(n,HV),S>>>(z.p+start*Z,gamma.p,eps,y,a.norm.p+start*Z,Z);
+        ++launches;
+        return cudaGetLastError()==cudaSuccess;
+    };
+    for (int T:lens) {
+        if (!init(ref,T,T&1) || !launch(ref,0,T,false,false)) return 2;
+        // Isolate KH, convolution and their composition. Includes uneven
+        // continuation with one- and two-token initial histories.
+        for (int mode=0;mode<4;++mode) {
+            if (!init(test,T,T&1)) return 2;
+            const int cuts[]={1,2,7,17,64,65,101};
+            for (int i=0,t=0;t<T;++i) {
+                const int n=mode<2 ? T : std::min(T-t,cuts[i%7]);
+                if (!launch(test,t,n,mode!=1,mode==1 || mode==3)) return 2;
+                t+=n;
+            }
+            if (cudaDeviceSynchronize()!=cudaSuccess ||
+                !same("history",ref.hist.p,test.hist.p,3*C,false) ||
+                !same("H",ref.h.p,test.h.p,T*C,false) ||
+                !same("S",ref.s.p,test.s.p,NS,false) ||
+                !same("Y",ref.y.p,test.y.p,T*Z,false) ||
+                !same("partial",ref.part.p,test.part.p,T*NB,false) ||
+                !same("score",ref.score.p,test.score.p,T,false) ||
+                !same("norm",ref.norm.p,test.norm.p,T*Z,true)) return 2;
+            ++cases;
+        }
+    }
+    std::fprintf(stderr,"RI722_DEVICE cases=%d chunks=%d words=%lld bad_words=%lld tolerance=0\n",
+                 cases,launches,words,bad);
+    return bad==0 && words>0 ? 0 : 2;
+#endif
+}
+
+
+
+#if !defined(__HIPCC__)
+namespace {
+template<class Fn> bool resources728(const char* id,Fn kernel,int threads) {
+    cudaFuncAttributes f{};
+    int blocks=0;
+    if (cudaFuncGetAttributes(&f,kernel)!=cudaSuccess ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,kernel,threads,0)!=cudaSuccess) return false;
+    std::fprintf(stderr,"RI728_RESOURCE kernel=%s regs=%d smem=%llu local=%llu blocks_per_sm=%d\n",
+                 id,f.numRegs,(unsigned long long)f.sharedSizeBytes,(unsigned long long)f.localSizeBytes,blocks);
+    if (!std::strcmp(id,"upmix_opt") && (f.sharedSizeBytes!=43520 || f.numRegs>128 || blocks<2)) return false;
+    if (!std::strcmp(id,"fused") && f.sharedSizeBytes!=4224) return false;
+    return blocks>0 && f.numRegs>0 && f.numRegs<=255 && !f.localSizeBytes;
+}
+struct Test728 {
+    unsigned long long words=0,bad=0,hc_words=0,nonfinite=0;
+    double worst=0;
+    template<class T> bool upload(T* p,const std::vector<T>& v) {
+        return cudaMemcpy(p,v.data(),v.size()*sizeof(T),cudaMemcpyHostToDevice)==cudaSuccess;
+    }
+    template<class T> bool fetch(std::vector<T>& v,const T* p) {
+        return cudaMemcpy(v.data(),p,v.size()*sizeof(T),cudaMemcpyDeviceToHost)==cudaSuccess;
+    }
+    template<class T> bool exact(const T* p,const T* q,size_t n) {
+        std::vector<T> a(n),b(n);
+        if (!fetch(a,p) || !fetch(b,q)) return false;
+        for (size_t i=0;i<n;++i) {
+            if (sizeof(T)==2) nonfinite+=((uint16_t(a[i])&0x7c00)==0x7c00) || ((uint16_t(b[i])&0x7c00)==0x7c00);
+            else nonfinite+=!std::isfinite(float(a[i])) || !std::isfinite(float(b[i]));
+            bad+=std::memcmp(&a[i],&b[i],sizeof(T))!=0;
+        }
+        words+=n;
+        return true;
+    }
+    void near(float a,float b) {
+        nonfinite+=!std::isfinite(a)||!std::isfinite(b);
+        worst=std::max(worst,std::fabs(double(a)-double(b)));
+        ++hc_words;
+    }
+    static float unpack(uint16_t h) {
+        float f;
+        uint32_t bits=uint32_t(h)<<16;
+        std::memcpy(&f,&bits,4);
+        return f;
+    }
+    bool upmix742() {
+        // Actual BF16 MMA and all three final images, including tail redzones.
+        constexpr int rows=129, pad=16;
+        const size_t count=size_t(rows)*N+2*pad;
+        Ri722Buffer<uint16_t> lo,wu,b0,b1,f0,f1;
+        Ri722Buffer<float> r,rs,w,o0,o1;
+        if (!lo.alloc(rows*LR) || !wu.alloc(D*LR) || !r.alloc(rows*D) || !rs.alloc(rows*HC) ||
+            !w.alloc(D) || !o0.alloc(count) || !o1.alloc(count) || !b0.alloc(count) || !b1.alloc(count) ||
+            !f0.alloc(count) || !f1.alloc(count)) return false;
+        std::vector<uint16_t> l(rows*LR),up(D*LR);
+        std::vector<float> residual(rows*D),scale(rows*HC),norm(D);
+        unsigned seed=71;
+        auto rnd=[&]() { seed=seed*1664525u+1013904223u; return seed>>16; };
+        for (auto& x:l) x=uint16_t((rnd()&32768)|(0x3d00+(rnd()%384)));
+        for (auto& x:up) x=uint16_t((rnd()&32768)|(0x3a80+(rnd()%512)));
+        for (auto& x:residual) x=(int(rnd()%65535)-32767)/8192.f;
+        for (auto& x:scale) x=(1+rnd()%997)/512.f;
+        for (auto& x:norm) x=(int(rnd()%511)-255)/128.f;
+        if (!upload(lo.p,l) || !upload(wu.p,up) || !upload(r.p,residual) ||
+            !upload(rs.p,scale) || !upload(w.p,norm)) return false;
+        size_t nwords=0;
+        double max_abs=0;
+        for (int t:{1,7,8,9,33,127,128,129}) {
+            const dim3 grid(N/UC_BD,1+(t-1)/UC_BM);
+            for (auto p:{o0.p,o1.p}) if (cudaMemset(p,0xff,count*4)!=cudaSuccess) return false;
+            for (auto p:{b0.p,b1.p,f0.p,f1.p}) if (cudaMemset(p,0xff,count*2)!=cudaSuccess) return false;
+            gr_upmix_cuda_kernel<false><<<grid,256>>>(lo.p,wu.p,r.p,rs.p,w.p,o0.p+pad,b0.p+pad,f0.p+pad,t);
+            gr_upmix_cuda_kernel<true><<<grid,256>>>(lo.p,wu.p,r.p,rs.p,w.p,o1.p+pad,b1.p+pad,f1.p+pad,t);
+            std::vector<float> a(count),b(count);
+            std::vector<uint16_t> c(count),d(count),e(count),f(count);
+            if (cudaGetLastError()!=cudaSuccess || !fetch(a,o0.p) || !fetch(b,o1.p) ||
+                !fetch(c,b0.p) || !fetch(d,b1.p) || !fetch(e,f0.p) || !fetch(f,f1.p)) return false;
+            for (size_t i=0;i<count;++i) {
+                if (i<pad || i>=pad+size_t(t)*N) {
+                    const uint32_t guard=0xffffffffu;
+                    if (std::memcmp(&a[i],&guard,4) || std::memcmp(&b[i],&guard,4) ||
+                        c[i]!=65535 || d[i]!=65535 || e[i]!=65535 || f[i]!=65535) return false;
+                    continue;
+                }
+                if (!std::isfinite(a[i]) || !std::isfinite(b[i]) || !std::isfinite(unpack(c[i])) ||
+                    (e[i]&0x7c00)==0x7c00 || std::memcmp(&a[i],&b[i],4) || c[i]!=d[i] || e[i]!=f[i]) return false;
+                max_abs=std::max(max_abs,std::fabs(double(a[i])-double(b[i])));
+                nwords+=3;
+            }
+        }
+        std::fprintf(stderr,"RI742_UPMIX words=%llu bad_words=0 max_abs=%.12g redzones=pass nonfinite=0\n",
+                     (unsigned long long)nwords,max_abs);
+        return nwords>0 && max_abs<=1.e-5;
+    }
+    bool run() {
+        constexpr int rows=129, Z=4096, W=12288;
+        constexpr size_t scratch=size_t(W)*2048;
+        Ri722Buffer<uint16_t> side,x,lo0,lo1,nb,na,weights,append;
+        Ri722Buffer<uint8_t> packed;
+        Ri722Buffer<float> ref,out,h0,h1,hist0,hist1,conv,gamma,inj0,inj1;
+        if (!side.alloc(scratch) || !packed.alloc(scratch/32*34) || !x.alloc(rows*8192) ||
+            !ref.alloc(rows*W) || !out.alloc(rows*W) || !h0.alloc(rows*C) || !h1.alloc(rows*C) ||
+            !hist0.alloc(C*3) || !hist1.alloc(C*3) || !conv.alloc(C*4) || !gamma.alloc(S) ||
+            !na.alloc(rows*Z) || !nb.alloc(rows*Z) || !lo0.alloc(rows*LR) || !lo1.alloc(rows*LR) ||
+            !inj0.alloc(rows*4) || !inj1.alloc(rows*4) || !weights.alloc(260*8192) || !append.alloc(260*8192)) return false;
+        std::string why;
+        Gemm gm;
+        if (!gm.init(nullptr,scratch,why) || !gm.set_dequant_side(side.p,why)) return false;
+        unsigned seed=7;
+        auto rnd=[&]() { seed=seed*1664525u+1013904223u; return seed>>16; };
+        std::vector<uint16_t> in(rows*8192);
+        for (auto& v:in) v=uint16_t((rnd()&32768)|(0x2800+(rnd()%2048)));
+        std::vector<float> w(C*4);
+        for (auto& v:w) v=(int(rnd()%33)-16)/32.0f;
+        if (!upload(conv.p,w) || !upload(gamma.p,std::vector<float>(S,1.0f)) || !upload(x.p,in)) return false;
+        for (int type:{8,13}) {
+            const int block=type==8?34:176, elems=type==8?32:256;
+            std::vector<uint8_t> image(scratch/elems*block);
+            for (size_t j=0;j<image.size();j+=block) {
+                for (int i=0;i<block;++i) image[j+i]=uint8_t(rnd());
+                image[j]=uint8_t(rnd()); image[j+1]=type==8?0x16:0x08;
+                if (type==13) { image[j+2]=0; image[j+3]=0x18; }
+            }
+            if (!upload(packed.p,image) || cudaDeviceSynchronize()!=cudaSuccess) return false;
+            const auto* zp=packed.p+size_t(C)*2048/elems*block;
+            if (cudaMemset(hist0.p,0,C*3*sizeof(float))!=cudaSuccess ||
+                cudaMemset(hist1.p,0,C*3*sizeof(float))!=cudaSuccess) return false;
+            for (int n:{1,3,7,8,9,32,65,127,128,129}) {
+                gm.native(x.p,type,packed.p,ref.p,n,C,2048);
+                gm.native(x.p,type,zp,ref.p+n*C,n,Z,2048);
+                if (!gm.qkvz728(x.p,type,packed.p,zp,out.p,n,nullptr)) return false;
+                std::vector<float> a(n*W),b(n*W);
+                if (!fetch(a,ref.p) || !fetch(b,out.p)) return false;
+                for (int t=0;t<n;++t) for (int i=0;i<W;++i) {
+                    const int j=i<C ? t*C+i : n*C+t*Z+i-C;
+                    nonfinite+=!std::isfinite(a[j])||!std::isfinite(b[t*W+i]);
+                    bad+=std::memcmp(&a[j],&b[t*W+i],4)!=0;
+                    ++words;
+                }
+                for (int mode:{0,1,2,3}) {
+                    auto& policy=haro::v095::ri708();
+                    policy.conv_mode=mode%3; policy.conv_fuse=mode==3;
+                    Ri722Meter meter{};
+                    ri722_conv(hist0.p,ref.p,conv.p,h0.p,n,1e-6f,nullptr,&meter,false);
+                    ri722_conv(hist1.p,out.p,conv.p,h1.p,n,1e-6f,nullptr,&meter,true);
+                    gdn_out_norm_kernel<Z><<<dim3(n,HV),S>>>(ref.p+n*C,gamma.p,1e-6f,h0.p,na.p,Z);
+                    gdn_out_norm_kernel<W><<<dim3(n,HV),S>>>(out.p+C,gamma.p,1e-6f,h1.p,nb.p,Z);
+                    if (!exact(h0.p,h1.p,n*C) || !exact(hist0.p,hist1.p,C*3) || !exact(na.p,nb.p,n*Z)) return false;
+                }
+            }
+        }
+        for (auto& v:in) v=uint16_t((rnd()&32768)|(0x3c00+(rnd()%384)));
+        std::vector<uint16_t> wi(260*8192);
+        for (auto& v:wi) v=uint16_t((rnd()&32768)|(0x3b00+(rnd()%384)));
+        if (!upload(x.p,in) || !upload(weights.p,wi)) return false;
+        for (int n:{1,3,7,8,9,32,65,127,128,129}) {
+            const uint16_t* injs=weights.p+256*8192;
+            gm.bf16(x.p,weights.p,ref.p,n,256,8192);
+            gm.bf16(x.p,injs,inj0.p,n,4,8192);
+            gr_silu(ref.p,lo0.p,n,nullptr,nullptr);
+            if (cudaMemcpyAsync(append.p,weights.p,4194304,cudaMemcpyDeviceToDevice)!=cudaSuccess ||
+                cudaMemcpyAsync(append.p+256*8192,injs,65536,cudaMemcpyDeviceToDevice)!=cudaSuccess) return false;
+            gm.bf16(x.p,append.p,out.p,n,260,8192);
+            ri728_extract(out.p,lo1.p,inj1.p,n,nullptr);
+            std::vector<uint16_t> u(n*256),v(n*256);
+            std::vector<float> a(n*256),b(n*260),ia(n*4),ib(n*4);
+            if (!fetch(u,lo0.p) || !fetch(v,lo1.p) || !fetch(a,ref.p) || !fetch(b,out.p) ||
+                !fetch(ia,inj0.p) || !fetch(ib,inj1.p)) return false;
+            for (int t=0;t<n;++t) {
+                for (int j=0;j<256;++j) {
+                    near(a[t*256+j],b[t*260+j]);
+                    near(unpack(u[t*256+j]),unpack(v[t*256+j]));
+                }
+                for (int c=0;c<4;++c) {
+                    near(ia[4*t+c],ib[4*t+c]);
+                    if (std::memcmp(&ib[4*t+c],&b[t*260+256+c],4)) return false;
+                }
+            }
+        }
+        return cudaGetLastError()==cudaSuccess && cudaDeviceSynchronize()==cudaSuccess;
+    }
+};
+} // namespace
+#endif
+int ri728_device_test() {
+#if defined(__HIPCC__)
+    return 2;
+#else
+    int dev=-1;
+    cudaDeviceProp prop{};
+    if (D!=8192 || LR!=256 || C!=8192 || HV*S!=4096 || cudaGetDevice(&dev)!=cudaSuccess ||
+        cudaGetDeviceProperties(&prop,dev)!=cudaSuccess || prop.major<8) return 2;
+    bool clean=true;
+    clean &= resources728("extract",ri728_di_extract_kernel,256);
+    clean &= resources728("serial",gdn_conv_kernel<12288>,128);
+    clean &= resources728("tiled",gdn_conv_tiled_kernel<12288>,128);
+    clean &= resources728("l2",gdn_conv_l2_kernel<12288>,128);
+    clean &= resources728("warp",gdn_conv_w_kernel<12288>,128);
+    clean &= resources728("history",gdn_conv_hist_kernel<12288>,128);
+    clean &= resources728("fused",ri742_conv_fuse_kernel,128);
+    clean &= resources728("norm",gdn_out_norm_kernel<12288>,S);
+    clean &= resources728("upmix_base",gr_upmix_cuda_kernel<false>,256);
+    clean &= resources728("upmix_opt",gr_upmix_cuda_kernel<true>,256);
+    clean &= resources728("control_serial",gdn_conv_kernel<8192>,128);
+    clean &= resources728("control_tiled",gdn_conv_tiled_kernel<8192>,128);
+    clean &= resources728("control_l2",gdn_conv_l2_kernel<8192>,128);
+    clean &= resources728("control_warp",gdn_conv_w_kernel<8192>,128);
+    clean &= resources728("control_history",gdn_conv_hist_kernel<8192>,128);
+    clean &= resources728("control_fused",ri722_conv_fuse_kernel<8192>,128);
+    clean &= resources728("control_norm",gdn_out_norm_kernel<4096>,S);
+    if (!clean) return 2;
+    Test728 test;
+    const bool ran=test.run() && test.upmix742();
+    const bool ok=ran && test.words && !test.bad && !test.nonfinite && test.hc_words && test.worst<=0.0003;
+    std::fprintf(stderr,"RI728_DEVICE sm=%d qz_words=%llu bad_words=%llu tolerance_ulp=0 hc_words=%llu "
+                 "max_hc_abs=%.12g nonfinite=%llu result=%s\n",10*prop.major+prop.minor,test.words,test.bad,
+                 test.hc_words,test.worst,test.nonfinite,ok?"PASS":"FAIL");
+    return ok?0:2;
+#endif
 }
 
 }  // namespace haro::prefill

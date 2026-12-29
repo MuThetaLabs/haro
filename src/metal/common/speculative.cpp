@@ -23,6 +23,12 @@
 #include <map>
 #include <random>
 #include <cinttypes>
+#include <cstdio>
+#include <memory>
+#include <set>
+#include <sys/mman.h>
+#include <cstdlib>
+#include <limits>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -1167,7 +1173,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     haro_copy_engram_engine    r20_ce;
     bool                       r20_ce_active = false;
 
-    // Adaptive speculative drafting (opt-in HARO_SPEC_TURBO=1)
+    // DFlash2 Turbo (opt-in HARO_SPEC_TURBO=1)
     bool                       v21_enabled        = false;
     float                      v21_cum_prob_min   = 0.12f;
     std::vector<int32_t>       v21_neural_win;
@@ -1239,7 +1245,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         if (const char * e = std::getenv("HARO_SPEC_TURBO")) {
             v21_enabled = (std::atoi(e) != 0);
         }
-        if (const char * e = std::getenv("HARO_VORTEXD_CUM_PROB_MIN")) {
+        if (const char * e = std::getenv("HARO_DFLASH2_CUM_PROB_MIN")) {
             v21_cum_prob_min = std::clamp((float) std::atof(e), 0.0f, 1.0f);
         }
         r20_ce_active = ce_cfg.copy_ptr_enabled || ce_cfg.engram_enabled;
@@ -1496,6 +1502,10 @@ public:
             (!env_bi || std::atoi(env_bi) != 0);
 
         if (batch_inject_multi) {
+            const char * diag = ggml_ri739_option("RI753_DRAIN");
+            const bool drain = diag && diag[0] == '1';
+            if (drain) { llama_synchronize(ctx_tgt); llama_synchronize(ctx_dft); }
+            if (ggml_ri753_failed()) return false;
             struct inject_item {
                 int32_t      row;
                 llama_pos    pos;
@@ -1526,7 +1536,10 @@ public:
                     const llama_pos pos_arr[4] = { it.pos, it.pos, it.pos, 0 };
                     batch_inject.add_embd_row(it.row, pos_arr, it.seq_id, false);
                 }
+                if (ggml_ri753_failed()) return false;
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                if (drain) { llama_synchronize(ctx_dft); llama_synchronize(ctx_tgt); }
+                if (ggml_ri753_failed()) return false;
                 if (rc != 0) {
                     LOG_ERR("%s: batched llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                             __func__, rc, (int) n_chunk, (int) offset);
@@ -1691,7 +1704,8 @@ public:
 
             int32_t n_draft = params.n_max;
             if (v21_enabled && (size_t) seq_id < v21_neural_win.size()) {
-                n_draft = std::clamp(v21_neural_win[seq_id], 3, std::min(params.n_max, block_size - 1));
+                const int32_t limit = std::min(params.n_max, block_size - 1);
+                n_draft = std::clamp(v21_neural_win[seq_id], std::min(3, limit), limit);
             }
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
@@ -2217,7 +2231,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             int32_t n_draft = params.n_max;
             if (v21_enabled && (size_t) seq_id < v21_neural_win.size()) {
-                n_draft = std::clamp(v21_neural_win[seq_id], 3, std::min(params.n_max, block_size - 1));
+                const int32_t limit = std::min(params.n_max, block_size - 1);
+                n_draft = std::clamp(v21_neural_win[seq_id], std::min(3, limit), limit);
             }
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
@@ -3816,12 +3831,27 @@ struct haro_vxdf_v5_entry {
 };
 #pragma pack(pop)
 
-static std::string g_haro_vxdf_tmp_gguf;
-static void haro_vxdf_cleanup_tmp() {
-    if (!g_haro_vxdf_tmp_gguf.empty()) {
-        unlink(g_haro_vxdf_tmp_gguf.c_str());
-        g_haro_vxdf_tmp_gguf.clear();
+// Never discover or reuse a bridge by basename, size, magic or mtime.
+struct ri739_dir {
+    std::string dir, tmp, final;
+    ri739_dir() {
+        const char * root = std::getenv("TMPDIR");
+        dir = std::string(root && *root ? root : "/tmp") + "/haro-df2-XXXXXX";
+        if (!mkdtemp(&dir[0])) throw std::runtime_error("VXDF: cannot create private directory");
+        tmp = dir + "/writing";
+        final = dir + "/draft.gguf";
     }
+    ~ri739_dir() { unlink(tmp.c_str()); unlink(final.c_str()); rmdir(dir.c_str()); }
+};
+static bool ri739_unchanged(const struct stat & a, const std::string & path) {
+    struct stat b{};
+    if (stat(path.c_str(), &b) || a.st_dev != b.st_dev || a.st_ino != b.st_ino ||
+        a.st_size != b.st_size || a.st_mtime != b.st_mtime || a.st_ctime != b.st_ctime) return false;
+#ifdef __APPLE__
+    return a.st_mtimespec.tv_nsec == b.st_mtimespec.tv_nsec && a.st_ctimespec.tv_nsec == b.st_ctimespec.tv_nsec;
+#else
+    return true;
+#endif
 }
 
 static std::string haro_vxdf_map_tensor_name(const std::string & nm) {
@@ -3854,13 +3884,11 @@ static std::string haro_vxdf_map_tensor_name(const std::string & nm) {
     return ""; // entropy_fc1/fc2 skipped in GGUF trunk view (handled optionally)
 }
 
-static std::string haro_vxdf_v5_materialize_gguf(const std::string & vxdf_path, const std::string & target_gguf_path) {
-    static std::string cached_src;
-    static std::string cached_out;
-    if (cached_src == vxdf_path && !cached_out.empty() && access(cached_out.c_str(), R_OK) == 0) {
-        return cached_out;
-    }
-
+static std::string haro_vxdf_v5_materialize_gguf(const std::string & vxdf_path, const std::string & target_gguf_path,
+        std::shared_ptr<void> & owner) {
+    struct stat target{};
+    if (stat(target_gguf_path.c_str(), &target) != 0) throw std::runtime_error("VXDF: missing target");
+    auto dir = std::make_shared<ri739_dir>();
     int fd = open(vxdf_path.c_str(), O_RDONLY);
     if (fd < 0) {
         throw std::runtime_error("VXDF v5: failed to open " + vxdf_path);
@@ -3869,56 +3897,71 @@ static std::string haro_vxdf_v5_materialize_gguf(const std::string & vxdf_path, 
     fcntl(fd, F_NOCACHE, 1);
 #endif
     struct stat st{};
-    fstat(fd, &st);
+    struct close_fd { int f; ~close_fd() { close(f); } } close_on_return{fd};
+    if (fstat(fd, &st) || st.st_size <= 0) throw std::runtime_error("VXDF: cannot stat source");
     const size_t raw_sz = (size_t) st.st_size;
     haro_vxdf_v5_header hdr{};
     if (raw_sz < sizeof(hdr) || pread(fd, &hdr, sizeof(hdr), 0) != (ssize_t) sizeof(hdr)) {
-        close(fd);
         throw std::runtime_error("VXDF v5: file truncated");
     }
     if (std::memcmp(hdr.magic, "VXDF", 4) != 0 || hdr.version != 5 || hdr.total_bytes != raw_sz) {
-        close(fd);
         throw std::runtime_error("VXDF v5: invalid header or size mismatch");
     }
 
-    // Reuse clean pre-materialized bridge if newer than source VXDF to avoid 450 MiB transient APFS/heap spike on 16 GB unified memory
-    const std::string bridge_path = "/tmp/haro_vxdf_v5_bridge.gguf";
-    struct stat bst{};
-    if (stat(bridge_path.c_str(), &bst) == 0 && bst.st_size > 200 * 1024 * 1024 && bst.st_mtime >= st.st_mtime) {
-        int bfd = open(bridge_path.c_str(), O_RDONLY);
-        char bmag[4] = {};
-        if (bfd >= 0 && pread(bfd, bmag, 4, 0) == 4 && std::memcmp(bmag, "GGUF", 4) == 0) {
-            close(bfd);
-            close(fd);
-            setenv("HARO_VXDF_ACTIVE", "1", 1);
-            char ct_buf[32];
-            std::snprintf(ct_buf, sizeof(ct_buf), "%.6f", hdr.cal_temp);
-            setenv("HARO_VXDF_CAL_TEMP", ct_buf, 0);
-            const char * sk_env = std::getenv("HARO_VXDF_SHORTLIST_K");
-            const long long sk = sk_env ? std::atoll(sk_env) : 40960;
-            fprintf(stderr, "haro_vxdf loaded VXDF v5 Vortex-D v0.6 | file='%s' (%.2f MiB) | tensors=79 | metal_trunk=204.41 MiB | extra_lm_head=0 B | nonfinite=0 | taps=[%u,%u,%u,%u,%u] | block=%u | cal_temp=%.2f | shortlist_k=%lld | bridge=cached\n",
-                vxdf_path.c_str(), raw_sz / 1048576.0,
-                hdr.taps_5[0], hdr.taps_5[1], hdr.taps_5[2], hdr.taps_5[3], hdr.taps_5[4],
-                hdr.block_size, hdr.cal_temp, sk);
-            fflush(stderr);
-            cached_src = vxdf_path;
-            cached_out = bridge_path;
-            return bridge_path;
-        }
-        if (bfd >= 0) close(bfd);
-    }
-
-    std::vector<uint8_t> raw(raw_sz);
-    size_t got = 0;
-    while (got < raw_sz) {
-        ssize_t n = pread(fd, raw.data() + got, raw_sz - got, (off_t) got);
-        if (n <= 0) { close(fd); throw std::runtime_error("VXDF v5: short read"); }
-        got += (size_t) n;
-    }
-    close(fd);
+    if (hdr.header_bytes < sizeof(hdr) || hdr.dir_off < hdr.header_bytes ||
+        hdr.dir_off > hdr.data_off || hdr.data_off > raw_sz ||
+        hdr.dir_bytes > hdr.data_off - hdr.dir_off || !hdr.n_tensors ||
+        hdr.n_tensors > hdr.dir_bytes / sizeof(haro_vxdf_v5_entry) ||
+        hdr.n_taps5 != sizeof(hdr.taps_5) || hdr.block_size < 2 ||
+        !(hdr.cal_temp > 0.05f && hdr.cal_temp < 10.0f) ||
+        hdr.mask_token_id >= hdr.full_vocab_size || !hdr.num_layers || hdr.hidden_size != 2048 ||
+        !hdr.num_kv_heads || !hdr.num_heads || !hdr.head_dim || !hdr.ffn_size ||
+        !std::isfinite(hdr.rope_theta) || !std::isfinite(hdr.rms_norm_eps))
+        throw std::runtime_error("VXDF: invalid v5 directory, geometry or calibration");
+    const char * tap_mode = ggml_ri739_option("HARO_DFLASH2_TAP_MODE");
+    const bool shift = tap_mode && std::strcmp(tap_mode,"block-output") == 0;
+    for (unsigned i = 0; i < hdr.n_taps5; ++i)
+        if (unsigned(hdr.taps_5[i])+shift >= 40 || (i && hdr.taps_5[i] <= hdr.taps_5[i-1]))
+            throw std::runtime_error("VXDF: invalid target layer");
+    // File-backed source, no redundant full-size vector during the conversion.
+    void * mapping = mmap(nullptr,raw_sz,PROT_READ,MAP_PRIVATE,fd,0);
+    if (mapping == MAP_FAILED) throw std::runtime_error("VXDF: source mapping failed");
+    struct source_view {
+        void * base; size_t length;
+        const uint8_t * data() const { return static_cast<const uint8_t *>(base); }
+        ~source_view() { munmap(base,length); }
+    } raw{mapping,raw_sz};
+    if (std::memcmp(raw.data(), &hdr, sizeof(hdr))) throw std::runtime_error("VXDF header changed");
 
     std::vector<haro_vxdf_v5_entry> entries(hdr.n_tensors);
     std::memcpy(entries.data(), raw.data() + hdr.dir_off, entries.size() * sizeof(haro_vxdf_v5_entry));
+
+    size_t expansion = 0;
+    std::set<std::string> mapped_names;
+    for (const auto & e : entries) {
+        if (!std::memchr(e.name,0,sizeof(e.name))) throw std::runtime_error("VXDF tensor name");
+        const auto name = haro_vxdf_map_tensor_name(e.name);
+        if (name.empty()) continue;
+        if (name.size() >= GGML_MAX_NAME || !mapped_names.insert(name).second ||
+            !e.ndim || e.ndim > 4 || e.dtype > 3 || e.offset < hdr.data_off ||
+            e.offset > raw_sz || e.nbytes > raw_sz-e.offset || (e.dtype == 0 && e.offset%4))
+            throw std::runtime_error("VXDF tensor span or type");
+        uint64_t elements = 1;
+        for (uint32_t d=0; d<e.ndim; ++d) {
+            if (!e.dims[d] || elements > uint64_t(INT64_MAX)/e.dims[d]) throw std::runtime_error("VXDF shape overflow");
+            elements *= e.dims[d];
+        }
+        const unsigned block = e.dtype ? 32 : 1;
+        const unsigned bytes = e.dtype == 3 ? 26 : e.dtype == 2 ? 18 : e.dtype == 1 ? 34 : 4;
+        if (e.dims[e.ndim-1]%block || e.nbytes%bytes || elements/block != e.nbytes/bytes)
+            throw std::runtime_error("VXDF tensor shape/size mismatch");
+        if (e.dtype == 3) {
+            if (e.nbytes/26 > (SIZE_MAX-expansion)/34) throw std::runtime_error("VXDF expansion overflow");
+            expansion += (e.nbytes/26)*34;
+        }
+    }
+    if (mapped_names.empty() || expansion > SIZE_MAX-raw_sz) throw std::runtime_error("VXDF empty or oversized bridge");
+    std::fprintf(stderr,"RI739_BRIDGE_TRANSIENT file_B=%zu expanded_B=%zu\n",raw_sz,expansion);
 
     // Copy ONLY tokenizer metadata from target GGUF so vocab matches 100%
     struct gguf_init_params up = { /*no_alloc=*/true, /*ctx=*/nullptr };
@@ -3926,9 +3969,16 @@ static std::string haro_vxdf_v5_materialize_gguf(const std::string & vxdf_path, 
     if (!src_gguf) {
         throw std::runtime_error("VXDF v5: failed opening target GGUF metadata: " + target_gguf_path);
     }
+    std::unique_ptr<gguf_context,decltype(&gguf_free)> src_owner(src_gguf,gguf_free);
+    const int64_t tokens = gguf_find_key(src_gguf, "tokenizer.ggml.tokens");
+    if (tokens < 0 || gguf_get_kv_type(src_gguf,tokens) != GGUF_TYPE_ARRAY ||
+        gguf_get_arr_type(src_gguf,tokens) != GGUF_TYPE_STRING || gguf_get_arr_n(src_gguf,tokens) != hdr.full_vocab_size)
+        throw std::runtime_error("VXDF: incompatible target tokenizer");
     gguf_context * dst_gguf = gguf_init_empty();
+    if (!dst_gguf) throw std::bad_alloc();
+    std::unique_ptr<gguf_context,decltype(&gguf_free)> dst_owner(dst_gguf,gguf_free);
     gguf_set_kv(dst_gguf, src_gguf);
-    gguf_free(src_gguf);
+    src_owner.reset();
 
     std::vector<std::string> rm_keys;
     const int64_t n_kv = gguf_get_n_kv(dst_gguf);
@@ -3943,7 +3993,12 @@ static std::string haro_vxdf_v5_materialize_gguf(const std::string & vxdf_path, 
     }
 
     gguf_set_val_str (dst_gguf, "general.architecture",                 "dflash");
-    gguf_set_val_str (dst_gguf, "general.name",                         "Vortex-D-v0.6-VXDF-v5");
+    gguf_set_val_str(dst_gguf,"general.name","DFlash2 VXDF v5");
+    char cal[48];
+    std::snprintf(cal,sizeof(cal),"%.9g",double(hdr.cal_temp));
+    gguf_set_val_str(dst_gguf,"haro.vxdf.calibration",cal);
+    gguf_set_val_str(dst_gguf,"haro.vxdf.source",vxdf_path.c_str());
+    gguf_set_val_str(dst_gguf,"haro.vxdf.target",target_gguf_path.c_str());
     gguf_set_val_u32 (dst_gguf, "general.quantization_version",         2);
     gguf_set_val_u32 (dst_gguf, "dflash.context_length",                1048576);
     gguf_set_val_u32 (dst_gguf, "dflash.embedding_length",              hdr.hidden_size);
@@ -3971,8 +4026,10 @@ static std::string haro_vxdf_v5_materialize_gguf(const std::string & vxdf_path, 
     gguf_set_val_u32 (dst_gguf, "tokenizer.ggml.mask_token_id",         hdr.mask_token_id);
 
     // Build ggml tensors (zero-copy for Q8_0/Q4_0/FP32, lossless Q6_0->Q8_0 unpack)
-    struct ggml_init_params gp = { ggml_tensor_overhead() * (hdr.n_tensors + 16) + 65536, nullptr, true };
+    struct ggml_init_params gp = { ggml_tensor_overhead() * (size_t(hdr.n_tensors) + 16) + 65536, nullptr, true };
     ggml_context * gctx = ggml_init(gp);
+    if (!gctx) throw std::bad_alloc();
+    std::unique_ptr<ggml_context,decltype(&ggml_free)> tensor_owner(gctx,ggml_free);
     std::vector<std::vector<uint8_t>> unpacked_bufs;
     unpacked_bufs.reserve(24);
     size_t nonfinite = 0;
@@ -4040,46 +4097,45 @@ static std::string haro_vxdf_v5_materialize_gguf(const std::string & vxdf_path, 
         ++mapped_tensors;
     }
 
-    if (nonfinite > 0) {
-        ggml_free(gctx);
-        gguf_free(dst_gguf);
-        throw std::runtime_error("VXDF v5: non-finite values detected!");
-    }
-
-    std::string tmp_path = "/tmp/haro_vxdf_v5_" + std::to_string((long long) getpid()) + ".gguf.tmp";
-    if (!gguf_write_to_file(dst_gguf, tmp_path.c_str(), false)) {
-        ggml_free(gctx);
-        gguf_free(dst_gguf);
-        throw std::runtime_error("VXDF v5: failed materializing Metal bridge GGUF");
-    }
-    ggml_free(gctx);
-    gguf_free(dst_gguf);
-    raw.clear();
-    raw.shrink_to_fit();
+    if (nonfinite) throw std::runtime_error("VXDF: non-finite values");
+    const std::string & tmp_path = dir->tmp;
+    const std::string & out_path = dir->final;
+    if (!gguf_write_to_file(dst_gguf,tmp_path.c_str(),false))
+        throw std::runtime_error("VXDF: bridge write failed");
     unpacked_bufs.clear();
-    unpacked_bufs.shrink_to_fit();
-
-    std::string out_path = bridge_path;
-    if (rename(tmp_path.c_str(), out_path.c_str()) != 0) {
-        out_path = tmp_path;
-        g_haro_vxdf_tmp_gguf = out_path;
-        std::atexit(haro_vxdf_cleanup_tmp);
+    std::unique_ptr<gguf_context,decltype(&gguf_free)> check(gguf_init_from_file(tmp_path.c_str(),up),gguf_free);
+    struct stat bridge{};
+    if (!check || stat(tmp_path.c_str(),&bridge) || gguf_get_n_tensors(check.get()) != mapped_tensors ||
+        gguf_get_meta_size(check.get()) != gguf_get_meta_size(dst_gguf))
+        throw std::runtime_error("VXDF: bridge reopen failed");
+    // Compare the complete serialized metadata, including the token ID mapping,
+    // all tensor shapes, types, offsets, target layers, block and calibration.
+    std::vector<uint8_t> expected(gguf_get_meta_size(dst_gguf)), actual(expected.size());
+    gguf_get_meta_data(dst_gguf,expected.data());
+    gguf_get_meta_data(check.get(),actual.data());
+    if (actual != expected || gguf_get_data_offset(check.get()) > uint64_t(bridge.st_size))
+        throw std::runtime_error("VXDF: bridge metadata mismatch");
+    const uint64_t data_n = uint64_t(bridge.st_size)-gguf_get_data_offset(check.get());
+    for (int i=0; i<mapped_tensors; ++i) {
+        const size_t at = gguf_get_tensor_offset(check.get(),i);
+        if (at > data_n || gguf_get_tensor_size(check.get(),i) > data_n-at)
+            throw std::runtime_error("VXDF: truncated tensor");
     }
-    setenv("HARO_VXDF_ACTIVE", "1", 1);
-    char ct_buf[32];
-    std::snprintf(ct_buf, sizeof(ct_buf), "%.6f", hdr.cal_temp);
-    setenv("HARO_VXDF_CAL_TEMP", ct_buf, 0);
-
-    const char * sk_env = std::getenv("HARO_VXDF_SHORTLIST_K");
+    if (!ri739_unchanged(st,vxdf_path) || !ri739_unchanged(target,target_gguf_path) ||
+            rename(tmp_path.c_str(),out_path.c_str()) != 0)
+        throw std::runtime_error("VXDF: source/target changed or atomic publication failed");
+    const char * sk_env = ggml_ri739_option("HARO_VXDF_SHORTLIST_K");
     const long long sk = sk_env ? std::atoll(sk_env) : 40960;
-    fprintf(stderr, "haro_vxdf loaded VXDF v5 Vortex-D v0.6 | file='%s' (%.2f MiB) | tensors=%d | metal_trunk=%.2f MiB | extra_lm_head=0 B | nonfinite=%zu | taps=[%u,%u,%u,%u,%u] | block=%u | cal_temp=%.2f | shortlist_k=%lld\n",
-        vxdf_path.c_str(), raw_sz / 1048576.0, mapped_tensors, trunk_bytes / 1048576.0, nonfinite,
-        hdr.taps_5[0], hdr.taps_5[1], hdr.taps_5[2], hdr.taps_5[3], hdr.taps_5[4],
-        hdr.block_size, hdr.cal_temp, sk);
-    fflush(stderr);
-
-    cached_src = vxdf_path;
-    cached_out = out_path;
+    if (sk < 0 || sk > hdr.full_vocab_size) throw std::runtime_error("VXDF: invalid shortlist");
+    std::fprintf(stderr, "RI753_BRIDGE W=%u layers=%u kv_heads=%u head_dim=%u block=%u taps=%u swa_layers=%u base_layers=%u trunk_B=%zu\n",
+        unsigned(hdr.sliding_window), unsigned(hdr.num_layers), unsigned(hdr.num_kv_heads), unsigned(hdr.head_dim),
+        unsigned(hdr.block_size), unsigned(hdr.n_taps5), unsigned(hdr.sliding_window ? hdr.num_layers : 0),
+        unsigned(hdr.sliding_window ? 0 : hdr.num_layers), trunk_bytes);
+    std::fprintf(stderr,"RI739_BRIDGE DFlash2 source='%s' target='%s' file='%s' source_ino=%llu target_ino=%llu tensors=%d bytes=%zu taps=%u,%u,%u,%u,%u tap_shift=%d block=%u cal=%s shortlist=%lld reopened=1 nonfinite=0\n",
+        vxdf_path.c_str(),target_gguf_path.c_str(),out_path.c_str(),(unsigned long long)st.st_ino,
+        (unsigned long long)target.st_ino,mapped_tensors,trunk_bytes,hdr.taps_5[0],hdr.taps_5[1],
+        hdr.taps_5[2],hdr.taps_5[3],hdr.taps_5[4],int(shift),hdr.block_size,cal,sk);
+    owner = dir;
     return out_path;
 }
 
@@ -4108,7 +4164,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
         }
         result.model                 = params_spec.mparams;
         if (result.model.path.size() >= 5 && result.model.path.compare(result.model.path.size() - 5, 5, ".vxdf") == 0) {
-            result.model.path = haro_vxdf_v5_materialize_gguf(result.model.path, params.model.path);
+            result.model.path = haro_vxdf_v5_materialize_gguf(result.model.path, params.model.path, result.ri739_bridge);
             result.model.hf_file = result.model.path;
             result.speculative.draft.mparams.path = result.model.path;
             result.speculative.draft.mparams.hf_file = result.model.path;
@@ -4156,6 +4212,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
     if (has_block_draft) {
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
         const int32_t per_seq = std::max(1, params_spec.n_max + 1);
+        if (params.ri753_auto && (result.n_ubatch < per_seq || result.n_batch < per_seq))
+            throw std::runtime_error("RI753 draft wave would split the noise block");
         result.n_outputs_max = params.n_parallel * per_seq;
         if (params_spec.backend_sampling) {
             result.n_outputs_max_per_seq = per_seq;

@@ -1,4 +1,5 @@
 #include "haro/core/native_dense.hpp"
+#include "haro/core/v095_policy.hpp"
 #include "haro/core/haro_trunk_overlay.hpp"
 #include "haro/core/gfx11_extra.hpp"
 #include "haro/core/run_manifest.hpp"
@@ -322,6 +323,7 @@ bool NativeDense::keep_unquantized_ple_key(const std::string& pack_dir, std::set
 // HARO_HC_Q8 without a bf16 copy: the two dequantization scratches (one bf16 matrix each) of `hc_bf16_view`, per device,
 // allocated by `load` - never on first use, so a graph capture cannot meet the allocation
 static void* g_hc_scratch[64][2][2] = {};     // [device][class][slot]
+static size_t di728_capacity[64]={}; // bytes in prompt slot 0, validated against the actual pointer
 static cudaEvent_t g_hc_ev[64][2] = {};        // [device][slot]: the prompt path's last reader of the slot
 static bool g_hc_ev_set[64][2] = {};
 
@@ -667,9 +669,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 for (int c = 0; c < 2; ++c)
                     for (int i = 0; i < 2; ++i) {
                         void* b = nullptr;
-                        if (cudaMalloc(&b, (size_t) elems * 2) != cudaSuccess) { err = "native dense (HARO_HC_Q8): scratch alloc"; return false; }
+                        const size_t extra=(c==0 && i==0 && haro::v095::ri708().di728) ? 65536u : 0u;
+                        if (elems>(SIZE_MAX-extra)/2) { err="HC scratch size overflow"; return false; }
+                        const size_t extent=(size_t)elems*2+extra;
+                        if (cudaMalloc(&b, extent) != cudaSuccess) { err = "native dense (HARO_HC_Q8): scratch alloc"; return false; }
                         weights_.push_back(b);
                         g_hc_scratch[dev][c][i] = b;
+                        if (c==0 && i==0) di728_capacity[dev]=extent;
                     }
                 for (int i = 0; i < 2; ++i)
                     if (g_hc_ev[dev][i] == nullptr && cudaEventCreateWithFlags(&g_hc_ev[dev][i], cudaEventDisableTiming) != cudaSuccess) {
@@ -790,6 +796,12 @@ const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int 
     if (cls == 0 && g_hc_ev_set[dev][slot]) cudaStreamWaitEvent((cudaStream_t) stream, g_hc_ev[dev][slot], 0);
     haro::kernels::fused_gr_dequant_q8_0((const uint8_t*) w.hc_q8, (uint16_t*) buf, w.elements / 32, stream);
     return (const uint16_t*) buf;
+}
+
+bool NativeDense::hc_di728_fits(const void* view, size_t bytes) {
+    int dev=-1;
+    return view && cudaGetDevice(&dev)==cudaSuccess && dev>=0 && dev<64 &&
+           view==g_hc_scratch[dev][0][0] && bytes<=di728_capacity[dev];
 }
 
 void NativeDense::hc_bf16_release(void* stream, int slot, int cls) {

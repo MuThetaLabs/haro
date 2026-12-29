@@ -1,4 +1,4 @@
-// haro_r101_bvh_cull_cuda.cu - RI-427 Hierarchical Macro-Block BVH LOP3.LUT 0x3A Cull (0-spill sm_89).
+// haro_r101_bvh_cull_cuda.cu - Hierarchical Macro-Block BVH LOP3.LUT 0x3A Cull (0-spill sm_89).
 
 #include "haro/kernels/haro_r101_bvh_cull.hpp"
 

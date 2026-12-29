@@ -1519,6 +1519,7 @@ struct llama_model::impl {
 
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
+    std::vector<const ggml_context *> ri753_lazy;
 
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
@@ -2105,7 +2106,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
                 bufs.emplace_back(buf);
             } else {
-                const char * mih1_path = std::getenv("HARO_MIH1_PATH");
+                const char * mih1_path = ggml_ri739_option("HARO_MIH1_PATH");
                 if (!mih1_path || mih1_path[0] == '\0') {
                     throw std::runtime_error("MIH1 context requested without HARO_MIH1_PATH");
                 }
@@ -2136,6 +2137,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 const uint64_t base_bytes = u64[4]; // 8,556,380,160 (7.969 GiB)
                 const uint64_t exp_stride = u64[5]; // 835,584
                 const uint64_t mat_offs[3] = { u64[6], u64[7], u64[8] }; // 0, 278528, 557056
+                // HW_INVARIANT: tar29's MIH1_BASE tensor ABI is 34 bytes per 128 elements.
+                if (base_off != 3072 || exp_stride != 835584 || base_bytes != 10240ull * exp_stride ||
+                        mat_offs[0] || mat_offs[1] != exp_stride/3 || mat_offs[2] != 2*exp_stride/3) {
+                    close(fd);
+                    throw std::runtime_error("MIH1: incompatible KV4 plane geometry");
+                }
                 if ((uint64_t) st.st_size < base_off + base_bytes) {
                     close(fd);
                     throw std::runtime_error(format("MIH1: file truncated (%llu < %llu)",
@@ -2153,11 +2160,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 pimpl->mih1_mmap_addr = addr;
                 pimpl->mih1_mmap_size = safe_len;
 
-                const size_t max_layer_span = 256ull * (size_t) exp_stride;
-                ggml_backend_buffer_t buf = ggml_backend_dev_buffer_from_host_ptr(dev, addr, (size_t)(base_off + base_bytes), max_layer_span);
-                if (buf == nullptr) {
-                    throw std::runtime_error("MIH1: unable to create zero-copy Metal buffer for 7.969 GiB base section");
-                }
+                // Validate the complete 40 x 3 binding set before publishing a Metal buffer.
                 int n_bound = 0;
                 ggml_tensor * mih1_tensors[40][3] = {};
                 for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
@@ -2172,22 +2175,39 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     else if (std::strcmp(sfx, "ffn_down_exps.weight") == 0) mat = 2;
                     else throw std::runtime_error(format("MIH1: unexpected suffix '%s'", sfx));
 
+                    const int64_t k = mat == 2 ? 512 : 2048;
+                    if (mih1_tensors[il][mat] || t->type != GGML_TYPE_MIH1_BASE ||
+                            t->ne[0] != k || t->ne[1] != 1048576/k || t->ne[2] != 256 || t->ne[3] != 1)
+                        throw std::runtime_error("MIH1: duplicate or incompatible projection");
                     t->nb[2] = exp_stride;
                     t->nb[3] = 256ull * exp_stride;
-                    void * tptr = (char *) addr + base_off + (size_t) il * 256ull * (size_t) exp_stride + (size_t) mat_offs[mat];
-                    ggml_backend_tensor_alloc(buf, t, tptr);
+                    const uint64_t start = uint64_t(il) * t->nb[3] + mat_offs[mat];
+                    if (ggml_nbytes(t) != 255ull * exp_stride + exp_stride/3 ||
+                            start > base_bytes || ggml_nbytes(t) > base_bytes - start)
+                        throw std::runtime_error("MIH1: invalid projection span");
                     mih1_tensors[il][mat] = t;
                     ++n_bound;
+                }
+                if (n_bound != 120) throw std::runtime_error("MIH1: incomplete KV4 overlay");
+                const size_t max_layer_span = 256ull * (size_t) exp_stride;
+                ggml_backend_buffer_t buf = ggml_backend_dev_buffer_from_host_ptr(dev, addr, (size_t)(base_off + base_bytes), max_layer_span);
+                if (!buf) throw std::runtime_error("MIH1: cannot map complete KV4 base");
+                bufs.emplace_back(buf);
+                for (int il = 0; il < 40; ++il) {
+                    for (int mat = 0; mat < 3; ++mat) {
+                        void * data = (char *)addr + base_off + size_t(il)*max_layer_span + mat_offs[mat];
+                        ggml_backend_tensor_alloc(buf, mih1_tensors[il][mat], data);
+                    }
                 }
                 fprintf(stderr, "haro_mih1 zero-copy mmap bound %d MoE expert tensors | base=%.3f GiB (%.2f MiB) | exp_stride=%llu B | file='%s'\n",
                     n_bound, (double) base_bytes / 1073741824.0, (double) base_bytes / 1048576.0,
                     (unsigned long long) exp_stride, mih1_path);
                 fflush(stderr);
-                bufs.emplace_back(buf);
+
 
 #ifdef GGML_USE_METAL
-                const char * res_env = std::getenv("HARO_MIH1_RES_BUDGET_MIB");
-                const char * res_json_env = std::getenv("HARO_MIH1_RES_EXPERTS_JSON");
+                const char * res_env = ggml_ri739_option("HARO_MIH1_RES_BUDGET_MIB");
+                const char * res_json_env = ggml_ri739_option("HARO_MIH1_RES_EXPERTS_JSON");
                 const int res_budget_mib = (res_env && res_env[0]) ? std::atoi(res_env) : 0;
                 const bool has_res_json = (res_json_env && res_json_env[0]);
                 if (res_budget_mib > 0 || has_res_json) {
@@ -2436,6 +2456,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             buf_ptrs.emplace_back(buf.get());
         }
 
+        if (ctx_key.lazy && ml.no_alloc && ggml_ri739_option("RI739_AUTO")) {
+            pimpl->ri753_lazy.push_back(ctx);
+        }
         pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(bufs));
 
         if (!ctx_key.mih1 && !ctx_key.trunk_overlay) {
@@ -2951,6 +2974,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
             ggml_backend_buffer_t buf = bufs[0].get();
             GGML_ASSERT(ggml_backend_buffer_get_base(buf) == nullptr);
             ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+            if (std::find(pimpl->ri753_lazy.begin(), pimpl->ri753_lazy.end(), ctx.get()) != pimpl->ri753_lazy.end()) {
+                // Lazy CPU shard. The paired ledger charges its live cache and working rows, not virtual file size.
+                if (!ggml_backend_buft_is_host(buft)) throw std::runtime_error("RI753 unsupported lazy device tensor");
+                continue;
+            }
             ret[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(ctx.get(), buft);
         } else {
             for (const auto & buf : bufs) {
@@ -3822,9 +3850,19 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     } else if (needs_mem_idx) {
                         // sparse attention over a per-token indexer cache, in its own memory type
                         const auto splat_cfg = haro_splat_kv_get_config();
-                        const uint32_t qsa_kv_size = (splat_cfg.enabled && !cparams.kv_unified && cparams.flash_attn)
-                            ? haro_splat_kv_phys_size(cparams.n_ctx_seq, splat_cfg)
-                            : cparams.n_ctx_seq;
+                        bool compact = splat_cfg.enabled && !cparams.kv_unified && cparams.flash_attn && cparams.offload_kqv;
+#ifndef GGML_USE_METAL
+                        compact = false;
+#endif
+                        if (compact && cparams.n_ctx_seq > INT32_MAX) throw std::overflow_error("Splat position ABI");
+                        // Compress after the logical call. Reserve its entire append even when ub < b.
+                        const uint32_t qsa_kv_size = compact ? haro_splat_kv_phys_size(cparams.n_ctx_seq, splat_cfg,
+                                std::max(cparams.n_batch, cparams.n_ubatch)) : cparams.n_ctx_seq;
+                        if (splat_cfg.enabled) {
+                            fprintf(stderr, "RI739_LAYOUT requested_ratio=%u ratio=%u sal=%.9g ctx=%u physical=%u ub=%u K=%s V=%s eligible=%d\n",
+                                splat_cfg.ratio, splat_cfg.ratio, double(splat_cfg.salient_frac), cparams.n_ctx_seq,
+                                qsa_kv_size, cparams.n_ubatch, ggml_type_name(params.type_k), ggml_type_name(params.type_v), int(compact));
+                        }
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
                             /* no_alloc          */ params.no_alloc,

@@ -1,6 +1,6 @@
-// haro_vortex_4pillar.cuh - Pure-device Phase 188 4-Pillar Vortex-D (RI-416) drop-in CUDA header
+// haro_vortex_4pillar.cuh - Pure-device Phase 188 DFlash2 verification drop-in CUDA header
 //
-// Implements the Lean 4.36.0 verified (Phase 188: VortexDiffusionEntropic188.lean) device primitives:
+// Implements the Lean 4.36.0 verified (Phase 188: NeuralDraftiffusionEntropic188.lean) device primitives:
 //   1. 1-cycle PTX LOP3.LUT masks: 0x80 (a & b & c), 0xC5 ((a & b) | (~a & ~c)), 0xEB (c | ~(a ^ b))
 //   2. VE-188-A1 exact prefix-accept & full-block bonus-token OOB KV/GDN commit guard (r <= B, r + rb == B)
 //   3. VE-188-A2 monotonic entropy-gated block length B(H) in {16, 15, 8, 4, 2}

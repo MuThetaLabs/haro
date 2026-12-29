@@ -451,16 +451,25 @@ bool MihReader::open(const std::string& path, std::string& err, bool verify_all_
                     break;
                 }
             }
+            const uint64_t next_end = (e.base_offset <= file_size_ && e.base_bytes <= (file_size_ - e.base_offset))
+                ? (e.base_offset + e.base_bytes) : (file_size_ + 1u);
             if (!matched || (e.base_offset % kMihAlignBytes) != 0u ||
                 e.base_offset != expected_cur_off ||
-                e.base_offset + e.base_bytes > file_size_) {
-                err = "MIH1: per-layer mixed-K layer " + std::to_string(l) + " base_offset/base_bytes invalid";
+                next_end > file_size_ ||
+                (l > 0u && e.base_offset < layers_[l - 1u].base_offset + layers_[l - 1u].base_bytes)) {
+                err = "MIH1: per-layer mixed-K layer " + std::to_string(l) + " base_offset/base_bytes invalid or overlapping";
                 close();
                 return false;
             }
-            expected_cur_off = mih_align64(expected_cur_off + e.base_bytes);
+            const uint64_t aligned_next = mih_align64(next_end);
+            if (aligned_next < next_end || aligned_next > file_size_) {
+                err = "MIH1: per-layer mixed-K cursor overflow at layer " + std::to_string(l);
+                close();
+                return false;
+            }
+            expected_cur_off = aligned_next;
         } else if ((e.base_offset % kMihAlignBytes) != 0u || e.base_bytes != layer_base_bytes ||
-                   e.base_offset + e.base_bytes > file_size_) {
+                   e.base_offset > file_size_ || e.base_bytes > (file_size_ - e.base_offset)) {
             err = "MIH1: layer " + std::to_string(l) + " base_offset/base_bytes out of bounds";
             close();
             return false;

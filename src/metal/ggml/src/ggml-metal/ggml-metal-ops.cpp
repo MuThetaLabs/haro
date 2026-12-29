@@ -11,6 +11,7 @@
 #include "ggml-metal-fusion.h"
 #include "ggml-metal-tuning.h"
 
+#include <cstdint>
 #include <atomic>
 #include <cassert>
 #include <algorithm>
@@ -463,10 +464,13 @@ struct ggml_metal_op {
         bool use_concurrency,
         bool use_capture,
         int  debug_graph) {
+        this->ri739_command = cmd_buf;
         this->dev             = dev;
         this->lib             = ggml_metal_device_get_library(dev);
+        GGML_ASSERT(this->lib && ggml_metal_library_get_device(this->lib) == dev && cmd_buf && gf && finfo);
         this->enc             = ggml_metal_encoder_init(cmd_buf, use_concurrency);
         this->mem_ranges      = ggml_mem_ranges_init(debug_graph);
+        GGML_ASSERT(this->enc && this->mem_ranges);
         this->finfo           = finfo;
         this->idx_start       = idx_start;
         this->idx_end         = idx_end;
@@ -488,6 +492,10 @@ struct ggml_metal_op {
     }
 
     ~ggml_metal_op() {
+        if (ri739_calls) {
+            ggml_ri739_encoded(false, ri739_calls);
+            ggml_ri739_encoded(true, ri739_hits);
+        }
         ggml_metal_encoder_end_encoding(this->enc);
         ggml_metal_encoder_free(this->enc);
         ggml_mem_ranges_free(this->mem_ranges);
@@ -524,6 +532,15 @@ struct ggml_metal_op {
 
     ggml_metal_device_t  dev;
     ggml_metal_library_t lib;
+    // One generation per graph encoder. Never borrow another node's destination padding.
+    ggml_metal_cmd_buf_t ri739_command = nullptr;
+    ggml_metal_buffer_id ri739_storage = {};
+    ggml_metal_buffer_id ri739_source = {};
+    const ggml_tensor * ri739_ids = nullptr;
+    uint64_t ri739_stride = 0;
+    int ri739_last = -1;
+    int ri739_calls = 0;
+    int ri739_hits = 0;
     ggml_metal_encoder_t enc;
     ggml_mem_ranges_t    mem_ranges;
 
@@ -3862,7 +3879,41 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
         ggml_metal_buffer_id bid_ids = bid_tpe;
         bid_ids.offs += ggml_metal_op_mul_mat_id_extra_tpe(op);
 
-        {
+        // Map0 only depends on the 4x8 IDs and number of experts. The
+        // activation stride changes between gate/up and down, the map does not.
+        const char * option739 = ggml_ri739_option("RI739_VERIFY4");
+        const bool shape739 = option739 && *option739 == '1' && op->src[0]->type == GGML_TYPE_MIH1_BASE &&
+            op->src[1]->type == GGML_TYPE_F32 && ne21 == 4 && ne20 == 8 && ne02 == 256 &&
+            ne22 == 1 && ne23 == 1 && nb20 == sizeof(int32_t) && nb21 >= 8*sizeof(int32_t) &&
+            (ne00 == 512 || ne00 == 2048) && ne0 % 64 == 0 && (ne11 == 1 || ne11 == 8);
+        bool reuse739 = false;
+        if (shape739) {
+            const size_t nt = ggml_metal_op_mul_mat_id_extra_tpe(op);
+            const size_t ni = ggml_metal_op_mul_mat_id_extra_ids(op);
+            if (!ctx->ri739_storage.metal) {
+                ctx->ri739_storage = ggml_metal_route_scratch(ctx->ri739_command, nt + ni);
+            }
+            if (ctx->ri739_storage.metal) {
+                bid_tpe = ctx->ri739_storage;
+                bid_ids = bid_tpe;
+                bid_ids.offs += nt;
+                reuse739 = ctx->ri739_ids == op->src[2] && ctx->ri739_stride == nb21 &&
+                    ctx->ri739_source.metal == bid_src2.metal && ctx->ri739_source.offs == bid_src2.offs &&
+                    idx > ctx->ri739_last;
+                // An intervening writer or allocator alias ends this generation.
+                for (int j = ctx->ri739_last; reuse739 && j < idx; ++j) {
+                    const ggml_tensor * w = ctx->node(j);
+                    uintptr_t p = (uintptr_t)w->data, q = (uintptr_t)op->src[2]->data;
+                    if (p <= q ? q-p < ggml_nbytes(w) : p-q < ggml_nbytes(op->src[2])) reuse739 = false;
+                }
+                if (!reuse739 && ctx->ri739_ids) ggml_metal_encoder_memory_barrier(enc);
+                ctx->ri739_ids = op->src[2];
+                ctx->ri739_source = bid_src2;
+                ctx->ri739_stride = nb21;
+                ctx->ri739_last = idx;
+            }
+        }
+        if (!reuse739) {
             ggml_metal_kargs_mul_mm_id_map0 args = {
                 ne10,
                 ne11, // n_expert_used (bcast)
@@ -3936,22 +3987,24 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             const int max_tiles = (int) ggml_metal_op_mul_mat_id_max_tiles(op);
 
             if (op->src[0]->type == GGML_TYPE_MIH1_BASE) {
-                static const bool use_lut = []() {
-                    const char * env = std::getenv("HARO_MIH1_USE_LUT");
+                const bool use_lut = []() {
+                    const char * env = ggml_ri739_option("HARO_MIH1_USE_LUT");
                     return env ? (std::atoi(env) != 0) : false;
                 }();
-                static const int64_t mma_min_t = []() {
-                    const char * env = std::getenv("HARO_MIH1_MMA_MIN_T");
+                const int64_t mma_min_t = []() {
+                    const char * env = ggml_ri739_option("HARO_MIH1_MMA_MIN_T");
                     return env ? std::max<int64_t>(4, std::strtoll(env, nullptr, 10)) : 16;
                 }();
                 haro_mih1_res2_entry r2e;
                 const bool has_res2 = haro_mih1_res2_lookup(op->src[0], &r2e);
                 const bool use_grouped = (ne21 < mma_min_t);
 
+                const bool verify4 = shape739 && !has_res2 && !use_grouped;
                 auto pipeline = use_grouped
                     ? ggml_metal_library_get_pipeline_mih1_mm_grouped(lib, use_lut, has_res2)
-                    : ggml_metal_library_get_pipeline_mih1_mm_id(lib, op, use_lut, has_res2);
+                    : ggml_metal_library_get_pipeline_mih1_mm_id(lib, op, use_lut, has_res2, verify4);
 
+                GGML_ASSERT(pipeline.pipeline && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) >= 128);
                 ggml_metal_buffer_id bid_lut   = ggml_metal_device_get_mih1_lut_id(ctx->dev);
                 ggml_metal_buffer_id bid_r2map = has_res2 ? ggml_metal_get_buffer_id(r2e.slot_map)  : bid_lut;
                 ggml_metal_buffer_id bid_r2dat = has_res2 ? ggml_metal_get_buffer_id(r2e.res2_data) : bid_lut;
@@ -3973,6 +4026,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
 
                 const int y_tiles = use_grouped ? (int)((ne01 + 31)/32) : (int)((ne01 + 63)/64);
                 ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, y_tiles, 1, 128, 1, 1);
+                if (verify4) { ++ctx->ri739_calls; ctx->ri739_hits += int(reuse739); }
             } else {
                 auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op);
 
@@ -3997,8 +4051,8 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
         haro_mih1_res2_entry r2e;
         const bool is_mih1 = (op->src[0]->type == GGML_TYPE_MIH1_BASE);
         const bool has_res2 = is_mih1 && haro_mih1_res2_lookup(op->src[0], &r2e);
-        static const bool use_lut_mv = []() {
-            const char * env = std::getenv("HARO_MIH1_USE_LUT");
+        const bool use_lut_mv = []() {
+            const char * env = ggml_ri739_option("HARO_MIH1_USE_LUT");
             return env ? (std::atoi(env) != 0) : false;
         }();
         auto pipeline = is_mih1
@@ -4135,6 +4189,7 @@ bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
     const int64_t ne00 = op->src[0]->ne[0]; // head size
     const int64_t ne01 = op->src[0]->ne[1]; // batch size
 
+    if (op->src[1]->type != op->src[2]->type) return true; // separate K and V block strides
     if (haro_splat_kv_lookup(op->src[1]) && (ne00 % 32 == 0)) {
         return true;
     }
@@ -4276,6 +4331,7 @@ static ggml_type ggml_metal_op_flash_attn_ext_kv_type(const ggml_tensor * op) {
 
     const ggml_type type = op->src[1]->type;
 
+    if (type != op->src[2]->type) return type; // inline dequant using independent TV
     if (!ggml_is_quantized(type)) {
         return type;
     }
@@ -4564,7 +4620,10 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     GGML_ASSERT(ne00 % 4 == 0);
 
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
-    GGML_ASSERT(op->src[1]->type == op->src[2]->type);
+    GGML_ASSERT(op->src[1]->type == op->src[2]->type ||
+            (op->src[1]->type == GGML_TYPE_Q8_0 && op->src[2]->type == GGML_TYPE_Q4_0 &&
+                op->src[1]->ne[0] == 256 && op->src[2]->ne[0] == 256 &&
+                op->src[1]->nb[0] == ggml_type_size(GGML_TYPE_Q8_0) && op->src[2]->nb[0] == ggml_type_size(GGML_TYPE_Q4_0)));
 
     //GGML_ASSERT(ggml_are_same_shape (src1, src2));
     GGML_ASSERT(ne11 == ne21);

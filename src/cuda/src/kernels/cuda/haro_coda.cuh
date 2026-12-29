@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// RI-358b Coda 100%-Lossless Speculative Host-KV Verification (--host-kv-coda 0|1, default 0).
+// Coda 100%-Lossless Speculative Host-KV Verification (--host-kv-coda 0|1, default 0).
 // Bounded 4-way set-associative VRAM prefix-reuse cache keyed by immutable globally-unique COW page ID (pid > 0),
 // with read-only lookup during gather + single-step exact commit after attend (100% CUDA-graph-safe & bit-exact).
 #pragma once
@@ -68,7 +68,7 @@ inline bool is_cow_d_pid_ready() {
     return state().cow_d_pid_ready;
 }
 
-// RI-380B (VM r109): Ampere sm_86 L2::evict_first streaming cache hint (LDG.E.EF.128)
+// (VM r109): Ampere sm_86 L2::evict_first streaming cache hint (LDG.E.EF.128)
 // Protects RTX 3090's 6 MiB L2 cache from cold PCIe/streaming Host-KV reads (1.40x L2 preservation).
 __device__ __forceinline__ uint64_t make_evict_first_policy() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

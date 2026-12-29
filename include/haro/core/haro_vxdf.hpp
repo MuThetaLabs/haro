@@ -1,6 +1,6 @@
 #pragma once
-// include/haro/core/haro_vxdf.hpp - Clean-room native VXDF v5 (Vortex-D v0.5 / Eolo-v0.5) C++ CUDA loader & T_OPT T=8 tree verifier.
-// Matches vortexd_v5_vxdf.py verbatim (256B header, 128B entries, 82 mixed FP32/Q8_0/Q6_0/Q4_0 tensors, 0B shared lm_head).
+// include/haro/core/haro_vxdf.hpp - Clean-room native VXDF v5 (DFlash2) C++ CUDA loader & T_OPT T=8 tree verifier.
+// Matches the VXDF encoder verbatim (256B header, 128B entries, 82 mixed FP32/Q8_0/Q6_0/Q4_0 tensors, 0B shared lm_head).
 
 #include "haro/core/tree_layout.hpp"
 #include <cstddef>
@@ -92,7 +92,7 @@ bool parse_vxdf_v5_file(const std::string& path, VxdfV5File& out, std::string& e
 /// Mathematical identity: zero quantization error!
 void convert_q6_0_to_q8_0_exact(const uint8_t* src_q6, uint8_t* dst_q8, int64_t n_blocks);
 
-// ---- Vortex-D v0.5 Spine-Plus-Leaves T=8 Tree Spec (Mode L / Mode T1 / Mode T_OPT) ----
+// ---- DFlash2 v0.5 Spine-Plus-Leaves T=8 Tree Spec (Mode L / Mode T1 / Mode T_OPT) ----
 
 enum class TreeMode : int {
     ModeL    = 0,  // Linear 8-token chain [0..7] (7 drafts, 0 branches)
@@ -134,14 +134,24 @@ struct ToptVerifyResult {
     int8_t path_nodes[haro::tree::wave] = {};       // accepted tree node indices starting at 0
 };
 
-/// Build a Mode L, Mode T1, or Mode T_OPT T=8 spine-plus-leaves tree from Vortex-D v0.5's 7-slot
+/// One immutable price request and one caller-owned observation. No change to tree layout.
+struct ToptDecision738 {
+    int budget=0, rows=0, spine=0, p_budget=0, p_rows=0;
+    double scaled_ms=0;
+};
+struct ToptPrice738 {
+    int kv;
+    ToptDecision738* result;
+};
+
+/// Build a Mode L, Mode T1, or Mode T_OPT T=8 spine-plus-leaves tree from DFlash2 v0.5's 7-slot
 /// calibrated top-1/top-2 predictions and entropy head scores (using gamma_branch=0.55, ent_blend=0.20).
 VxdfTreeSpec build_vxdf_tree(TreeMode mode, int32_t anchor_tok, int n_drafts,
                              const int32_t* tok1, const float* prob1,
                              const int32_t* tok2, const float* prob2,
                              const float* ent_pred,
                              float gamma_branch = 0.55f, float ent_blend = 0.20f,
-                             int max_nodes = kToptMaxNodes);
+                             int max_nodes = kToptMaxNodes, const ToptPrice738* shadow=nullptr);
 
 /// Exact 100% lossless greedy verification of a VxdfTreeSpec against target argmax[0..n_nodes-1].
 ToptVerifyResult verify_vxdf_tree_greedy(const VxdfTreeSpec& tree, const int32_t* target_argmax);
@@ -161,7 +171,7 @@ bool env_vxdf_engram();
 /// Parse HARO_VXDF_ADAPTIVE_T16 env var (1 = cost-aware T=9..16 trigger [default ON when TREE_MAX > 8], 0 = aggressive).
 bool env_vxdf_adaptive_t16();
 
-/// Parse HARO_VXDF_NEURAL_T16 env var (1 = Vortex-D Turbo Arm2 pure neural T=16 T_OPT tree using same v0.6 weights, default 0).
+/// Parse HARO_VXDF_NEURAL_T16 env var (1 = DFlash2 Turbo Arm2 pure neural T=16 T_OPT tree using same v0.6 weights, default 0).
 bool env_vxdf_neural_t16();
 
 }  // namespace haro::vxdf

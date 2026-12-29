@@ -1,4 +1,4 @@
-// haro_r99_fp8_lmhead_cuda.cu - RI-425 sm_89 Rowwise FP8 e4m3 lm_head + RI-428 Bloom Probe Anchor.
+// haro_r99_fp8_lmhead_cuda.cu - sm_89 Rowwise FP8 e4m3 lm_head + Bloom Probe Anchor.
 // Strictly 0-spill sm_89 kernels (0 stack, 0 local, 0 LDL, 0 STL).
 
 #include "haro/kernels/haro_r99_fp8_lmhead.hpp"

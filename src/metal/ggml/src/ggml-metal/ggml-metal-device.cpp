@@ -1419,7 +1419,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mih1_mm_grouped(
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mih1_mm_id(ggml_metal_library_t lib, const ggml_tensor * op, bool use_lut, bool has_res2) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mih1_mm_id(ggml_metal_library_t lib, const ggml_tensor * op, bool use_lut, bool has_res2, bool verify4) {
     char base[256];
     char name[256];
 
@@ -1429,7 +1429,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mih1_mm_id(ggml_
     const bool prec_f32  = ggml_prec_get_src(op, 1) == GGML_PREC_F32 && tsrc1 == GGML_TYPE_F32;
     const char * suffix  = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
 
-    snprintf(base, 256, "kernel_mul_mm_id_mih1_base_f32%s", suffix);
+    snprintf(base, 256, "kernel_mul_mm_id_mih1_base_f32%s%s", suffix, verify4 ? "_verify4" : "");
     snprintf(name, 256, "%s_lut=%d_res2=%d", base, (int)use_lut, (int)has_res2);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -2196,7 +2196,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
     const int32_t dk = (int32_t) op->src[1]->ne[0];
     const int32_t dv = (int32_t) op->src[2]->ne[0];
 
-    const char * type = ggml_type_name(kv_type);
+    const char * type = op->src[1]->type != op->src[2]->type ? "q8_0_v4" : ggml_type_name(kv_type);
 
     char qne_suffix[16] = {0};
     if (!(nqpsg == 1 && ne == ggml_metal_tuning::fa_vec_baseline_ne(dk, dv))) {

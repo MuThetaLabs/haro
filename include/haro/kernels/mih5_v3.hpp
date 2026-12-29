@@ -138,8 +138,8 @@ constexpr int admit(int request,int64_t tokens,int64_t hits,size_t available,boo
         if (n<=request && tokens>=n && hits>=8*n && stripe_bytes(n,owners,scaled)<=available) return n;
     // A small engine arena may hold fewer than 192 rows even for a full prompt.
     if (tokens<1 || hits<8) return 0;
-    const int small=int(tokens<192 ? tokens : 192);
-    const int tail=int(hits/8<small ? hits/8 : small);
+    const int max_tail=int(tokens<192 ? tokens : 192);
+    const int tail=int(hits/8<max_tail ? hits/8 : max_tail);
     return stripe_bytes(tail,owners,scaled)<=available ? tail : 0;
 }
 

@@ -63,7 +63,7 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     if (!ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false)) {
         throw std::runtime_error("DFlash model requires 'target_layers' in GGUF metadata");
     }
-    if (const char * tap_mode = std::getenv("HARO_DFLASH2_TAP_MODE")) {
+    if (const char * tap_mode = ggml_ri739_option("HARO_DFLASH2_TAP_MODE")) {
         if (std::strcmp(tap_mode, "block-output") == 0) {
             for (auto & id : target_layer_ids) {
                 id += 1;
@@ -592,16 +592,19 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     auto * output = get_lm_head(*this, model);
-    const int64_t shortlist_k = []() -> int64_t {
-        if (const char * e = std::getenv("HARO_VXDF_SHORTLIST_K")) {
+    const int64_t shortlist_k = [&]() -> int64_t {
+        if (const char * e = ggml_ri739_option("HARO_VXDF_SHORTLIST_K")) {
             return std::atoll(e);
         }
-        if (const char * a = std::getenv("HARO_VXDF_ACTIVE")) {
+        if (model.gguf_kv.count("haro.vxdf.calibration")) return 40960;
+        if (const char * a = ggml_ri739_option("HARO_VXDF_ACTIVE")) {
             return (std::atoi(a) != 0) ? 40960 : 0;
         }
         return 0;
     }();
-    const float vxdf_cal_temp = []() -> float {
+    const float vxdf_cal_temp = [&]() -> float {
+        const auto it = model.gguf_kv.find("haro.vxdf.calibration");
+        if (it != model.gguf_kv.end()) return std::stof(it->second);
         if (const char * e = std::getenv("HARO_VXDF_CAL_TEMP")) {
             float v = std::strtof(e, nullptr);
             return (v > 0.05f && v < 10.0f) ? v : 1.0f;
@@ -609,6 +612,9 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
         return 1.0f;
     }();
 
+    if (model.gguf_kv.count("haro.vxdf.calibration") && (shortlist_k < 0 ||
+            shortlist_k > (int64_t)model.vocab.n_tokens() || model.d2t || model.dflash_selector_hidden))
+        throw std::runtime_error("VXDF: incompatible shared head");
     if (shortlist_k > 0 && shortlist_k < output->ne[1] && !model.d2t && !model.dflash_selector_hidden) {
         // Zero-copy contiguous prefix shortlist of shared target lm_head (0 B extra VRAM, ~6x faster, 0% OOV!)
         ggml_tensor * out_sub = ggml_view_2d(ctx0, output, output->ne[0], shortlist_k, output->nb[1], 0);

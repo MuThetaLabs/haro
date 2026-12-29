@@ -2,7 +2,7 @@
 // Verifies:
 //   1. Exact FP64 CPU reference parity vs CUDA compressor + analytic Gaussian MGF decode & prefill kernels
 //      (max_err < 1e-4, cos >= 0.99999 in FP16 store mode; MGF ON vs OFF exact analytical delta)
-//   2. Vortex-D T_OPT tree_meta branch isolation & copy_cell parity
+//   2. DFlash2 T_OPT tree_meta branch isolation & copy_cell parity
 //   3. Compact Q4_0 / U4 mode (0.916 GiB / 1M across 10L @ r=16, sal=0.08) + synthetic outlier
 //      with ZERO query peeking (cos >= 0.995)
 //   4. Latency & effective GDDR6X bandwidth microbenchmark across L in {32K, 128K, 256K, 1M, 4M}
@@ -370,7 +370,7 @@ static bool test_exact_fp64_parity() {
     const double err_pf = max_abs_err(gpu_pf_out, ref_mgf1);
     const double cos_pf = cosine_sim(gpu_pf_out, ref_mgf1);
 
-    // 1d. Vortex-D tree_meta branch isolation test:
+    // 1d. DFlash2 tree_meta branch isolation test:
     //     pos0 = seq_len - 5 = 1147, spine_len = 3 (rows 0,1,2 -> pos 1147,1148,1149),
     //     branch leaf row = 3 (pos 1150, parent = 1 -> sees [0..1148] U {1150}, MUST NOT see 1149!)
     int32_t hStepsTree[4 * kStepCount] = {};
@@ -415,7 +415,7 @@ static bool test_exact_fp64_parity() {
     const double err_sp_dec = max_abs_err(gpu_sp_dec, ref_mgf1);
     const double cos_sp_dec = cosine_sim(gpu_sp_dec, ref_mgf1);
 
-    // Also test sparse_topk=1536 on Vortex-D tree_meta branch leaf!
+    // Also test sparse_topk=1536 on DFlash2 tree_meta branch leaf!
     die_cuda(cudaMemcpy(dStep, hStepsTree, sizeof(hStepsTree), cudaMemcpyHostToDevice), "H2D steps tree sp");
     haro_splat_kv_attn_decode_cuda(st, dQ4, dStep, kStepCount, 4, dTreeMeta, s, dScratch, dOut4, nullptr);
     die_cuda(cudaDeviceSynchronize(), "sync sparse tree");

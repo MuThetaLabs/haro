@@ -57,4 +57,4 @@
 
 ## License & Acknowledgments
 
-Released under the **Apache License 2.0** ([`LICENSE`](LICENSE)). Companion codec and Lean 4 proofs: [`MuThetaLabs/mih`](https://github.com/MuThetaLabs/mih). Built with explicit credit to **Dao AI Lab `SealKV`** (`arXiv:2612.02036`), **`llama.cpp` / `ggml`**, **`Strata`**, **`vLLM`**, `tqLLM`, `QTIP`, `StreamingLLM`, `RadixArk DFlash2`, `BasinKV`, and `HiCache / LMCache / Mooncake / MoE-Infinity`.
+Released under the **Apache License 2.0** ([`LICENSE`](LICENSE)). Companion codec and Lean 4 proofs: [`MuThetaLabs/mih`](https://github.com/MuThetaLabs/mih). Built with explicit credit to **Dao AI Lab `SealKV`** (`arXiv:2612.02036`), **`llama.cpp` / `ggml`**, **[CUDA upstream](NOTICE)**, **`vLLM`**, `tqLLM`, `QTIP`, `StreamingLLM`, `RadixArk DFlash2`, `BasinKV`, and `HiCache / LMCache / Mooncake / MoE-Infinity`.

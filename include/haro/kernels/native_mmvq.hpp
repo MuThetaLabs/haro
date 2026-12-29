@@ -185,7 +185,7 @@ void native_mmvq_il_tune(int rows);
 // HARO_MMVQ_IL_PF; -1: the environment).
 void native_mmvq_il_pf(int pf);
 
-/// Vortex-D v0.6 Two-Stage Shortlist Shared Head (0 B extra lm_head weight copy!):
+/// DFlash2 v0.6 Two-Stage Shortlist Shared Head (0 B extra lm_head weight copy!):
 /// Evaluates only `n_indices` rows selected by `row_indices[0..n_indices-1]` of a Q6_K (14) or Q8_0 (8) weight tensor.
 /// Writes `y[c * n_indices + i]` for column `c in [0..ncols-1]` and shortlist slot `i in [0..n_indices-1]`.
 bool native_mmvq_indexed_supported(int ggml_type) noexcept;

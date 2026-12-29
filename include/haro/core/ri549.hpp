@@ -94,4 +94,4 @@ inline bool prefix(int32_t* dst,int pitch,const int64_t* pos,int count) {
     }
     return seal;
 }
-} // namespace haro::ri549
+} // namespace haro::

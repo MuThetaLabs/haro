@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <stdexcept>
 
 //
 // llama_kv_cache_iswa
@@ -70,7 +71,11 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
 
     // note: the SWA cache is always padded to 256 for performance
     //       https://github.com/ggml-org/llama.cpp/issues/17037
-    uint32_t size_swa = GGML_PAD(std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
+    // HW_INVARIANT: pad in 64 bits before narrowing to the KV cell ABI.
+    const uint64_t rows = std::min<uint64_t>(size_base, uint64_t(hparams.n_swa)*(unified ? n_seq_max : 1u) + n_ubatch);
+    const uint64_t padded = (rows + 255)/256*256;
+    if (!swa_full && padded > UINT32_MAX) throw std::overflow_error("SWA geometry exceeds uint32");
+    uint32_t size_swa = swa_full ? size_base : uint32_t(padded);
 
     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
     if (swa_full) {

@@ -159,4 +159,4 @@ public:
     bool finish();
     uint64_t epoch() const { return f_ ? f_->epoch : 0; }
 };
-} // namespace haro::ri550
+} // namespace haro::

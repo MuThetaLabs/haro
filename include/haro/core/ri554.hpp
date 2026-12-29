@@ -325,4 +325,4 @@ inline int set_process_env(const char* name, const char* value, bool overwrite =
     return ::setenv(name, value, overwrite ? 1 : 0);
 #endif
 }
-} // namespace haro::ri554
+} // namespace haro::

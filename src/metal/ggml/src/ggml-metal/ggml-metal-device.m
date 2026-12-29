@@ -12,6 +12,47 @@
 
 #include <stdatomic.h>
 
+void ggml_ri753_label_cb(void * command, const void * backend, const char * family, uint64_t generation,
+                         int slot, int first, int end, const char * node, const char * op, size_t queued) {
+    static uint64_t next_serial = 0;
+    const uint64_t serial = __atomic_add_fetch(&next_serial, 1, __ATOMIC_RELAXED);
+    const bool paired = ggml_ri739_option("RI739_AUTO") != NULL;
+    const struct ggml_ri753_scope scope = ggml_ri753_scope_get();
+    id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>)command;
+    if (cb == nil) {
+        if (paired) ggml_ri753_latch(serial);
+        fprintf(stderr,"RI753_CB allocation_failed serial=%llu pass=%s kind=%s\n",
+                (unsigned long long)serial,scope.pass,family);
+        return;
+    }
+    id<MTLDevice> device = cb.device;
+    const uint64_t t0 = (uint64_t)ggml_time_us();
+    const uint64_t before = device.currentAllocatedSize;
+    // Copy the node and pass strings before enqueue. Never capture the context, graph, tensor or the CB itself.
+    cb.label = [NSString stringWithFormat:@"RI753 backend=Metal/0x%llx gen=%llu array=%s index=%d serial=%llu pass=%s "
+        @"ops=[%d,%d) first_op=%s node=%s positions=[%lld,%lld] ext=%zu",
+        (unsigned long long)(uintptr_t)backend,(unsigned long long)generation,family,slot,(unsigned long long)serial,
+        scope.pass,first,end,op,node,(long long)scope.first,(long long)scope.last,queued];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        @autoreleasepool {
+            const MTLCommandBufferStatus status = done.status;
+            if (status != MTLCommandBufferStatusCompleted) {
+                const bool first_failure = paired && ggml_ri753_latch(serial);
+                NSError * error = done.error;
+                id<MTLDevice> completed_device = done.device;
+                fprintf(stderr,"RI753_CB first=%d status=%ld submit_us=%llu complete_us=%llu before_B=%llu current_B=%llu "
+                    "recommended_B=%llu %s error_domain=%s code=%ld error=%s restart_required=%d\n",
+                    (int)first_failure,(long)status,(unsigned long long)t0,(unsigned long long)ggml_time_us(),
+                    (unsigned long long)before,(unsigned long long)completed_device.currentAllocatedSize,
+                    (unsigned long long)completed_device.recommendedMaxWorkingSetSize,done.label.UTF8String,
+                    error ? error.domain.UTF8String : "none",(long)error.code,
+                    error ? error.localizedDescription.UTF8String : "none",(int)paired);
+                fflush(stderr);
+            }
+        }
+    }];
+}
+
 #ifndef TARGET_OS_VISION
 #define TARGET_OS_VISION 0
 #endif
@@ -52,8 +93,10 @@ struct ggml_metal_cv {
 
 ggml_metal_cv_t ggml_metal_cv_init(void) {
     ggml_metal_cv_t res = calloc(1, sizeof(struct ggml_metal_cv));
+    if (!res) GGML_ABORT("RI739: no function constant storage");
 
     res->obj = [[MTLFunctionConstantValues alloc] init];
+    if (!res->obj) { free(res); GGML_ABORT("RI739: cannot create function constants"); }
 
     return res;
 }
@@ -85,6 +128,7 @@ struct ggml_metal_pipeline {
 
 ggml_metal_pipeline_t ggml_metal_pipeline_init(void) {
     ggml_metal_pipeline_t res = calloc(1, sizeof(struct ggml_metal_pipeline));
+    if (!res) return NULL;
 
     *res = (struct ggml_metal_pipeline) {
         /*.obj  =*/ nil,
@@ -185,6 +229,7 @@ struct ggml_metal_library {
 
     // kernels from a second metallib, resolved ahead of the combined library
     NSSet<NSString *> * override_fns;
+    bool first_lookup;
 
     ggml_metal_device_t dev;
     ggml_metal_pipelines_t pipelines; // cache of compiled pipelines
@@ -338,6 +383,11 @@ static bool ggml_metal_library_compile_all(
     dispatch_group_t group = dispatch_group_create();
     dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
 
+    if (!t_per_lib || !err_per_lib || !group || !queue) {
+        if (group) dispatch_release(group);
+        free(err_per_lib); free(t_per_lib);
+        return false;
+    }
     for (int kind = 0; kind < GGML_METAL_LIB_COUNT; ++kind) {
         dispatch_group_async(group, queue, ^{
 
@@ -458,9 +508,11 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
     id<MTLDevice> device = ggml_metal_device_get_obj(dev);
 
     ggml_metal_library_t res = calloc(1, sizeof(struct ggml_metal_library));
+    if (!res || !device) { free(res); return NULL; }
     res->dev       = dev;
     res->pipelines = ggml_metal_pipelines_init();
     res->lock      = [NSLock new];
+    if (!res->pipelines || !res->lock) { ggml_metal_library_free(res); return NULL; }
 
     // shared MTLCompileOptions preprocessor macros (matches the build-time defines)
     NSMutableDictionary * prep = [NSMutableDictionary dictionary];
@@ -570,6 +622,7 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
 
     // resolve each kind's source path up front (file lookup/logging stays on the calling thread)
     NSString ** path_per_kind = calloc(GGML_METAL_LIB_COUNT, sizeof(NSString *));
+    if (!path_per_kind) { ggml_metal_library_free(res); return NULL; }
     for (int kind = 0; kind < GGML_METAL_LIB_COUNT; ++kind) {
         NSString * rel = [NSString stringWithFormat:@"kernels/%s.metal", k_lib_names[kind]];
 
@@ -666,6 +719,7 @@ ggml_metal_library_t ggml_metal_library_init_from_source(ggml_metal_device_t dev
 
     ggml_metal_library_t res = calloc(1, sizeof(struct ggml_metal_library));
     if (!res) {
+        [library release];
         GGML_LOG_ERROR("%s: calloc failed\n", __func__);
         return NULL;
     }
@@ -675,6 +729,7 @@ ggml_metal_library_t ggml_metal_library_init_from_source(ggml_metal_device_t dev
     res->dev            = dev;
     res->pipelines      = ggml_metal_pipelines_init();
     res->lock           = [NSLock new];
+    if (!res->pipelines || !res->lock) { ggml_metal_library_free(res); return NULL; }
 
     return res;
 }
@@ -706,11 +761,21 @@ void ggml_metal_library_free(ggml_metal_library_t lib) {
 }
 
 ggml_metal_device_t ggml_metal_library_get_device(ggml_metal_library_t lib) {
+    if (!lib) return NULL;
     return lib->dev;
 }
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_metal_library_t lib, const char * name) {
+    if (!lib || !lib->lock || !lib->dev) {
+        struct ggml_metal_pipeline_with_params invalid = {0};
+        GGML_LOG_ERROR("RI739 invalid device library at pipeline lookup\n");
+        return invalid;
+    }
     [lib->lock lock];
+    if (!lib->first_lookup) {
+        lib->first_lookup = true;
+        GGML_LOG_INFO("RI739_PIPE library=%p first=%s\n", (void *)lib,name);
+    }
 
     struct ggml_metal_pipeline_with_params res = {
         /*.pipeline =*/ nil,
@@ -813,7 +878,9 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
                 (int)    obj.maxTotalThreadsPerThreadgroup,
                 (int)    obj.threadExecutionWidth);
 
-        if (obj.maxTotalThreadsPerThreadgroup == 0 || obj.threadExecutionWidth == 0) {
+        if (obj.maxTotalThreadsPerThreadgroup == 0 || obj.threadExecutionWidth == 0 ||
+                (strstr(base, "_verify4") && (obj.threadExecutionWidth != 32 || obj.maxTotalThreadsPerThreadgroup < 128 ||
+                 obj.staticThreadgroupMemoryLength + 16384 > device.maxThreadgroupMemoryLength))) {
             [obj release];
 
             [lib->lock unlock];
@@ -824,6 +891,12 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
         }
 
         res.pipeline = ggml_metal_pipeline_init();
+        if (!res.pipeline) {
+            [obj release];
+            [lib->lock unlock];
+            GGML_LOG_ERROR("RI739: no pipeline wrapper for %s\n", name);
+            return res;
+        }
         res.pipeline->obj = obj;
 
         ggml_metal_pipelines_add(lib->pipelines, name, res.pipeline);
@@ -838,12 +911,28 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 // MTLComputeCommandEncoder wrapper
 //
 
+// A graph may use unretained commands. Keep this private map alive until its
+// own command buffer is done, even when the CPU has destroyed the encoder.
+struct ggml_metal_buffer_id ggml_metal_route_scratch(ggml_metal_cmd_buf_t raw, size_t bytes) {
+    id<MTLCommandBuffer> cmd = (id<MTLCommandBuffer>) raw;
+    id<MTLBuffer> buf = [cmd.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    if (buf) {
+        [cmd addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+            (void) finished;
+            (void) [buf length]; // the copied block holds the resource
+        }];
+        [buf release];
+    }
+    return (struct ggml_metal_buffer_id){ (void *) buf, 0 };
+}
+
 struct ggml_metal_encoder {
     id<MTLComputeCommandEncoder> obj;
 };
 
 ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent) {
     ggml_metal_encoder_t res = calloc(1, sizeof(struct ggml_metal_encoder));
+    if (!res || !cmd_buf_raw) { free(res); return NULL; }
 
     id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
 
@@ -853,6 +942,7 @@ ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, b
         res->obj = [cmd_buf computeCommandEncoder];
     }
 
+    if (!res->obj) { free(res); return NULL; }
     [res->obj retain];
 
     return res;
@@ -964,6 +1054,7 @@ static void ggml_metal_dummy_work(ggml_metal_device_t dev) {
         // perform a minimal dummy operation on the GPU
         id<MTLBuffer> buf = [dev->mtl_device newBufferWithLength:1 options:MTLResourceStorageModePrivate];
         id<MTLCommandBuffer> cmd_buf = [dev->mtl_queue commandBuffer];
+        ggml_ri753_label_cb(cmd_buf, dev, "device", 0, -1, 0, 0, "-", "probe", 0);
 
         {
             id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
@@ -981,9 +1072,11 @@ static void ggml_metal_dummy_work(ggml_metal_device_t dev) {
 
 ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
     ggml_metal_rsets_t res = calloc(1, sizeof(struct ggml_metal_rsets));
+    if (!res) return NULL;
 
     res->lock = [[NSLock alloc] init];
     res->data = [[NSMutableArray alloc] init];
+    if (!res->lock || !res->data) { [res->lock release]; [res->data release]; free(res); return NULL; }
 
     // by default keep the memory wired for 3 minutes
     res->keep_alive_s = 3*60;
@@ -1150,7 +1243,7 @@ static bool ggml_metal_has_tensor(id<MTLDevice> device) {
 ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
     ggml_metal_device_t dev = calloc(1, sizeof(struct ggml_metal_device));
 
-    assert(dev != NULL);
+    if (!dev) return NULL;
 
     @autoreleasepool {
         if (dev->mtl_device == nil) {
@@ -1160,6 +1253,8 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 dev->mtl_queue = [dev->mtl_device newCommandQueue];
                 if (dev->mtl_queue == nil) {
                     GGML_LOG_ERROR("%s: error: failed to create command queue\n", __func__);
+                    ggml_metal_device_free(dev);
+                    return NULL;
                 }
 
                 dev->addr_virt = 0x000000400ULL;
@@ -1331,12 +1426,17 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 }
 
                 dev->library = ggml_metal_library_init(dev);
-                if (!dev->library) {
-                    GGML_LOG_ERROR("%s: error: failed to create library\n", __func__);
+                // Single owner. A context-local retry would leave the op encoder with a stale null.
+                if (!dev->finfo || !dev->library || dev->library->dev != dev ||
+                        !dev->library->objs[0] || [dev->library->objs[0] device] != dev->mtl_device) {
+                    GGML_LOG_ERROR("RI739 Metal device library unavailable or wrong owner\n");
+                    ggml_metal_device_free(dev);
+                    return NULL;
                 }
 
                 if (dev->props.use_residency_sets) {
                     dev->rsets = ggml_metal_rsets_init(dev);
+                    if (!dev->rsets) { ggml_metal_device_free(dev); return NULL; }
                 } else {
                     dev->rsets = nil;
                 }
@@ -1412,6 +1512,7 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
         }
     }
 
+    if (!dev->library) { ggml_metal_device_free(dev); return NULL; }
     return dev;
 }
 
@@ -1419,14 +1520,14 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
     assert(dev != NULL);
 
     @autoreleasepool {
-        ggml_metal_fusion_info_free(dev->finfo);
+        if (dev->finfo) ggml_metal_fusion_info_free(dev->finfo);
 
         if (dev->mih1_lut_buf) {
             ggml_metal_buffer_free(dev->mih1_lut_buf);
             dev->mih1_lut_buf = NULL;
         }
 
-        ggml_metal_rsets_free(dev->rsets);
+        if (dev->rsets) ggml_metal_rsets_free(dev->rsets);
 
         ggml_metal_library_free(dev->library);
         dev->library = NULL;
@@ -1520,6 +1621,7 @@ ggml_metal_event_t ggml_metal_device_event_init(ggml_metal_device_t dev) {
 
     ggml_metal_event_t ev = calloc(1, sizeof(struct ggml_metal_event));
 
+    if (!event || !ev) { [event release]; free(ev); return NULL; }
     ev->obj = (__bridge void *)event;
     ev->value = 0;
 
@@ -1870,7 +1972,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 !(op->src[1]->ne[0] == 576 && op->src[2]->ne[0] == 512)) {
                 return false;
             }
-            if (op->src[1]->type != op->src[2]->type) {
+            if (op->src[1]->type != op->src[2]->type &&
+                !(op->src[1]->type == GGML_TYPE_Q8_0 && op->src[2]->type == GGML_TYPE_Q4_0 &&
+                op->src[1]->ne[0] == 256 && op->src[2]->ne[0] == 256 &&
+                op->src[1]->nb[0] == ggml_type_size(GGML_TYPE_Q8_0) && op->src[2]->nb[0] == ggml_type_size(GGML_TYPE_Q4_0))) {
                 return false;
             }
             switch (op->src[1]->type) {
@@ -2158,7 +2263,25 @@ struct ggml_metal_buffer {
     ggml_metal_device_t dev;
 };
 
+static bool ri753_allocation_ok(id<MTLDevice> device, size_t request, const char * kind) {
+    if (!request) return true;
+    const bool paired = ggml_ri739_option("RI739_AUTO") != NULL;
+    const size_t limit = device.recommendedMaxWorkingSetSize;
+    const size_t cur = device.currentAllocatedSize;
+    const bool ok = !ggml_ri753_failed() && cur <= limit && request <= limit - cur;
+    fprintf(stderr,"RI753_ALLOC phase=%s kind=%s current_B=%zu request_B=%zu recommended_B=%zu ok=%d\n",
+            ggml_ri753_scope_get().pass,kind,cur,request,limit,(int)ok);
+    if (paired && !ok) ggml_ri753_latch(UINT64_MAX);
+    return !paired || ok;
+}
+
 static void ggml_metal_log_allocated_size(id<MTLDevice> device, size_t size_aligned) {
+    (void)size_aligned;
+    if (ggml_ri739_option("RI739_AUTO")) {
+        GGML_LOG_INFO("RI739_ALLOC current_B=%llu request_B=%llu recommended_B=%llu\n",
+            (unsigned long long)device.currentAllocatedSize, (unsigned long long)size_aligned,
+            (unsigned long long)device.recommendedMaxWorkingSetSize);
+    }
 #ifndef GGML_METAL_NDEBUG
 #if TARGET_OS_OSX || (TARGET_OS_IOS && __clang_major__ >= 15)
     if (@available(macOS 10.12, iOS 16.0, *)) {
@@ -2252,15 +2375,18 @@ static void * ggml_metal_host_malloc(size_t n) {
 ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size, bool shared) {
     ggml_metal_buffer_t res = calloc(1, sizeof(struct ggml_metal_buffer));
 
+    if (!res) return NULL;
     res->dev = dev;
 
     const size_t size_page = sysconf(_SC_PAGESIZE);
 
+    if (!size_page || size > SIZE_MAX-(size_page-1)) { free(res); return NULL; }
     size_t size_aligned = size;
     if ((size_aligned % size_page) != 0) {
         size_aligned += (size_page - (size_aligned % size_page));
     }
 
+    if (!ri753_allocation_ok(dev->mtl_device,size_aligned,"owned")) { free(res); return NULL; }
     const struct ggml_metal_device_props * props_dev = ggml_metal_device_get_props(dev);
 
     shared = shared && props_dev->use_shared_buffers;
@@ -2300,6 +2426,7 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
 
     if (size_aligned > 0 && (res->all_data == NULL || res->buffers[0].metal == nil)) {
         GGML_LOG_ERROR("%s: error: failed to allocate buffer, size = %8.2f MiB\n", __func__, size_aligned / 1024.0 / 1024.0);
+        if (res->all_data && shared) vm_deallocate(mach_task_self(),(vm_address_t)res->all_data,size_aligned);
         free(res);
         return NULL;
     }
@@ -2308,13 +2435,15 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
 
     if (!ggml_metal_buffer_rset_init(res)) {
         GGML_LOG_ERROR("%s: error: failed to initialize residency set\n", __func__);
+        [res->buffers[0].metal release];
+        if (res->all_data && shared) vm_deallocate(mach_task_self(),(vm_address_t)res->all_data,size_aligned);
         free(res);
         return NULL;
     }
 
     ggml_metal_device_rsets_add(dev, res->rset);
 
-    //ggml_metal_log_allocated_size(device, size_aligned);
+    if (ggml_ri739_option("RI739_AUTO")) ggml_metal_log_allocated_size(dev->mtl_device, size_aligned);
 
     return res;
 }
@@ -2322,6 +2451,7 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
 ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, size_t size, size_t max_tensor_size) {
     ggml_metal_buffer_t res = calloc(1, sizeof(struct ggml_metal_buffer));
 
+    if (!res) return NULL;
     res->dev = dev;
 
     res->all_data = ptr;
@@ -2334,6 +2464,9 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
 
     const size_t size_page = sysconf(_SC_PAGESIZE);
 
+    if (!ptr || !size_page || size > SIZE_MAX-2*size_page || max_tensor_size > SIZE_MAX-2*size_page) {
+        free(res); return NULL;
+    }
     // page-align the data ptr
     {
         const uintptr_t offs = (uintptr_t) ptr % size_page;
@@ -2346,6 +2479,7 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
         size_aligned += (size_page - (size_aligned % size_page));
     }
 
+    if (!ri753_allocation_ok(dev->mtl_device,size_aligned,"map")) { free(res); return NULL; }
     const struct ggml_metal_device_props * props_dev = ggml_metal_device_get_props(dev);
 
     // the buffer fits into the max buffer size allowed by the device
@@ -2371,9 +2505,14 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
         // this overlap between the views will guarantee that the tensor with the maximum size will fully fit into
         // one of the views
         const size_t size_ovlp = ((max_tensor_size + size_page - 1) / size_page + 1) * size_page; // round-up 2 pages just in case
+        if (size_ovlp >= props_dev->max_buffer_size) { free(res); return NULL; }
         const size_t size_step = props_dev->max_buffer_size - size_ovlp;
         const size_t size_view = props_dev->max_buffer_size;
 
+        // HW_INVARIANT: existing fixed wrapper array ABI and Metal maxBufferLength.
+        if (!size_step || (size-1)/size_step >= GGML_METAL_MAX_BUFFERS || size > SIZE_MAX-size_view) {
+            free(res); return NULL;
+        }
         for (size_t i = 0; i < size; i += size_step) {
             const size_t size_step_aligned = (i + size_view <= size) ? size_view : (size_aligned - i);
 
@@ -2386,6 +2525,7 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
 
                 if (res->buffers[res->n_buffers].metal == nil) {
                     GGML_LOG_ERROR("%s: error: failed to allocate buffer, size = %8.2f MiB\n", __func__, size_step_aligned / 1024.0 / 1024.0);
+                    for (int k=0; k<res->n_buffers; ++k) [res->buffers[k].metal release];
                     free(res);
                     return NULL;
                 }
@@ -2405,6 +2545,7 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
 
     if (!ggml_metal_buffer_rset_init(res)) {
         GGML_LOG_ERROR("%s: error: failed to initialize residency set\n", __func__);
+        for (int k=0; k<res->n_buffers; ++k) [res->buffers[k].metal release];
         free(res);
         return NULL;
     }
@@ -2452,6 +2593,7 @@ void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor
         bid_dst.offs += offset;
 
         id<MTLCommandBuffer> cmd_buf = [buf->dev->mtl_queue commandBufferWithUnretainedReferences];
+        ggml_ri753_label_cb(cmd_buf, buf->dev, "device", 0, -1, 0, 0, "-", "fill", 0);
 
         {
             id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
@@ -2493,7 +2635,8 @@ void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * 
         dispatch_semaphore_t completion_semaphore = dispatch_semaphore_create(0);
 
         id<MTLCommandBuffer> cmd_buf = [buf->dev->mtl_queue commandBufferWithUnretainedReferences];
-
+        ggml_ri753_label_cb(cmd_buf, buf->dev, "device", 0, -1, 0, 0, "-", "upload", 0);
+        if (!cmd_buf) { dispatch_release(completion_semaphore); [buf_src release]; return; }
         {
             id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
 
@@ -2507,7 +2650,6 @@ void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * 
         }
 
         [cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-                             // TODO: can check for errors here
             GGML_UNUSED(cb);
 
             dispatch_semaphore_signal(completion_semaphore);
@@ -2544,6 +2686,7 @@ void ggml_metal_buffer_get_tensor(ggml_metal_buffer_t buf, const struct ggml_ten
         GGML_ASSERT(buf_dst);
 
         id<MTLCommandBuffer> cmd_buf = [buf->dev->mtl_queue commandBufferWithUnretainedReferences];
+        ggml_ri753_label_cb(cmd_buf, buf->dev, "device", 0, -1, 0, 0, "-", "download", 0);
 
         {
             id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
@@ -2618,6 +2761,7 @@ void ggml_metal_buffer_set_tensor_n(ggml_metal_buffer_t buf, struct ggml_tensor 
         GGML_ASSERT(buf_src);
 
         id<MTLCommandBuffer> cmd_buf = [buf->dev->mtl_queue commandBufferWithUnretainedReferences];
+        ggml_ri753_label_cb(cmd_buf, buf->dev, "device", 0, -1, 0, 0, "-", "upload.n", 0);
 
         {
             id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
@@ -2675,6 +2819,7 @@ void ggml_metal_buffer_get_tensor_n(ggml_metal_buffer_t buf, const struct ggml_t
         GGML_ASSERT(buf_dst);
 
         id<MTLCommandBuffer> cmd_buf = [buf->dev->mtl_queue commandBufferWithUnretainedReferences];
+        ggml_ri753_label_cb(cmd_buf, buf->dev, "device", 0, -1, 0, 0, "-", "download.n", 0);
 
         {
             id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
@@ -2727,6 +2872,7 @@ bool ggml_metal_buffer_cpy_tensor(ggml_metal_buffer_t buf_dst, const struct ggml
         }
 
         id<MTLCommandBuffer> cmd_buf = [buf_dst->dev->mtl_queue commandBufferWithUnretainedReferences];
+        ggml_ri753_label_cb(cmd_buf, buf_dst->dev, "device", 0, -1, 0, 0, "-", "copy", 0);
 
         {
             id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
@@ -2790,6 +2936,7 @@ bool ggml_metal_buffer_cpy_tensor_n(ggml_metal_buffer_t buf_dst, const struct gg
         }
 
         id<MTLCommandBuffer> cmd_buf = [buf_dst->dev->mtl_queue commandBufferWithUnretainedReferences];
+        ggml_ri753_label_cb(cmd_buf, buf_dst->dev, "device", 0, -1, 0, 0, "-", "copy.n", 0);
 
         {
             id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
@@ -2823,6 +2970,7 @@ void ggml_metal_buffer_clear(ggml_metal_buffer_t buf, uint8_t value) {
 
     @autoreleasepool {
         id<MTLCommandBuffer> cmd_buf = [buf->dev->mtl_queue commandBufferWithUnretainedReferences];
+        ggml_ri753_label_cb(cmd_buf, buf->dev, "device", 0, -1, 0, 0, "-", "clear", 0);
 
         {
             id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
@@ -2842,6 +2990,7 @@ void ggml_metal_buffer_clear(ggml_metal_buffer_t buf, uint8_t value) {
 struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, const struct ggml_tensor * t) {
     struct ggml_metal_buffer_id res = { nil, 0 };
 
+    if (!buf || !t || !t->data) return res;
     const int64_t tsize = ggml_nbytes(t);
 
     // find the view that contains the tensor fully
@@ -2849,7 +2998,7 @@ struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, co
         const int64_t ioffs = (int64_t) t->data - (int64_t) buf->buffers[i].data;
 
         //GGML_LOG_INFO("ioffs = %10ld, tsize = %10ld, sum = %10ld, buf->buffers[%d].size = %10ld\n", ioffs, tsize, ioffs + tsize, i, buf->buffers[i].size);
-        if (ioffs >= 0 && ioffs + tsize <= (int64_t) buf->buffers[i].size) {
+        if (ioffs >= 0 && tsize >= 0 && ioffs <= (int64_t) buf->buffers[i].size - tsize) {
             res.metal = buf->buffers[i].metal;
             res.offs  = (size_t) ioffs;
 

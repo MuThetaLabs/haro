@@ -193,7 +193,7 @@
         <tr><td><strong>Lite-8GB</strong></td><td class="num">4</td><td class="num">8,556,383,232 B</td><td class="num">7.97 GiB</td><td><strong>OPEN <a href="https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/3">HF PR #3</a></strong> (fast70 KL 0.2250, 79.85% fid, verified on refs/pr/3; Stage-2 pending)</td></tr>
         <tr><td><strong>Balanced-16GB</strong></td><td class="num">5</td><td class="num">10,569,649,152 B</td><td class="num">9.84 GiB</td><td><strong>OPEN HF PR #2</strong> (fast70 KL 0.1363, 87.26% fid; Stage-2 pending)</td></tr>
         <tr><td><strong>Pro-24GB</strong></td><td class="num">6</td><td class="num">12,582,915,072 B</td><td class="num">11.72 GiB</td><td><strong>Available now (HF PR #1 open)</strong></td></tr>
-        <tr><td>Ultra-24GB</td><td class="num">8</td><td class="num">16,609,446,912 B</td><td class="num">15.47 GiB</td><td>Full 40L packing on Blackwell (plain Step 5; 4L probe 0.022170 KL / 97.81% fid, 0 nonfinite)</td></tr>
+        <tr><td>Ultra-24GB</td><td class="num">8</td><td class="num">16,609,446,912 B</td><td class="num">15.47 GiB</td><td>Full 40L packing on Blackwell (plain Pro-24GB (MIH1 kv=6); 4L probe 0.022170 KL / 97.81% fid, 0 nonfinite)</td></tr>
       </tbody>
     </table>
   </div>
@@ -250,12 +250,12 @@
     },
     gpu24: {
       tier: "Pro-24GB (live PR #1)",
-      tierSub: "kv=6 Step 5 available now. Ultra-24GB (kv=8, 15.47 GiB) packing on Blackwell.",
+      tierSub: "kv=6 Pro-24GB (MIH1 kv=6) available now. Ultra-24GB (kv=8, 15.47 GiB) packing on Blackwell.",
       bytes: "12,582,915,072 B",
       bytesSub: "11.72 GiB (Ultra-24GB target: 16,609,446,912 B / 15.47 GiB).",
       mihFile: "qwen4_mih1_pro_kv6.mih",
       ctx: {
-        "64K": { speed: "339.6 tok/s", speedSub: "250 W RTX 3090, 0 env vars, Step 5 + DFlash2", res: "All resident", resSub: "QuantMark 93.51%, LCB-v6 119/175 (68.00%), RULER-13 89.8%/90.0%/95.0%, GPQA 84.85%, BF16 vision", note: "Verified live on 24 GiB RTX 3090 at 250 W cap. RULER-13 (156 rows, 0 env vars, 0 B leak): 64K 89.81%, 128K 90.00%, 256K 95.00% (9/13 tasks 100%, n=4/task, no 24 GiB BF16 ref). LCB-v6: +9 vs prior kv6, 41/80 Hard (+14), 362.75 tok/s (2-part merge)." },
+        "64K": { speed: "339.6 tok/s", speedSub: "250 W RTX 3090, 0 env vars, Pro-24GB (MIH1 kv=6) + DFlash2", res: "All resident", resSub: "QuantMark 93.51%, LCB-v6 119/175 (68.00%), RULER-13 89.8%/90.0%/95.0%, GPQA 84.85%, BF16 vision", note: "Verified live on 24 GiB RTX 3090 at 250 W cap. RULER-13 (156 rows, 0 env vars, 0 B leak): 64K 89.81%, 128K 90.00%, 256K 95.00% (9/13 tasks 100%, n=4/task, no 24 GiB BF16 ref). LCB-v6: +9 vs prior kv6, 41/80 Hard (+14), 362.75 tok/s (2-part merge)." },
         "256K": { speed: "261.5 tok/s", speedSub: "250 W RTX 3090, 0 env vars", res: "All resident", resSub: "RULER-13 256K 95.00% (46/52 exact) & BF16 vision (MMMU 70.2%)", note: "Verified live on single 24 GiB RTX 3090 at 250 W cap. RULER-13 256K: 9/13 tasks 100%, 0 B leak, 0 env vars (n=4/task, no 24 GiB BF16 ref)." },
         "1M": { speed: "202.3 tok/s", speedSub: "250 W RTX 3090, 0 env vars", res: "Flat VRAM", resSub: "Single RTX 3090 with Splat-KV paging", note: "Verified live on single 24 GiB RTX 3090 at 250 W cap." },
         "4M": { speed: "174.8 tok/s", speedSub: "250 W RTX 3090, 0 env vars", res: "20.13 GiB flat", resSub: "4M context verified on one consumer 24 GiB card", note: "Verified live on single 24 GiB RTX 3090 at 250 W cap." }

@@ -1,5 +1,5 @@
 #pragma once
-// haro_phase_power_router.hpp - RI-431 Time-Division Silicon Multiplexing & Phase-Aware Power Router.
+// haro_phase_power_router.hpp - Time-Division Silicon Multiplexing & Phase-Aware Power Router.
 //
 // Strictly DEFAULT-OFF drop-in C++17 header for haro-server:
 //   - CLI flags:     --haro-power-router 0|1   (default 0 = OFF)

@@ -79,12 +79,27 @@ void test_all_five_tiers() {
     std::vector<TierEnvDefault> envs;
     TierOverrides none{};
 
-    // 8gb <= 64K: dense q4_0 + prefill=512 + MIH6 HMMA + DMA + Heat + Vortex
+    for (auto t : {TierId::Gb8,TierId::Gb12,TierId::Gb16,TierId::Gb24,TierId::Gb96}) {
+        for (int b : {1,2,8,17}) {
+            TierState s{};
+            s.wire_kv=5;
+            compute_tier_defaults(t,262144,b,true,none,s,envs);
+            CHECK(s.batch_slot_runs && s.cnd_threads==1 && s.draft_shortlist_k==24576);
+            if (t==TierId::Gb16) CHECK(s.vram_reserve_mib==1536 && s.prefill_chunk==3072);
+            if (t==TierId::Gb24 && b==2) CHECK(s.batch_df2_max_x==5);
+            TierOverrides explicit_off{};
+            explicit_off.batch_slot_runs=true;
+            s.batch_slot_runs=false;
+            compute_tier_defaults(t,262144,b,false,explicit_off,s,envs);
+            CHECK(!s.batch_slot_runs);
+        }
+    }
+    // 8gb <= 64K: dense q4_0 + prefill=2048 + MIH6 HMMA + DMA + Heat + Vortex
     {
         TierState st{};
         compute_tier_defaults(TierId::Gb8, 65536, 0, true, none, st, envs);
         CHECK(st.kv == "q4_0" && st.kv_given && st.splat_kv == "off");
-        CHECK(st.prefill_chunk == 512 && !st.prefill_auto);
+        CHECK(st.prefill_chunk == 2048 && !st.prefill_auto);
         CHECK(st.host_kv_coda == 1 && st.haro_expert_hotpin && st.haro_umf_dma && st.haro_expert_heat);
         CHECK(st.lop3_kv_scorer && st.lop3_coda_sticky);
         CHECK(st.vortex_lop3_mask == 1 && st.vortex_moe_union == 1 && st.vortex_ze_mze == 1);
@@ -105,12 +120,12 @@ void test_all_five_tiers() {
         CHECK(has_env(envs, "HARO_SPLAT_PAGE_DEDUP", "1"));
         CHECK(has_env(envs, "HARO_AIMD_VRAM_CKPT", "0"));
     }
-    // 8gb > 64K: q4_0 + Splat+Tree+Spillover+FairHead+YaRN auto + page-router + prefill=512 + HMMA
+    // 8gb > 64K: q4_0 + Splat+Tree+Spillover+FairHead+YaRN auto + page-router + prefill=2048 + HMMA
     {
         TierState st{};
         compute_tier_defaults(TierId::Gb8, 262144, 0, false, none, st, envs);
         CHECK(st.kv == "q4_0" && st.kv_given);
-        CHECK(st.prefill_chunk == 512 && !st.prefill_auto);
+        CHECK(st.prefill_chunk == 2048 && !st.prefill_auto);
         CHECK(st.haro_umf_dma && st.haro_expert_heat && st.vortex_ze_mze == 1);
         CHECK(st.splat_kv == "on" && st.splat_page_router == "on" && st.splat_tree == "on");
         CHECK(st.splat_gdn_spillover == "on" && st.splat_fair_head == "on" && st.rope_scaling == "auto");
@@ -119,13 +134,13 @@ void test_all_five_tiers() {
         CHECK(has_env(envs, "HARO_MIH6_FP32", "0"));
         CHECK(!has_env_key(envs, "HARO_SPLAT_COW_HOST_FLOOR_MIB"));
     }
-    // 12gb > 64K on Windows: q4_0 + prefill=1024 + HMMA + DMA + Heat + page-router
+    // 12gb > 64K on Windows: q4_0 + prefill=3072 + HMMA + DMA + Heat + page-router
     {
         TierState st{};
         compute_tier_defaults(TierId::Gb12, 1048576, 0, true, none, st, envs);
         CHECK(st.kv == "q4_0" && st.kv_given);
         CHECK(st.vram_reserve_mib == 5250 && st.vram_reserve_given);
-        CHECK(st.prefill_chunk == 1024 && !st.prefill_auto);
+        CHECK(st.prefill_chunk == 3072 && !st.prefill_auto);
         CHECK(st.splat_kv == "on" && st.splat_tree == "on" && st.rope_scaling == "auto");
         CHECK(st.haro_expert_hotpin && st.haro_umf_dma && st.haro_expert_heat);
         CHECK(st.lop3_kv_scorer && st.lop3_coda_sticky);
@@ -146,7 +161,7 @@ void test_all_five_tiers() {
         CHECK(st.lop3_kv_scorer && st.lop3_coda_sticky && st.lop3_2bit_bilinear);
         CHECK(st.haro_o1_tree && st.l2_evict_first == 1 && st.haro_asym_pool);
         CHECK(st.vortex_lop3_mask == 1 && st.vortex_moe_union == 1 && st.vortex_ze_mze == 1);
-        CHECK(st.prefill_chunk == 4096);
+        CHECK(st.prefill_chunk == 3072);
         CHECK(has_env(envs, "HARO_SPLAT_DET_SUM", "1"));
         CHECK(has_env(envs, "HARO_AIMD_VRAM_CKPT", "0"));
     }
@@ -176,7 +191,7 @@ void test_all_five_tiers() {
         CHECK(st.splat_kv == "on" && st.splat_page_router == "on" && st.splat_tree == "on");
         CHECK(st.splat_gdn_spillover == "on" && st.splat_fair_head == "on" && st.rope_scaling == "auto");
         CHECK(st.haro_pinball && st.haro_coda_batch && st.host_kv_coda == 2);
-        CHECK(st.mih_dual_codec_hot_k == 32 && st.prefill_chunk == 4096 && !st.prefill_auto);
+        CHECK(st.mih_dual_codec_hot_k == 32 && st.prefill_chunk == 12288 && !st.prefill_auto);
         CHECK(!st.indirect_batch_graph && st.batch_graph_cap == 0);
         CHECK(st.vortex_lop3_mask == 1 && st.vortex_moe_union == 1 && st.vortex_ze_mze == 2);
         CHECK(st.vortex_entropy_b == 1);
@@ -228,7 +243,7 @@ void test_all_five_tiers() {
         CHECK(has_env(envs, "HARO_VXDF_MODE", "T_OPT"));
         CHECK(has_env(envs, "HARO_VXDF_CONF_TRIM", "1"));
         CHECK(has_env(envs, "HARO_VXDF_CONF_FLOOR", "0.00"));
-        CHECK(has_env(envs, "HARO_VXDF_SHORTLIST_K", "98304"));
+        CHECK(st.draft_shortlist_k==24576 && !has_env_key(envs,"HARO_VXDF_SHORTLIST_K"));
         CHECK(has_env(envs, "HARO_VXDF_FALLBACK_PROB", "0.15"));
         CHECK(has_env(envs, "HARO_VXDF_TRIM_BASE", "10.0"));
         CHECK(has_env(envs, "HARO_VXDF_TRIM_SLOPE", "0.50"));
@@ -264,10 +279,10 @@ void test_all_five_tiers() {
         CHECK(has_env(envs, "HARO_SPLAT_PAGES_VRAM_RESERVE_MIB", "2048"));
         CHECK(has_env(envs, "HARO_SPLAT_PAGES_VRAM", "1"));
         CHECK(!has_env_key(envs, "HARO_BATCH_SPLAT_LANES"));
-        CHECK(!has_env_key(envs, "HARO_BATCH_SLOT_RUNS"));
+        CHECK(st.batch_slot_runs && !has_env_key(envs, "HARO_BATCH_SLOT_RUNS"));
         CHECK(!has_env_key(envs, "HARO_BATCH_DF2_MAXX"));
     }
-    // 24gb batch>=2 (e.g. 64K C=3): tqt_kv4 + VRAM Splat + indirect_batch_graph=ON (v6 safe with Z=0.00+TOPK=48+MAXX=4) + prefill=1536
+    // 24gb batch>=2 (e.g. 64K C=3): tqt_kv4 + VRAM Splat + indirect_batch_graph=ON (v6 safe with Z=0.00+TOPK=48+MAXX=4) + prefill=2048
     {
         TierState st{};
         compute_tier_defaults(TierId::Gb24, 65536, 3, false, none, st, envs);
@@ -275,7 +290,7 @@ void test_all_five_tiers() {
         CHECK(st.splat_kv == "on" && st.splat_page_router == "on" && st.splat_tree == "on");
         CHECK(st.splat_gdn_spillover == "on" && st.splat_fair_head == "on" && st.rope_scaling == "auto");
         CHECK(st.indirect_batch_graph && st.batch_graph_cap == 3);
-        CHECK(st.prefill_chunk == 1536 && !st.prefill_auto);
+        CHECK(st.prefill_chunk == 2048 && !st.prefill_auto);
         CHECK(st.vortex_lop3_mask == 1 && st.vortex_moe_union == 1 && st.vortex_ze_mze == 2);
         CHECK(st.vortex_entropy_b == 1);
         CHECK(st.vram_reserve_mib == 1024 && st.vram_reserve_given);
@@ -287,9 +302,9 @@ void test_all_five_tiers() {
         CHECK(has_env(envs, "HARO_SPLAT_PAGES_VRAM_RESERVE_MIB", "2048"));
         CHECK(has_env(envs, "HARO_SPLAT_PAGES_VRAM", "1"));
         CHECK(has_env(envs, "HARO_BATCH_SPLAT_LANES", "1"));
-        CHECK(has_env(envs, "HARO_BATCH_SLOT_RUNS", "1"));
+        CHECK(st.batch_slot_runs && !has_env_key(envs, "HARO_BATCH_SLOT_RUNS"));
         CHECK(has_env(envs, "HARO_SUFFIX_AIMD", "off"));
-        CHECK(has_env(envs, "HARO_BATCH_DF2_MAXX", "4"));
+        CHECK(st.batch_df2_max_x==4 && !has_env_key(envs, "HARO_BATCH_DF2_MAXX"));
         CHECK(has_env(envs, "HARO_BATCH_LM", "1"));
         CHECK(has_env(envs, "HARO_BATCH_DF2_CONF", "0.35"));
         CHECK(has_env(envs, "HARO_BATCH_GRAPH_LIMIT", "128"));
@@ -303,7 +318,7 @@ void test_all_five_tiers() {
         TierState st{};
         compute_tier_defaults(TierId::Gb24, 524288, 1, false, none, st, envs);
         CHECK(st.splat_kv == "on" && st.splat_gdn_spillover == "on" && st.splat_fair_head == "on");
-        CHECK(st.prefill_chunk == 4096);
+        CHECK(st.prefill_chunk == 12288);
         CHECK(has_env(envs, "HARO_GDN_STATE_Q8", "0"));
         CHECK(has_env(envs, "HARO_GDN_STATE_BF16", "1"));
         CHECK(!has_env_key(envs, "HARO_SPLAT_COW_PAGES"));

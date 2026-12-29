@@ -32,6 +32,9 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
                       int64_t ldx = 0, bool f16img = false);
+void gr_write_norm_rs_reuse(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
+                      float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr,
+                      int64_t ldx = 0, bool f16img = false);
 /// S23 (HARO_CVEC_FUSE=1): gr_write, then the control vector (v_l = layer l's direction row, *s_l its scale,
 /// *on the request flag, mode 0 project / 1 add; cvec_kernel's arithmetic), then gr_norm_rs with the next half's
 /// norm - one pass over R, the same bits as the three kernels.
@@ -52,11 +55,29 @@ void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16
             uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr);
 /// R[t, c, d] += bo[t, d] * 2 sigmoid(inj[t, c] / hc)   (inj has row stride inj_ld)
 void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream);
+void gr_write_reuse(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream);
 /// R[t, c, :] = e[t, :] for all four streams (the embedding broadcast).
 void gr_broadcast(const float* e, float* R, int64_t T, void* stream);
 
 // ---- GDN (state 128, 16 k heads, 48 v heads, 10240 conv channels, 4 taps)
 /// gate[t,h] = softplus(ab[t,h] + dt[h]) * ssm_a[h];  beta[t,h] = sigmoid(ab[t, 48 + h])  (ab: [T, 96])
+// Per-prefill ownership. No global event state or per-token host polling.
+struct Ri722Meter {
+    enum Part { Conv, History, Norm, Kh, Reduce, Out };
+    void* owner=nullptr;
+    void (*edge)(void*,Part)=nullptr;
+    long long calls=0, fused=0, serial=0, rows=0, scored=0, warp=0, stock=0, delayed=0;
+    long long tiles=0, barriers=0, fused_rows=0, last_t=0, max_t=0;
+    int conv_mode=-1, state_fmt=-1;
+    void mark(Part p) const { if (edge) edge(owner,p); }
+};
+int ri728_device_test();
+bool ri728_views_ok();
+void ri728_extract(const float* joint,uint16_t* lo16,float* inj,int64_t rows,void* stream);
+int ri722_device_test();
+void ri722_conv(float*,const float*,const float*,float*,int64_t,float,void*,Ri722Meter*,bool joined728=false);
+void ri722_recurrence(float*,const float*,const float*,const float*,const float*,const float*,float,
+                      float*,uint16_t*,int64_t,void*,int64_t,float*,Ri722Meter*,bool joined728=false);
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream);
 /// The 4-tap causal conv + SiLU over the chunk (history [C][3] in, updated to the chunk's last three inputs), then
 /// the L2 norm of the q and k heads of every token.  h: [T, C].
@@ -163,9 +184,14 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
 void rms_rope_tqt_rot128_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w,
                               int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0,
                               const haro::kernels::RopeScaling& scaling, void* stream);
-/// q_full [T, 24, 512] (q | gate per head) -> q [T, 24, 256]
+// checked spans. The caller owns capacity and stream dependencies.
+bool ri721_qsa_views(const float*,const float*,const float*,const uint16_t*,int64_t,int64_t,int64_t,int64_t);
+bool ri721_hc_views(const float*,const float*,const float*,int64_t,int64_t,const float*,const float*,const uint16_t*,int64_t,bool);
+int ri721_device_test(bool hc);
+/// q_full [T, n_head, 512] (q | gate per head) -> q [T, n_head, 256]
 void split_q(const float* q_full, float* q, int64_t T, void* stream);
-/// attn[t, h, d] *= sigmoid(q_full[t, h, 256 + d]) -> out16 (fp16 bits: the o-projection is quantized)
+/// ld16=0 uses n_head*256. Only live image columns are written.
+/// attn[t, h, d] * sigmoid(q_full[t, h, 256 + d]) -> out16 (fp16 bits: the o-projection is quantized)
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16 = 0);
 
 /// K and V of T consecutive cells (positions pos0..pos0+T-1; K normed and rotated) into the paged pools: FP16

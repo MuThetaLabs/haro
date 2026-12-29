@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// Phase 140/170 RI-373 + RI-373b + VM r110 RI-373d: Live LOP3.LUT KV Page Pre-Scorer
+// Phase 140/170: Live LOP3.LUT KV Page Pre-Scorer
 // (--lop3-kv-scorer 0|1, --lop3-coda-sticky 0|1, --lop3-2bit-bilinear 0|1, default 0).
 // Maintains compact 0.5 B/tok binary key signatures (sign(k - mu), 32 B / 64-tok page) + 64-page (orM, andM)
 // super-page envelopes alongside Splat-KV sealed blocks. When enabled:
 //   - Default (--lop3-coda-sticky 0): 0-spill inline PTX lop3.b32 0xC5 super-page + 0xC3 leaf pre-filter.
-//   - Coda-Sticky (--lop3-coda-sticky 1, RI-373b): 0-spill inline PTX lop3.b32 0xEB ((a == b) | c) with
+// Coda-Sticky (--lop3-coda-sticky 1, ): 0-spill inline PTX lop3.b32 0xEB ((a == b) | c) with
 //     2-level RMS dead-zone query masking + Coda VRAM residency probing & temporal super-page hysteresis.
-//   - 2x2 Bilinear (--lop3-2bit-bilinear 1, RI-373d): adds 2nd high-magnitude bitplane (leaf_mag + super orM)
+// 2x2 Bilinear (--lop3-2bit-bilinear 1, ): adds 2nd high-magnitude bitplane (leaf_mag + super orM)
 //     and Lean 4.36.0 Phase 170 exact 4-term 2x2 bilinear LOP3.LUT (0xC5 + 0x80) upper bound:
 //       popc(sh) + 2*popc(qM&sh) + 2*popc(orM&sh) + 4*popc(qM&orM&sh)
 //     composable with --lop3-coda-sticky 1 (0xEB) and --l2-evict-first 1 (LDG.E.EF), 0 B LUT, 0 spills!
@@ -85,9 +85,9 @@ struct State {
     uint64_t cum_leaves_rescored = 0;
     int super_topk = 128;       // max 64-page super-pages kept after Stage 1 (128 * 64 = 8,192 leaves)
     int active_splits = 64;     // active splits in Stage 2 leaf pre-filter (64 * 4 = 256 cands / GQA head)
-    int super_topk_2bit = 96;   // RI-373d tightened super-page topk (decoy FP cut allows 96 vs 128)
-    int active_splits_2bit = 48;// RI-373d tightened leaf rescore splits (192 vs 256 cands / GQA head)
-    float mag_alpha = 1.15f;    // RI-373d 2nd bitplane RMS threshold for key high_mag (orM)
+    int super_topk_2bit = 96;   // tightened super-page topk (decoy FP cut allows 96 vs 128)
+    int active_splits_2bit = 48;// tightened leaf rescore splits (192 vs 256 cands / GQA head)
+    float mag_alpha = 1.15f;    // 2nd bitplane RMS threshold for key high_mag (orM)
     float dz_lo_alpha = 0.45f;  // dead-zone RMS threshold for weak channels (masked via 0xEB)
     float dz_hi_alpha = 1.15f;  // anchor RMS threshold for dominant channels (qM / 2x weight)
     float coda_margin = 0.10f;  // Stage-3 exact Q4 sticky margin bonus for Coda-resident pages
@@ -505,7 +505,7 @@ __global__ void __launch_bounds__(256) haro_lop3_kv_build_super64_kernel(
 }
 
 // ============================================================================
-// RI-373b: Update per-layer Coda-sticky super-page recency age (0 spills, <0.5 us)
+// Update per-layer Coda-sticky super-page recency age (0 spills, <0.5 us)
 //   Grid: (n_kv), Block: 256
 // ============================================================================
 __global__ void __launch_bounds__(256) haro_lop3_kv_update_sticky_kernel(
@@ -543,7 +543,109 @@ __global__ void __launch_bounds__(256) haro_lop3_kv_update_sticky_kernel(
 }
 
 // ============================================================================
-// Decode-time Stage 1: LOP3.LUT 0xC5 (+ RI-373b 0xEB Dead-Zone & Coda-Sticky)
+// Tile super64 top-K selection across 2,048-super chunks inside existing 8 KiB smem.
+// Reuses s_sc[0..1535] (<= kMaxSuper64Smem=2048) after extracting each tile's top-K winners
+// into thread registers (t_val, t_idx) so global top-cap_s covers 100% of 16M/32M+ super-nodes
+// with zero SMEM growth, zero VRAM growth, and exact (score desc, super_id asc) tie-breaking.
+__device__ __forceinline__ void haro_lop3_super_tile_topk_merge(
+    float* s_sc, float* s_best_v, int32_t* s_best_i,
+    int tile_base, int tile_len, int cap_s, bool first_tile,
+    int tid, int warp, int lane,
+    float& g_val, int32_t& g_idx, int& g_cnt)
+{
+    const int tile_k = min(cap_s, tile_len);
+    float t_val = -2.0f;
+    int32_t t_idx = -1;
+    for (int k = 0; k < tile_k; ++k) {
+        float bv = -1.0f;
+        int bi = -1;
+        for (int local_sg = tid; local_sg < tile_len; local_sg += 256) {
+            const float v = s_sc[local_sg];
+            if (v > bv) { bv = v; bi = local_sg; }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi && oi >= 0)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) {
+            s_best_v[warp] = bv;
+            s_best_i[warp] = bi;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gv = -1.0f;
+            int gi = -1;
+            for (int w = 0; w < 8; ++w) {
+                const float v = s_best_v[w];
+                const int idx = s_best_i[w];
+                if (v > gv || (v == gv && idx < gi && idx >= 0)) { gv = v; gi = idx; }
+            }
+            if (gi >= 0) s_sc[gi] = -2.0f;
+            s_best_v[0] = gv;
+            s_best_i[0] = gi;
+        }
+        __syncthreads();
+        if (tid == k) {
+            t_val = s_best_v[0];
+            const int32_t local_gi = s_best_i[0];
+            t_idx = (local_gi >= 0) ? (tile_base + local_gi) : -1;
+        }
+        __syncthreads();
+    }
+    if (first_tile) {
+        g_val = t_val;
+        g_idx = t_idx;
+        g_cnt = tile_k;
+        return;
+    }
+    // 2-way merge in existing 8 KiB s_sc (disjoint slices within 0..1535 < 2048).
+    int32_t* s_buf_i = reinterpret_cast<int32_t*>(s_sc);
+    if (tid < 256) {
+        s_sc[tid] = g_val;
+        s_buf_i[256 + tid] = g_idx;
+        s_sc[512 + tid] = t_val;
+        s_buf_i[768 + tid] = t_idx;
+    }
+    __syncthreads();
+    const int new_cnt = min(cap_s, g_cnt + tile_k);
+    if (tid == 0) {
+        int i = 0, j = 0;
+        for (int out = 0; out < new_cnt; ++out) {
+            bool take_g;
+            if (i >= g_cnt) {
+                take_g = false;
+            } else if (j >= tile_k) {
+                take_g = true;
+            } else {
+                const float gv = s_sc[i];
+                const int32_t gi = s_buf_i[256 + i];
+                const float tv = s_sc[512 + j];
+                const int32_t ti = s_buf_i[768 + j];
+                take_g = (gv > tv) || (gv == tv && gi < ti);
+            }
+            if (take_g) {
+                s_sc[1024 + out] = s_sc[i];
+                s_buf_i[1280 + out] = s_buf_i[256 + i];
+                ++i;
+            } else {
+                s_sc[1024 + out] = s_sc[512 + j];
+                s_buf_i[1280 + out] = s_buf_i[768 + j];
+                ++j;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid < new_cnt) {
+        g_val = s_sc[1024 + tid];
+        g_idx = s_buf_i[1280 + tid];
+    }
+    g_cnt = new_cnt;
+    __syncthreads();
+}
+
+// Decode-time Stage 1: LOP3.LUT 0xC5 (+ 0xEB Dead-Zone & Coda-Sticky)
 //   Grid: (nb, n_kv), Block: 256 (8 GQA warps)
 // ============================================================================
 template <bool STICKY>
@@ -580,21 +682,33 @@ __global__ void __launch_bounds__(256) haro_lop3_kv_super_0xC5_kernel(
     }
 
     const int cap_s = min(super_topk_cap, 256);
-    const int n_eff = min(n_super, kMaxSuper64Smem);
+    if (cap_s <= 0) {
+        if (tid == 0) dst[0] = 0;
+        return;
+    }
+    const int n_super_scan = (pr_max_super64 > 0 && (int64_t) n_super > pr_max_super64)
+        ? (int) pr_max_super64
+        : n_super;
+    const bool single_pass = (n_super_scan <= kMaxSuper64Smem);
 
     __shared__ float s_sc[kMaxSuper64Smem];
     __shared__ float s_best_v[8];
     __shared__ int32_t s_best_i[8];
 
-    for (int sg = tid; sg < n_eff; sg += 256) s_sc[sg] = 0.0f;
-    __syncthreads();
+    uint32_t q_sig[8];
+    uint32_t q_dz_lo[8];
+    uint32_t q_dz_hi[8];
+    float mu_s = 0.0f, inv_sd_s = 0.0f;
+    const bool use_surp = (super_surp != nullptr && pr_surp_stats != nullptr && gdn_weight > 0.0f);
+    const size_t h_base = (size_t) h_kv * (size_t) pr_max_super64 * 8ull;
+    const uint8_t* age_ptr = (STICKY && sticky_super_age != nullptr)
+        ? (sticky_super_age + (size_t) h_kv * (size_t) kMaxSuper64Smem)
+        : nullptr;
+    const float inv_ns = 1.0f / (float) n_super_scan;
 
     if (warp < gqa) {
         const int qh = h_kv * gqa + warp;
         const float* qp = q_f32 + ((size_t) row * (size_t) n_head + (size_t) qh) * 256ull;
-        uint32_t q_sig[8];
-        uint32_t q_dz_lo[8];
-        uint32_t q_dz_hi[8];
 
         if constexpr (STICKY) {
             float q2 = 0.0f;
@@ -628,113 +742,129 @@ __global__ void __launch_bounds__(256) haro_lop3_kv_super_0xC5_kernel(
             }
         }
 
-        float mu_s = 0.0f, inv_sd_s = 0.0f;
-        const bool use_surp = (super_surp != nullptr && pr_surp_stats != nullptr && gdn_weight > 0.0f);
         if (use_surp) {
             const float cnt_s = fmaxf(1.0f, pr_surp_stats[2]);
             mu_s = pr_surp_stats[0] / cnt_s;
             const float sd_s = sqrtf(fmaxf(1e-8f, pr_surp_stats[1] / cnt_s - mu_s * mu_s));
             inv_sd_s = 1.0f / (sd_s + 1e-4f);
         }
+    }
 
-        const size_t h_base = (size_t) h_kv * (size_t) pr_max_super64 * 8ull;
-        const uint8_t* age_ptr = (STICKY && sticky_super_age != nullptr)
-            ? (sticky_super_age + (size_t) h_kv * (size_t) kMaxSuper64Smem)
-            : nullptr;
-        const float inv_ns = 1.0f / (float) n_eff;
+    float g_val = -2.0f;
+    int32_t g_idx = -1;
+    int g_cnt = 0;
 
-        for (int sg = lane; sg < n_eff; sg += 32) {
-            const uint32_t* orp = super_or + h_base + (size_t) sg * 8ull;
-            const uint32_t* anp = super_and + h_base + (size_t) sg * 8ull;
-            const uint32_t* ssp = super_sig + h_base + (size_t) sg * 8ull;
-            float sc = 1.0f;
-            if constexpr (STICKY) {
-                int c5 = 0;
-                int c_eb = 0;
-                const int k0 = cold_nope ? 4 : 0;
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    if (k < k0) continue;
-                    const uint32_t m5 = lop3_ptx<0xC5>(q_sig[k], orp[k], anp[k]) | q_dz_lo[k];
-                    const uint32_t m_lo = lop3_ptx<0xEB>(q_sig[k], ssp[k], q_dz_lo[k]);
-                    const uint32_t m_hi = lop3_ptx<0xEB>(q_sig[k], ssp[k], q_dz_hi[k]);
-                    c5 += __popc(m5);
-                    c_eb += __popc(m_lo) + 2 * __popc(m_hi);
+    for (int tile_base = 0; tile_base < n_super_scan; tile_base += kMaxSuper64Smem) {
+        const int tile_len = min(kMaxSuper64Smem, n_super_scan - tile_base);
+        for (int local_sg = tid; local_sg < tile_len; local_sg += 256) s_sc[local_sg] = 0.0f;
+        __syncthreads();
+
+        if (warp < gqa) {
+            for (int local_sg = lane; local_sg < tile_len; local_sg += 32) {
+                const int sg = tile_base + local_sg;
+                const uint32_t* orp = super_or + h_base + (size_t) sg * 8ull;
+                const uint32_t* anp = super_and + h_base + (size_t) sg * 8ull;
+                const uint32_t* ssp = super_sig + h_base + (size_t) sg * 8ull;
+                float sc = 1.0f;
+                if constexpr (STICKY) {
+                    int c5 = 0;
+                    int c_eb = 0;
+                    const int k0 = cold_nope ? 4 : 0;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        if (k < k0) continue;
+                        const uint32_t m5 = lop3_ptx<0xC5>(q_sig[k], orp[k], anp[k]) | q_dz_lo[k];
+                        const uint32_t m_lo = lop3_ptx<0xEB>(q_sig[k], ssp[k], q_dz_lo[k]);
+                        const uint32_t m_hi = lop3_ptx<0xEB>(q_sig[k], ssp[k], q_dz_hi[k]);
+                        c5 += __popc(m5);
+                        c_eb += __popc(m_lo) + 2 * __popc(m_hi);
+                    }
+                    sc = 1.0f + 0.25f * (float) c5 + (float) c_eb;
+                    if (use_surp) {
+                        const float z_s = fminf(6.0f, fmaxf(0.0f, (super_surp[sg] - mu_s) * inv_sd_s - 1.0f));
+                        sc += gdn_weight * 64.0f * z_s;
+                    }
+                    if (recency_bias > 0.0f) {
+                        sc += recency_bias * 24.0f * ((float) sg * inv_ns);
+                    }
+                    if (age_ptr != nullptr && sg < kMaxSuper64Smem) {
+                        const uint8_t a = age_ptr[sg];
+                        if (a > 0u) sc += super_bonus + 4.0f * (float) a;
+                    }
+                } else {
+                    int c5 = 0;
+                    int c3 = 0;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const uint32_t m5 = lop3_ptx<0xC5>(q_sig[k], orp[k], anp[k]);
+                        const uint32_t m3 = lop3_ptx<0xC3>(q_sig[k], ssp[k], 0u);
+                        c5 += __popc(m5);
+                        c3 += __popc(m3);
+                    }
+                    sc = 1.0f + (float) c5 + 0.003f * (float) c3;
+                    if (use_surp) {
+                        const float z_s = fminf(6.0f, fmaxf(0.0f, (super_surp[sg] - mu_s) * inv_sd_s - 1.0f));
+                        sc += gdn_weight * 32.0f * z_s;
+                    }
+                    if (recency_bias > 0.0f) {
+                        sc += recency_bias * 16.0f * ((float) sg * inv_ns);
+                    }
                 }
-                sc = 1.0f + 0.25f * (float) c5 + (float) c_eb;
-                if (use_surp) {
-                    const float z_s = fminf(6.0f, fmaxf(0.0f, (super_surp[sg] - mu_s) * inv_sd_s - 1.0f));
-                    sc += gdn_weight * 64.0f * z_s;
-                }
-                if (recency_bias > 0.0f) {
-                    sc += recency_bias * 24.0f * ((float) sg * inv_ns);
-                }
-                if (age_ptr != nullptr) {
-                    const uint8_t a = age_ptr[sg];
-                    if (a > 0u) sc += super_bonus + 4.0f * (float) a;
-                }
-            } else {
-                int c5 = 0;
-                int c3 = 0;
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    const uint32_t m5 = lop3_ptx<0xC5>(q_sig[k], orp[k], anp[k]);
-                    const uint32_t m3 = lop3_ptx<0xC3>(q_sig[k], ssp[k], 0u);
-                    c5 += __popc(m5);
-                    c3 += __popc(m3);
-                }
-                sc = 1.0f + (float) c5 + 0.003f * (float) c3;
-                if (use_surp) {
-                    const float z_s = fminf(6.0f, fmaxf(0.0f, (super_surp[sg] - mu_s) * inv_sd_s - 1.0f));
-                    sc += gdn_weight * 32.0f * z_s;
-                }
-                if (recency_bias > 0.0f) {
-                    sc += recency_bias * 16.0f * ((float) sg * inv_ns);
-                }
+                atomicMax(reinterpret_cast<int*>(&s_sc[local_sg]), __float_as_int(sc));
             }
-            atomicMax(reinterpret_cast<int*>(&s_sc[sg]), __float_as_int(sc));
-        }
-    }
-    __syncthreads();
-
-    if (n_eff <= cap_s) {
-        if (tid == 0) dst[0] = n_eff;
-        for (int sg = tid; sg < n_eff; sg += 256) dst[1 + sg] = sg;
-        return;
-    }
-
-    if (tid == 0) dst[0] = cap_s;
-    for (int k = 0; k < cap_s; ++k) {
-        float bv = -1.0f;
-        int bi = -1;
-        for (int sg = tid; sg < n_eff; sg += 256) {
-            const float v = s_sc[sg];
-            if (v > bv) { bv = v; bi = sg; }
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
-            if (ov > bv || (ov == bv && oi < bi && oi >= 0)) { bv = ov; bi = oi; }
-        }
-        if (lane == 0) {
-            s_best_v[warp] = bv;
-            s_best_i[warp] = bi;
         }
         __syncthreads();
-        if (tid == 0) {
-            float gv = -1.0f;
-            int gi = -1;
-            for (int w = 0; w < 8; ++w) {
-                const float v = s_best_v[w];
-                const int idx = s_best_i[w];
-                if (v > gv || (v == gv && idx < gi && idx >= 0)) { gv = v; gi = idx; }
+
+        if (single_pass) {
+            // Fast path (<= 8.39M tok): bit-identical single-pass selection, zero overhead.
+            if (tile_len <= cap_s) {
+                if (tid == 0) dst[0] = tile_len;
+                for (int sg = tid; sg < tile_len; sg += 256) dst[1 + sg] = sg;
+                return;
             }
-            dst[1 + k] = gi;
-            if (gi >= 0) s_sc[gi] = -2.0f;
+            if (tid == 0) dst[0] = cap_s;
+            for (int k = 0; k < cap_s; ++k) {
+                float bv = -1.0f;
+                int bi = -1;
+                for (int sg = tid; sg < tile_len; sg += 256) {
+                    const float v = s_sc[sg];
+                    if (v > bv) { bv = v; bi = sg; }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                    if (ov > bv || (ov == bv && oi < bi && oi >= 0)) { bv = ov; bi = oi; }
+                }
+                if (lane == 0) {
+                    s_best_v[warp] = bv;
+                    s_best_i[warp] = bi;
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    float gv = -1.0f;
+                    int gi = -1;
+                    for (int w = 0; w < 8; ++w) {
+                        const float v = s_best_v[w];
+                        const int idx = s_best_i[w];
+                        if (v > gv || (v == gv && idx < gi && idx >= 0)) { gv = v; gi = idx; }
+                    }
+                    dst[1 + k] = gi;
+                    if (gi >= 0) s_sc[gi] = -2.0f;
+                }
+                __syncthreads();
+            }
+            return;
         }
-        __syncthreads();
+
+        haro_lop3_super_tile_topk_merge(
+            s_sc, s_best_v, s_best_i,
+            tile_base, tile_len, cap_s, (tile_base == 0),
+            tid, warp, lane, g_val, g_idx, g_cnt);
     }
+
+    if (tid == 0) dst[0] = g_cnt;
+    if (tid < g_cnt) dst[1 + tid] = g_idx;
 }
 
 // ============================================================================
@@ -858,9 +988,9 @@ __global__ void __launch_bounds__(256) haro_lop3_kv_leaf_0xC3_kernel(
 }
 
 // ============================================================================
-// Decode-time Stage 2B (RI-373b): LOP3.LUT 0xEB Coda-Sticky + Dead-Zone Leaf Pre-Filter
+// Decode-time Stage 2B: LOP3.LUT 0xEB Coda-Sticky + Dead-Zone Leaf Pre-Filter
 //   - 0xEB = (a == b) | c: masks near-zero |q_i| channels AND boosts Coda-resident pages
-//   - Optional RI-380B L2::evict_first (LDG.E.EF.128) on streaming leaf_sig loads when EF=true
+// Optional L2::evict_first (LDG.E.EF.128) on streaming leaf_sig loads when EF=true
 //   - Zero spills, zero stack, zero LDL/STL!
 // ============================================================================
 template <bool EF>
@@ -1040,8 +1170,8 @@ __global__ void __launch_bounds__(256, 2) haro_lop3_kv_leaf_0xEB_kernel(
 }
 
 // ============================================================================
-// Decode-time Stage 1B (VM r110 Phase 170 RI-373d): Verify-and-Enhance 2x2 Bilinear
-//   LOP3.LUT (0xC5 + 0x80) 2-Bit Super-Page Scorer, composable with RI-373b 0xEB Coda-Sticky!
+// Decode-time Stage 1B (VM r110 Phase 170 ): Verify-and-Enhance 2x2 Bilinear
+// LOP3.LUT (0xC5 + 0x80) 2-Bit Super-Page Scorer, composable with 0xEB Coda-Sticky!
 //   Exact 4-term bilinear upper bound (0 B LUT, 0 spills):
 //     popc(sh) + 2*popc(qM & sh) + 2*popc(orM & sh) + 4*popc(qM & orM & sh)
 // ============================================================================
@@ -1080,14 +1210,31 @@ __global__ void __launch_bounds__(256, 2) haro_lop3_kv_super_2bit_bilinear_kerne
     }
 
     const int cap_s = min(super_topk_cap, 256);
-    const int n_eff = min(n_super, kMaxSuper64Smem);
+    if (cap_s <= 0) {
+        if (tid == 0) dst[0] = 0;
+        return;
+    }
+    const int n_super_scan = (pr_max_super64 > 0 && (int64_t) n_super > pr_max_super64)
+        ? (int) pr_max_super64
+        : n_super;
+    const bool single_pass = (n_super_scan <= kMaxSuper64Smem);
 
     __shared__ float s_sc[kMaxSuper64Smem];
     __shared__ float s_best_v[8];
     __shared__ int32_t s_best_i[8];
 
-    for (int sg = tid; sg < n_eff; sg += 256) s_sc[sg] = 0.0f;
-    __syncthreads();
+    uint32_t q_sig[8];
+    uint32_t q_mag[8];
+    uint32_t q_dz_lo[8];
+    float mu_s = 0.0f, inv_sd_s = 0.0f;
+    const bool use_surp = (super_surp != nullptr && pr_surp_stats != nullptr && gdn_weight > 0.0f);
+    const size_t h_base = (size_t) h_kv * (size_t) pr_max_super64 * 8ull;
+    const uint8_t* age_ptr = (STICKY && sticky_super_age != nullptr)
+        ? (sticky_super_age + (size_t) h_kv * (size_t) kMaxSuper64Smem)
+        : nullptr;
+    const float inv_ns = 1.0f / (float) n_super_scan;
+    const uint32_t ones = 0xFFFFFFFFu;
+    const int k0 = cold_nope ? 4 : 0;
 
     if (warp < gqa) {
         const int qh = h_kv * gqa + warp;
@@ -1106,9 +1253,6 @@ __global__ void __launch_bounds__(256, 2) haro_lop3_kv_super_2bit_bilinear_kerne
         const float t_lo = dz_lo_a * rms;
         const float t_hi = dz_hi_a * rms;
 
-        uint32_t q_sig[8];
-        uint32_t q_mag[8];
-        uint32_t q_dz_lo[8];
         #pragma unroll
         for (int k = 0; k < 8; ++k) {
             const bool masked = (cold_nope && k < 4);
@@ -1119,120 +1263,134 @@ __global__ void __launch_bounds__(256, 2) haro_lop3_kv_super_2bit_bilinear_kerne
             q_dz_lo[k] = STICKY ? __ballot_sync(0xffffffffu, masked || (aq < t_lo)) : 0u;
         }
 
-        float mu_s = 0.0f, inv_sd_s = 0.0f;
-        const bool use_surp = (super_surp != nullptr && pr_surp_stats != nullptr && gdn_weight > 0.0f);
         if (use_surp) {
             const float cnt_s = fmaxf(1.0f, pr_surp_stats[2]);
             mu_s = pr_surp_stats[0] / cnt_s;
             const float sd_s = sqrtf(fmaxf(1e-8f, pr_surp_stats[1] / cnt_s - mu_s * mu_s));
             inv_sd_s = 1.0f / (sd_s + 1e-4f);
         }
+    }
 
-        const size_t h_base = (size_t) h_kv * (size_t) pr_max_super64 * 8ull;
-        const uint8_t* age_ptr = (STICKY && sticky_super_age != nullptr)
-            ? (sticky_super_age + (size_t) h_kv * (size_t) kMaxSuper64Smem)
-            : nullptr;
-        const float inv_ns = 1.0f / (float) n_eff;
-        const uint32_t ones = 0xFFFFFFFFu;
-        const int k0 = cold_nope ? 4 : 0;
+    float g_val = -2.0f;
+    int32_t g_idx = -1;
+    int g_cnt = 0;
 
-        for (int sg = lane; sg < n_eff; sg += 32) {
-            const uint32_t* orp  = super_or   + h_base + (size_t) sg * 8ull;
-            const uint32_t* anp  = super_and  + h_base + (size_t) sg * 8ull;
-            const uint32_t* ssp  = super_sig  + h_base + (size_t) sg * 8ull;
-            const uint32_t* ormp = super_or_m + h_base + (size_t) sg * 8ull;
+    for (int tile_base = 0; tile_base < n_super_scan; tile_base += kMaxSuper64Smem) {
+        const int tile_len = min(kMaxSuper64Smem, n_super_scan - tile_base);
+        for (int local_sg = tid; local_sg < tile_len; local_sg += 256) s_sc[local_sg] = 0.0f;
+        __syncthreads();
 
-            int c_2x2 = 0;
-            int c_aux = 0;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                if (k < k0) continue;
-                const uint32_t sh  = lop3_ptx<0xC5>(q_sig[k], orp[k], anp[k]);
-                const uint32_t qmh = lop3_ptx<0x80>(q_mag[k], ones, sh);
-                const uint32_t kmh = lop3_ptx<0x80>(ones, ormp[k], sh);
-                const uint32_t bmh = lop3_ptx<0x80>(q_mag[k], ormp[k], sh);
-                c_2x2 += __popc(sh) + 2 * __popc(qmh) + 2 * __popc(kmh) + 4 * __popc(bmh);
+        if (warp < gqa) {
+            for (int local_sg = lane; local_sg < tile_len; local_sg += 32) {
+                const int sg = tile_base + local_sg;
+                const uint32_t* orp  = super_or   + h_base + (size_t) sg * 8ull;
+                const uint32_t* anp  = super_and  + h_base + (size_t) sg * 8ull;
+                const uint32_t* ssp  = super_sig  + h_base + (size_t) sg * 8ull;
+                const uint32_t* ormp = super_or_m + h_base + (size_t) sg * 8ull;
+
+                int c_2x2 = 0;
+                int c_aux = 0;
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    if (k < k0) continue;
+                    const uint32_t sh  = lop3_ptx<0xC5>(q_sig[k], orp[k], anp[k]);
+                    const uint32_t qmh = lop3_ptx<0x80>(q_mag[k], ones, sh);
+                    const uint32_t kmh = lop3_ptx<0x80>(ones, ormp[k], sh);
+                    const uint32_t bmh = lop3_ptx<0x80>(q_mag[k], ormp[k], sh);
+                    c_2x2 += __popc(sh) + 2 * __popc(qmh) + 2 * __popc(kmh) + 4 * __popc(bmh);
+                    if constexpr (STICKY) {
+                        const uint32_t m_lo = lop3_ptx<0xEB>(q_sig[k], ssp[k], q_dz_lo[k]);
+                        const uint32_t m_bm = lop3_ptx<0x80>(q_mag[k], ormp[k], m_lo);
+                        c_aux += __popc(m_lo) + 2 * __popc(m_bm);
+                    } else {
+                        const uint32_t m3 = lop3_ptx<0xC3>(q_sig[k], ssp[k], 0u);
+                        c_aux += __popc(m3);
+                    }
+                }
+
+                float sc;
                 if constexpr (STICKY) {
-                    const uint32_t m_lo = lop3_ptx<0xEB>(q_sig[k], ssp[k], q_dz_lo[k]);
-                    const uint32_t m_bm = lop3_ptx<0x80>(q_mag[k], ormp[k], m_lo);
-                    c_aux += __popc(m_lo) + 2 * __popc(m_bm);
+                    sc = 1.0f + 0.30f * (float) c_2x2 + (float) c_aux;
+                    if (use_surp) {
+                        const float z_s = fminf(6.0f, fmaxf(0.0f, (super_surp[sg] - mu_s) * inv_sd_s - 1.0f));
+                        sc += gdn_weight * 64.0f * z_s;
+                    }
+                    if (recency_bias > 0.0f) {
+                        sc += recency_bias * 24.0f * ((float) sg * inv_ns);
+                    }
+                    if (age_ptr != nullptr && sg < kMaxSuper64Smem) {
+                        const uint8_t a = age_ptr[sg];
+                        if (a > 0u) sc += super_bonus * 1.35f + 5.0f * (float) a;
+                    }
                 } else {
-                    const uint32_t m3 = lop3_ptx<0xC3>(q_sig[k], ssp[k], 0u);
-                    c_aux += __popc(m3);
+                    sc = 1.0f + (float) c_2x2 + 0.003f * (float) c_aux;
+                    if (use_surp) {
+                        const float z_s = fminf(6.0f, fmaxf(0.0f, (super_surp[sg] - mu_s) * inv_sd_s - 1.0f));
+                        sc += gdn_weight * 32.0f * z_s;
+                    }
+                    if (recency_bias > 0.0f) {
+                        sc += recency_bias * 16.0f * ((float) sg * inv_ns);
+                    }
                 }
+                atomicMax(reinterpret_cast<int*>(&s_sc[local_sg]), __float_as_int(sc));
             }
-
-            float sc;
-            if constexpr (STICKY) {
-                sc = 1.0f + 0.30f * (float) c_2x2 + (float) c_aux;
-                if (use_surp) {
-                    const float z_s = fminf(6.0f, fmaxf(0.0f, (super_surp[sg] - mu_s) * inv_sd_s - 1.0f));
-                    sc += gdn_weight * 64.0f * z_s;
-                }
-                if (recency_bias > 0.0f) {
-                    sc += recency_bias * 24.0f * ((float) sg * inv_ns);
-                }
-                if (age_ptr != nullptr) {
-                    const uint8_t a = age_ptr[sg];
-                    if (a > 0u) sc += super_bonus * 1.35f + 5.0f * (float) a;
-                }
-            } else {
-                sc = 1.0f + (float) c_2x2 + 0.003f * (float) c_aux;
-                if (use_surp) {
-                    const float z_s = fminf(6.0f, fmaxf(0.0f, (super_surp[sg] - mu_s) * inv_sd_s - 1.0f));
-                    sc += gdn_weight * 32.0f * z_s;
-                }
-                if (recency_bias > 0.0f) {
-                    sc += recency_bias * 16.0f * ((float) sg * inv_ns);
-                }
-            }
-            atomicMax(reinterpret_cast<int*>(&s_sc[sg]), __float_as_int(sc));
-        }
-    }
-    __syncthreads();
-
-    if (n_eff <= cap_s) {
-        if (tid == 0) dst[0] = n_eff;
-        for (int sg = tid; sg < n_eff; sg += 256) dst[1 + sg] = sg;
-        return;
-    }
-
-    if (tid == 0) dst[0] = cap_s;
-    for (int k = 0; k < cap_s; ++k) {
-        float bv = -1.0f;
-        int bi = -1;
-        for (int sg = tid; sg < n_eff; sg += 256) {
-            const float v = s_sc[sg];
-            if (v > bv) { bv = v; bi = sg; }
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
-            if (ov > bv || (ov == bv && oi < bi && oi >= 0)) { bv = ov; bi = oi; }
-        }
-        if (lane == 0) {
-            s_best_v[warp] = bv;
-            s_best_i[warp] = bi;
         }
         __syncthreads();
-        if (tid == 0) {
-            float gv = -1.0f;
-            int gi = -1;
-            for (int w = 0; w < 8; ++w) {
-                const float v = s_best_v[w];
-                const int idx = s_best_i[w];
-                if (v > gv || (v == gv && idx < gi && idx >= 0)) { gv = v; gi = idx; }
+
+        if (single_pass) {
+            // Fast path (<= 8.39M tok): bit-identical single-pass selection, zero overhead.
+            if (tile_len <= cap_s) {
+                if (tid == 0) dst[0] = tile_len;
+                for (int sg = tid; sg < tile_len; sg += 256) dst[1 + sg] = sg;
+                return;
             }
-            dst[1 + k] = gi;
-            if (gi >= 0) s_sc[gi] = -2.0f;
+            if (tid == 0) dst[0] = cap_s;
+            for (int k = 0; k < cap_s; ++k) {
+                float bv = -1.0f;
+                int bi = -1;
+                for (int sg = tid; sg < tile_len; sg += 256) {
+                    const float v = s_sc[sg];
+                    if (v > bv) { bv = v; bi = sg; }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                    if (ov > bv || (ov == bv && oi < bi && oi >= 0)) { bv = ov; bi = oi; }
+                }
+                if (lane == 0) {
+                    s_best_v[warp] = bv;
+                    s_best_i[warp] = bi;
+                }
+                __syncthreads();
+                if (tid == 0) {
+                    float gv = -1.0f;
+                    int gi = -1;
+                    for (int w = 0; w < 8; ++w) {
+                        const float v = s_best_v[w];
+                        const int idx = s_best_i[w];
+                        if (v > gv || (v == gv && idx < gi && idx >= 0)) { gv = v; gi = idx; }
+                    }
+                    dst[1 + k] = gi;
+                    if (gi >= 0) s_sc[gi] = -2.0f;
+                }
+                __syncthreads();
+            }
+            return;
         }
-        __syncthreads();
+
+        haro_lop3_super_tile_topk_merge(
+            s_sc, s_best_v, s_best_i,
+            tile_base, tile_len, cap_s, (tile_base == 0),
+            tid, warp, lane, g_val, g_idx, g_cnt);
     }
+
+    if (tid == 0) dst[0] = g_cnt;
+    if (tid < g_cnt) dst[1 + tid] = g_idx;
 }
 
 // ============================================================================
-// Decode-time Stage 2C (VM r110 Phase 170 RI-373d): 2x2 Bilinear LOP3.LUT (0xEB + 0x80)
+// Decode-time Stage 2C (VM r110 Phase 170 ): 2x2 Bilinear LOP3.LUT (0xEB + 0x80)
 //   Leaf Pre-Filter, composable with Coda-Sticky (0xEB) & L2::evict_first (LDG.E.EF.128)!
 //   0 B LUT, 0 spills, 0 stack, 0 LDL/STL!
 // ============================================================================
@@ -1434,7 +1592,7 @@ __global__ void __launch_bounds__(256, 2) haro_lop3_kv_leaf_2bit_0xEB_kernel(
 
 // ============================================================================
 // Decode-time Stage 3: Exact Q4_0 Tri-Splat Re-Scorer on ONLY the <= 4*active_splits
-//   LOP3-surviving candidate pages per GQA head (+ optional RI-373b Coda-sticky hysteresis!)
+// LOP3-surviving candidate pages per GQA head (+ optional Coda-sticky hysteresis!)
 // ============================================================================
 __device__ __forceinline__ void lop3_load_q4_8(const uint8_t* page_ptr, int blk, int sub, float out[8]) {
     const uint8_t* bp = page_ptr + blk * 18;
@@ -1449,7 +1607,7 @@ __device__ __forceinline__ void lop3_load_q4_8(const uint8_t* page_ptr, int blk,
     }
 }
 
-// RI-582 v2_i4 Clamped Quadrupole query bonus (D=256, packed signed INT4 bias-8, 0 spills).
+// v2_i4 Clamped Quadrupole query bonus (D=256, packed signed INT4 bias-8, 0 spills).
 // Matches leaf scorer lane layout: blk=lane>>2, sub=lane&3, d0=(blk<<5)+(sub<<2), d1=d0+16.
 // Caller supplies already L2-normalized q_reg[8]; returns clamped q_term <= 6.0f on lane 0 (0.0f on other lanes).
 __device__ __forceinline__ float splat_v2_i4_quad_bonus(

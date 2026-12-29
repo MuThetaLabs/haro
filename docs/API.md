@@ -27,7 +27,7 @@ haro-server \
   --draft-conf 0.50 \
   --ctx-size 1048576 \
   --yarn auto \
-  --pin-experts-json /path/to/ri171_pin.json \
+  --pin-experts-json /path/to/pin.json \
   --host 127.0.0.1 \
   --port 8080
 ```

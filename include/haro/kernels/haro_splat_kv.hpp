@@ -3,6 +3,9 @@
 #include "haro/core/gdn_state_mode.hpp"
 #include "haro/core/shadow_ram_frame.hpp"
 #include "haro/kernels/qsa.hpp"
+#include "haro/core/v095_policy.hpp"
+#include <stdexcept>
+#include <vector>
 
 #include <cstdint>
 #include <cstdlib>
@@ -14,7 +17,19 @@ void haro_splat_kv_v2_set_enabled(bool on);
 bool haro_splat_kv_v2_enabled();
 void haro_splat_kv_set_topk_pages_override(int n);  // 0 = unset (use env/default 32), 4..128 = CLI override
 int  haro_splat_kv_topk_pages_override();
+void  haro_splat_kv_set_certified_tail_eps_override(float eps);  // 0.0 = off (byte-identical baseline), clamped [0, 0.25]
+float haro_splat_kv_certified_tail_eps_override();
 
+// HW_INVARIANT: one 64-token router page can leave 63 extra hot positions.
+// Check the signed ring ABI before adding either padding term.
+inline int ri718_ring_capacity(int other,int64_t width,int recent) {
+    if (other<=0 || width<0 || width>INT32_MAX || recent<0)
+        throw std::overflow_error("RI718 invalid hot-ring plan");
+    const int64_t need=width+int64_t(recent)+63;
+    const int64_t aligned=(need+63)/64*64;
+    if (aligned>INT32_MAX) throw std::overflow_error("RI718 hot-ring extent");
+    return other>aligned ? other : int(aligned);
+}
 /// Native C++/CUDA Splat-KV Configuration (brand-clean HARO_SPLAT_KV_* env knobs).
 /// Compresses cold QSA context between [sink_len, seq_len - recent_len) online during streaming prefill:
 ///   - Top `sal_frac` tokens per chunk by global novelty-norm score `(1 - cos(k, mean_k)) * (||v|| / mean(||v||))`
@@ -33,6 +48,7 @@ struct HaroSplatKvConfig {
                              ///< placement goes layer by layer across sessions, so the slots of a --batch get equal shares
     bool use_mgf = true;     ///< HARO_SPLAT_KV_MGF=1 (default ON; =0 uniform mean splat ablation control)
     bool use_q4 = true;      ///< HARO_SPLAT_KV_Q4=1 (compact Q4_0/U4 cold store: 0.916 GiB/1M @ r=16; =0 FP16)
+    bool prefill_uncap = false; // screened path only
     int prefill_top_chunks = 6; ///< HARO_SPLAT_KV_PF_TOP_CHUNKS (interior-chunk prefill screening; tail last-256 tokens always exact/sparse-2048!)
     int dilate_radius = 0;   ///< HARO_SPLAT_KV_DILATE (optional 1D local max-pool radius on salience scores; 0 = exact per-token)
     int topk_splits = 0;     ///< HARO_SPLAT_KV_TOPK_SPLITS (legacy split-level pruning; 0 = off)
@@ -55,7 +71,8 @@ struct HaroSplatKvConfig {
     float recency_bias = 0.0f;     ///< HARO_SPLAT_RECENCY_BIAS (: subtle late-page tie-breaker for temporal overwrites, e.g. 0.03)
     int pr_q3_host = -1;           ///< HARO_SPLAT_PR_Q3 (-1=auto >4.5M, 0=Q4_0 144B/vec, 1=Q3_0 112B/vec for 8M+ Host RAM fit!)
     bool cold_nope = false;        ///< HARO_SPLAT_COLD_NOPE=1 (Arm B: exact RoPE on hot window, 192-dim native NoPE on cold Splat-Tree pages)
-    bool splat_v2 = false;         ///< RI-582 v2_i4 Clamped Quadrupole (--splat-v2 off|on|0|1, default off, 0 new HARO_* env vars)
+    bool splat_v2 = false;         ///< v2_i4 Clamped Quadrupole (--splat-v2 off|on|0|1, default off, 0 new HARO_* env vars)
+    float certified_tail_eps = 0.0f; ///< --splat-certified-tail-eps [0.0..0.25] (default 0.0 = exact unmodified baseline)
 
     static HaroSplatKvConfig from_env() {
         HaroSplatKvConfig c;
@@ -87,9 +104,12 @@ struct HaroSplatKvConfig {
         } else if (const char* v = std::getenv("HARO_SPLAT_KV_Q4"); v && v[0]) {
             c.use_q4 = (std::atoi(v) != 0);
         }
+        if (const char* u=std::getenv("HARO_RI692_PF_SCREEN")) c.prefill_uncap = (u[0]=='1');
         if (const char* v = std::getenv("HARO_SPLAT_KV_PF_TOP_CHUNKS"); v && v[0]) {
             int tc = std::atoi(v);
-            if (tc >= 4 && tc <= 128) c.prefill_top_chunks = tc;
+            // The legacy selector accepts the historical range. The streaming
+            // selector only requires space for the two recent chunks.
+            if (c.prefill_uncap ? tc>=2 : (tc>=4 && tc<=128)) c.prefill_top_chunks = tc;
         }
         if (const char* v = std::getenv("HARO_SPLAT_KV_DILATE"); v && v[0]) {
             int dr = std::atoi(v);
@@ -126,6 +146,13 @@ struct HaroSplatKvConfig {
         }
         if (const int ov = haro_splat_kv_topk_pages_override(); ov >= 4 && ov <= 128) {
             c.router_topk_pages = ov;
+        }
+        if (const char* v = std::getenv("HARO_SPLAT_CERTIFIED_TAIL_EPS"); v && v[0]) {
+            float eps = (float) std::atof(v);
+            if (eps >= 0.0f && eps <= 0.25f) c.certified_tail_eps = eps;
+        }
+        if (const float ov = haro_splat_kv_certified_tail_eps_override(); ov > 0.0f && ov <= 0.25f) {
+            c.certified_tail_eps = ov;
         }
         if (const char* v = std::getenv("HARO_SPLAT_ROUTER_HALO"); v && v[0]) {
             c.router_halo = (std::atoi(v) != 0);
@@ -175,7 +202,7 @@ struct HaroSplatKvConfig {
         }
         c.splat_v2 = haro_splat_kv_v2_enabled();
         if (c.page_router_host && (haro::core::haro_slot_state_mih() || haro::core::haro_slot_compact_hot_cap())) {
-            // RI-351a (HARO_SLOT_STATE_MIH=1 or asym-pool compact slot under HARO_GDN_STATE_Q8=1):
+            // (HARO_SLOT_STATE_MIH=1 or asym-pool compact slot under HARO_GDN_STATE_Q8=1):
             // in page_router_host mode, pages flush every 64 tokens (not chunk_size=4096).
             // Compact batch slots shrink to hot_cap=1024 (~61.5 MiB w/ Q8-128 GDN, -160 MiB/slot!).
             if (haro::core::haro_slot_compact_hot_cap()) {
@@ -194,6 +221,13 @@ struct HaroSplatKvConfig {
             const int need_hot = c.recent_len + c.chunk_size + 4608;
             c.hot_cap = need_hot > 9216 ? need_hot : 9216;
         }
+        // The byte planner, state allocator and slots share this config.
+        // Sink storage is separate. Preserve any larger reservation.
+        // A partially filled flush unit still occupies live positions.
+        const int unit=c.page_router_host ? 64 : c.chunk_size;
+        if (unit<64 || c.recent_len<0 || int64_t(c.recent_len)+unit-64>INT32_MAX)
+            throw std::overflow_error("tar29 invalid flush geometry");
+        c.hot_cap=ri718_ring_capacity(c.hot_cap,haro::v095::ri708().pair_chunk,c.recent_len+(unit-64));
         return c;
     }
 
@@ -320,9 +354,9 @@ struct HaroSplatKvState {
     uint64_t cow_origin = 0;
     int64_t cow_until = 0;
     uint64_t page_generation = 0;  ///< In-memory only. Changes on reset and page replacement.
-    void* pr_shadow = nullptr;        ///< RI-352 (HARO_SHADOW_RAM_FRAME=1, default OFF): double-buffered VRAM shadow frame
+    void* pr_shadow = nullptr;        ///< (HARO_SHADOW_RAM_FRAME=1, default OFF): double-buffered VRAM shadow frame
     void* pr_cow = nullptr;           ///< VM r59 (HARO_SPLAT_COW_PAGES=1): CUDA VMM 2 MiB copy-on-write page store
-    // VM r108/r109/r110/r111 RI-373 Fused LOP3.LUT KV Page Pre-Scorer + 2-bit bilinear + CoDA-sticky (8 fields):
+    // Fused LOP3.LUT KV Page Pre-Scorer + 2-bit bilinear + CoDA-sticky (8 fields):
     int64_t pr_max_super64 = 0;
     uint32_t* pr_lop3_leaf_sig = nullptr;       ///< [H_kv, pr_max_pages, 8] 256-bit sign signatures (0.5 B/tok)
     uint32_t* pr_lop3_leaf_mag = nullptr;       ///< [H_kv, pr_max_pages, 8] 256-bit magnitude-bit signatures
@@ -332,11 +366,58 @@ struct HaroSplatKvState {
     uint32_t* pr_lop3_super_or_m = nullptr;     ///< [H_kv, pr_max_super64, 8]
     float* pr_lop3_super_surp = nullptr;        ///< [pr_max_super64] max GDN surprise
     uint8_t* pr_lop3_sticky_super_age = nullptr;///< [H_kv, kMaxSuper64Smem] sticky cooldown age
-    // RI-582 v2_i4 Clamped Quadrupole SoA side-arrays (nullptr / 0 B when --splat-v2 off):
+    // v2_i4 Clamped Quadrupole SoA side-arrays (nullptr / 0 B when --splat-v2 off):
     uint8_t* pr_quad_u_i4 = nullptr;            ///< [H_kv, pr_max_pages, D/2] packed signed INT4 principal axis (128 B @ D=256)
     uint16_t* pr_quad_meta = nullptr;           ///< [H_kv, pr_max_pages, 4] FP16 {u_scale, r_para, r_perp, pad} (8 B)
+    // zero-DMA shadow hit-rate probe (nullptr / 0 B when --qsa-shadow-probe 0):
+    int32_t* pr_shadow_prev_sel = nullptr;      ///< [kSplatPrMaxBatch, H_kv, kSplatPrMaxSelPages + 1]
+    unsigned long long* pr_shadow_cnt = nullptr;///< [4]: total_cur, hits_prev, resident_cur, cold_hits_prev
 };
 
+// Host-side preflight. c is either the exact mirror or a private projection
+// through all prior sub-chunks of this session. No ring or CoW write here.
+inline bool ri716_fits(const HaroSplatKvState& st,int64_t c,int64_t p,int64_t n,int64_t room) {
+    if (!st.enabled) return true;
+    const int64_t width=haro::v095::ri708().pair_chunk;
+    const int64_t unit=st.cfg.page_router_host ? 64 : st.cfg.chunk_size;
+    if (p<0 || p>INT32_MAX || n<=0 || n>room || n>INT32_MAX-p ||
+        p>st.max_cells || n>st.max_cells-p || (width>0 && n>width) ||
+        unit<1 || st.cfg.recent_len<0 || n+st.cfg.recent_len+unit-1>st.cfg.hot_cap) return false;
+    if (!st.cfg.page_router_host) return true;
+    const int s=st.cfg.sink_len,R=st.cfg.hot_cap;
+    if (p<0 || p>INT32_MAX || n<=0 || n>room || n>INT32_MAX-p ||
+        p>st.max_cells || n>st.max_cells-p || uint64_t(n)>SIZE_MAX/16384u ||
+        s<0 || s>256 || R<=0 || c<s || (c>p && c>s) || (c-s)%64 ||
+        p+n-c>R || st.cfg.recent_len<0 || (c-s)/64>st.pr_max_pages) return false;
+    const int64_t avail=p+n-c-st.cfg.recent_len;
+    return avail<=0 || avail/64<=st.pr_max_pages-(c-s)/64;
+}
+
+struct Ri716Meter {
+    enum Part { Interior, Odd, Tail, Wait, Gather, Append, Final, FinalOdd, Route, Retrieve, Indirect, Staged, Merge, Hot734, Commit734 };
+    void* timer=nullptr;
+    int version=0, min_ring=INT32_MAX;
+    void (*edge)(void*,Part)=nullptr;
+    unsigned long long pairs=0, odd_rows=0, shared_slabs=0, v4_fallbacks=0;
+    unsigned long long interior_rows=0, tail_rows=0, staged=0, restaged=0, slot_reads=0;
+    unsigned long long final_calls=0, final_rows=0, final_pairs=0, final_odd=0;
+    unsigned long long ind_rows=0, stage_rows=0, head2_rows=0;
+    struct Stage723 { int64_t layer,p0,append,rows; bool q3; };
+    unsigned* fault723=nullptr;
+    static constexpr size_t ticket734=2u*(1u+kSplatPrMaxSelPages);
+    int32_t* trace723=nullptr;
+    size_t room723=0;
+    int64_t layer723=-1,append723=0;
+    std::vector<Stage723> log723;
+    unsigned long long calls723=0,q3calls723=0,rows723=0,odd723=0,declined723=0;
+    unsigned long long quad734=0,pipe734=0,sync734=0,rn734=0,hot734=0;
+    unsigned long long direct734=0,staged734=0,single734=0,declined734=0;
+    unsigned long long tries740=0, singleBatch740=0, branch740=0, shape740=0, shadow740=0;
+    unsigned long long backend740=0, guard740=0, splitSS740=0, legacy740=0, commits740=0;
+    unsigned long long ns740[3]{}, ss740=0, v2740=0, v3740=0, tree740=0, lop740=0, pairs740=0;
+    long long peak_live=0, peak_raw=0;
+    void begin(Part x) { if (edge) edge(timer,x); }
+};
 /// Exact byte budget for one QSA layer's HaroSplatKvState at `max_cells`.
 uint64_t haro_splat_kv_state_bytes(int64_t max_cells, const QsaShapes& s, const HaroSplatKvConfig& cfg);
 
@@ -373,14 +454,20 @@ int haro_splat_kv_attend_selftest(int n_cases, unsigned long long seed);
 /// (A14a'): times the attend variants (8/16/32 splits x 8/16 tokens in flight, v3) at 64K-like shapes; prints a
 /// line per shape; returns 0 (or -1 on a CUDA error).
 int haro_splat_kv_attend_bench(int reps);
+/// GPU layout, arithmetic, guard and differential tests.
+int haro_splat_hmma_selftest(bool v2=false);
+/// Probe the exact decoder images before session allocation or any prompt writes.
+bool haro_splat_hmma_preflight(int& selector, bool& scale_shift, int& ns, int& v3);
 /// : the interior prompt-read attention v2 (tokens in flight), v3 (tokens decoded once per block) and v4 (four
 /// heads a warp; also with two, bench only) against's kernel (HARO_SPLAT_PF_INTERIOR=v1|v2|v3|v4) on `n_cases` random
 /// cases, then (bench_reps > 0) all timed at the cold 64K read's launch shape. Prints a summary;
 /// returns the number of output words that differ (0 = identical), -1 on a CUDA error.
-int haro_splat_kv_pf_interior_selftest(int n_cases, unsigned long long seed, int bench_reps);
+int haro_splat_kv_pf_interior_selftest(int n_cases, unsigned long long seed, int bench_reps,bool test_tail=false);
 
 /// Resets sequence counters (`n_sal=0, n_splat=0, cold_end=sink_len, n_chunks=0`).
 void haro_splat_kv_reset_cuda(HaroSplatKvState& st, void* stream);
+bool haro_splat_ri572_shadow_probe_enabled();
+bool haro_splat_ri572_shadow_probe_snapshot(const HaroSplatKvState& st, unsigned long long (&out)[4]);
 
 /// Appends `T` contiguous FP32 (K, V) rows `[T, H_kv, D]` starting at position `p0` into FP16 hot sink/ring.
 /// Optional `gdn_delta_sq` (`[T]` FP32) carries squared GDN innovation norm ||delta_t||_2^2 for spillover.
@@ -391,7 +478,7 @@ void haro_splat_kv_append_batch_cuda(const HaroSplatKvState& st, const float* k_
 void haro_splat_kv_append_steps_cuda(const HaroSplatKvState& st, const float* k_f32, const float* v_f32,
                                      const int32_t* step_dev, int step_stride, int n_tok, void* stream);
 
-/// Copies one FP16 cell `src_pos -> dst_pos` inside hot sink/ring (for Vortex-D `commit_tree`).
+/// Copies one FP16 cell `src_pos -> dst_pos` inside hot sink/ring (for DFlash2 `commit_tree`).
 void haro_splat_kv_copy_cell_cuda(const HaroSplatKvState& st, int64_t src_pos, int64_t dst_pos, void* stream);
 
 /// Online GPU Cold-Chunk Compressor: compresses `[cold_pos0 .. cold_pos0 + chunk_size)` from `hot_ring`
@@ -427,6 +514,10 @@ inline constexpr int kSplatPrLanes = 4;
 /// (F6): stages for lanes 1 .. n_lanes-1 only (n_lanes = the --batch slots, at most kSplatPrLanes): a --batch 2
 /// needs one extra stage, not three. Returns the lanes usable (1 + the extra stages allocated).
 int haro_splat_kv_ensure_lanes(int n_head_kv, int n_lanes = kSplatPrLanes);
+/// opt-in 1M splat-guided copy drafting (default OFF, --splat-copy-draft 0|1, env HARO_SPLAT_COPY_DRAFT).
+bool haro_splat_ri560_copy_draft_enabled();
+bool haro_splat_ri560_copy_core_ids_d2h(const HaroSplatKvState& st, int32_t* host_dst36,
+                                        int32_t* owner_out, uint64_t* gen_out, void* stream);
 void haro_splat_kv_attn_decode_lane_cuda(const HaroSplatKvState& st, const float* q_f32,
                                          const int32_t* step_dev, int step_stride, int n_rows,
                                          const int32_t* tree_meta, const QsaShapes& s,
@@ -447,7 +538,7 @@ bool haro_splat_kv_cascade_window_on();
 int haro_splat_kv_attn_decode_cascade_cuda(const HaroSplatKvCascRun* runs, int n_runs, int shared_end, const QsaShapes& s, void* stream);
 void haro_splat_kv_cascade_tick();
 
-/// VM r106/r107/r108 RI-358b CoDA 100%-Lossless Speculative Host-KV Verification (--host-kv-coda auto|on|off|0|1, default 0).
+/// CoDA 100%-Lossless Speculative Host-KV Verification (--host-kv-coda auto|on|off|0|1, default 0).
 void haro_splat_flight_host_only();
 bool haro_splat_flight_leased(const HaroSplatKvState&);
 bool haro_splat_prepare_append(HaroSplatKvState&,int64_t);
@@ -462,11 +553,15 @@ void haro_splat_kv_coda_report();
 bool haro_splat_kv_coda_snapshot(uint64_t* out_host_lookups, uint64_t* out_coda_hits, uint64_t* out_coda_commits,
                                  uint64_t* out_dedup_pages, double* out_hit_rate, double* out_pcie_ratio);
 
-/// VM r109 RI-380B L2::evict_first Streaming Cache Hint for Cold Host-KV Gather (--l2-evict-first 0|1, default 0).
+/// L2::evict_first Streaming Cache Hint for Cold Host-KV Gather (--l2-evict-first 0|1, default 0).
 void haro_splat_kv_l2_evict_first_set_enabled(bool on);
 bool haro_splat_kv_l2_evict_first_enabled();
 
-/// VM r108/r109/r110/r111 RI-373 Fused LOP3.LUT KV Page Pre-Scorer (must be called BEFORE session_bytes()).
+/// -L2 streaming L2::evict_first hint for cold Host-RAM Splat-KV gather loops (--splat-evict-first 0|1, default 0).
+void haro_splat_kv_ri419_evict_first_set_enabled(bool on) noexcept;
+bool haro_splat_kv_ri419_evict_first_enabled() noexcept;
+
+/// Fused LOP3.LUT KV Page Pre-Scorer (must be called BEFORE session_bytes).
 void haro_splat_kv_lop3_scorer_set_enabled(bool on);
 bool haro_splat_kv_lop3_scorer_enabled();
 void haro_splat_kv_lop3_coda_sticky_set_enabled(bool on);
@@ -530,6 +625,7 @@ struct SplatPrefetch {
     const HaroSplatKvState* owner=nullptr;
     uint64_t generation=0;
     int64_t position=-1, rows=0;
+    int stage_cap723=0;
     int heads=0;
 };
 void splat_prefetch_begin(SplatPrefetch&,const HaroSplatKvState&,int64_t,int64_t,void*,void*);
@@ -542,7 +638,8 @@ void haro_splat_kv_prefill_attn_cuda(const HaroSplatKvState& st, const float* q_
                                      int64_t p0, int64_t T, bool is_tail_chunk,
                                      const QsaShapes& s, float* out_f32, void* stream,
                                      float* scratch = nullptr, const int32_t* steps_dev = nullptr,
-                                     int step_stride = 0, int max_scratch_rows = 0, SplatPrefetch* prefetch = nullptr);
+                                     int step_stride = 0, int max_scratch_rows = 0, SplatPrefetch* prefetch = nullptr,
+                                     Ri716Meter* meter = nullptr);
 
 /// (HARO_TAKT_TRACE=1): Reset & read accumulated GPU %globaltimer ms spent in `splat_pr_gather_pcie_kernel` (G4_dma_page_ms).
 void haro_splat_kv_takt_dma_reset();
@@ -552,7 +649,7 @@ double haro_splat_kv_takt_dma_ms_take();
 /// active Splat-Page-Router VRAM+pinned-Host pages or pure-VRAM Splat-KV4 tables up to `upto` tokens) into `dst`.
 bool haro_splat_kv_copy_state_cuda(const HaroSplatKvState& src, HaroSplatKvState& dst, int64_t upto, void* stream);
 
-/// RI-352 (HARO_SHADOW_RAM_FRAME=1, default OFF): Pump double-buffered contiguous Shadow RAM Frame for Splat-KV pages
+/// (HARO_SHADOW_RAM_FRAME=1, default OFF): Pump double-buffered contiguous Shadow RAM Frame for Splat-KV pages
 /// between decode steps using ShadowRamFrame<64> + Phase 121 r* solver + acquire/release epoch fencing.
 void haro_splat_shadow_frame_pump(HaroSplatKvState& st, uint64_t gpu_epoch);
 bool haro_splat_shadow_stats_snapshot(haro::core::ShadowRamMetrics* out);

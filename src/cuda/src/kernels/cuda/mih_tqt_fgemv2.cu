@@ -1401,7 +1401,7 @@ mih_grp_fgemv2_gu_fused_kernel(const MihLayerDispatch disp,
     }
 }
 
-// r88 4-Pillar Vortex-D (--vortex-moe-union 1): True single-load multi-slice fused Gate+Up kernel for KV=5/6/8.
+// r88 DFlash2 verification (--vortex-moe-union 1): True single-load multi-slice fused Gate+Up kernel for KV=5/6/8.
 // Loads each Gate & Up weight tile ONCE from VRAM/PCIe into SMEM and computes up to 4 slices (cnt <= 16 tokens)
 // against the already-decoded weights using SMEM accumulators acc_s[4][4][128] (0-ULP bit-exact, 0 spills/LDL/STL!).
 template <int KV>
@@ -1635,7 +1635,7 @@ unsigned long long* g_vortex_moe_tally_dev = nullptr;
 std::atomic<int> g_haro_l2_evict_first_flag{-1};
 std::atomic<int> g_haro_widem_dense_flag{-1};
 
-// Laptop r98 Sealed Pack (RI-421 .L2::evict_first + RI-377/RI-380/RI-354 LOP3/PRMT/SHF/REDUX + __match_any_sync).
+// Laptop r98 Sealed Pack (.L2::evict_first + LOP3/PRMT/SHF/REDUX + __match_any_sync).
 // Strictly opt-in (0 cost when default-OFF). Zero spills on sm_89 (ScaleShift=OFF).
 template <int KV>
 __global__ void __launch_bounds__(128, 2)
@@ -4998,7 +4998,7 @@ static int mih_expert_grouped_impl(const MihLayerDispatch& disp,
         if (compact_used && !mih_ref && !haro::v095::mih_requested() &&
             disp.base_resident && disp.res_tier == 0 && !disp.is_5trit &&
             disp.d_model == 2048 && disp.d_ff == 512 && disp.n_experts == 256 &&
-            (disp.kv == 4 || disp.kv == 5 || disp.kv == 6) &&
+            (disp.kv == 4 || disp.kv == 5 || disp.kv == 6 || disp.kv == 8) &&
             compact::resident_window(n_tok, cap_groups) && disp.base_expert_bytes % 16 == 0 &&
             aligned(disp.base_layer_dev) && aligned(scratch) && aligned(sv.tok_xb) && aligned(sv.tok_isig) &&
             aligned(sv.h_gate) && aligned(sv.h_up) && aligned(sv.xb_grp) && aligned(sv.isig_grp) &&
@@ -5025,6 +5025,7 @@ static int mih_expert_grouped_impl(const MihLayerDispatch& disp,
                 case 4: return launch(std::integral_constant<int,4>{});
                 case 5: return launch(std::integral_constant<int,5>{});
                 case 6: return launch(std::integral_constant<int,6>{});
+                case 8: return launch(std::integral_constant<int,8>{});
                 default: return 1;
             }
         }
@@ -5044,7 +5045,7 @@ static int mih_expert_grouped_impl(const MihLayerDispatch& disp,
                 case 8: haro_vortex_mih_gu_union_singleload_kernel<8><<<guf_grid, 128, 0, st>>>(disp, grp_ptr, grp_start, n_groups, ent_tok, sv.tok_xb, sv.tok_isig, sv.h_gate, sv.h_up, kHMask, kHXor); break;
                 default: return 1;
             }
-        } else if (haro::continuation::resident_shape(mih_ref, disp.base_resident, disp.kv == 4 || disp.kv == 5 || disp.kv == 6,
+        } else if (haro::continuation::resident_shape(mih_ref, disp.base_resident, disp.kv == 4 || disp.kv == 5 || disp.kv == 6 || disp.kv == 8,
                                                disp.d_model, disp.d_ff, disp.res_tier, n_tok) &&
             disp.base_layer_dev && disp.base_expert_bytes % 16 == 0 &&
             aligned(disp.base_layer_dev) && aligned(scratch) && aligned(sv.tok_xb) && aligned(sv.tok_isig) &&
@@ -5066,6 +5067,7 @@ static int mih_expert_grouped_impl(const MihLayerDispatch& disp,
                     }
 #endif
                     haro_mih_gu_2048x512_kernel<6, 2><<<guf_grid, 128, 0, st>>>(disp, grp_ptr, grp_start, n_groups, ent_tok, sv.tok_xb, sv.tok_isig, sv.h_gate, sv.h_up, kHMask, kHXor); break;
+                case 8: haro_mih_gu_2048x512_kernel<8, 2><<<guf_grid, 128, 0, st>>>(disp, grp_ptr, grp_start, n_groups, ent_tok, sv.tok_xb, sv.tok_isig, sv.h_gate, sv.h_up, kHMask, kHXor); break;
                 default: return 1;
             }
         } else if (!disp.base_resident && haro_vortex_moe_union_on() && n_tok >= 2 && (disp.kv == 5 || disp.kv == 6 || disp.kv == 8)) {
@@ -5799,18 +5801,44 @@ int mih_repack_tqt_layer_to_5trit_cuda(int kv, int n_experts, int d_model, int d
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 
+static int haro_mih_runtime_sm_arch() noexcept {
+    static const int arch = [] {
+        int dev = 0, maj = 0, min = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+            maj > 0) {
+            return maj * 10 + min;
+        }
+        return 89;
+    }();
+    return arch;
+}
+
 bool haro_mih_mma_prefill_v3_on() noexcept {
+    if (ri690_options().active() || ri690_options().v3()) return true; // CLI overrides cached tier/legacy selection
     static const bool on = [] {
         const char* v = std::getenv("HARO_MIH_MMA_PREFILL");
         const char* w = std::getenv("HARO_MIH_WIDEM_64");
+        const char* mc = std::getenv("HARO_MIH_MMA_V3_MAX_CTAM");
+        const char* vf = std::getenv("HARO_MIH_MMA_VERIFY");
+        const bool prefill_flag = (v != nullptr && v[0] == '1' && v[1] == '\0');
         const bool widem64 = (w != nullptr && w[0] == '1' && w[1] == '\0');
-        const bool enabled = (v != nullptr && v[0] == '1' && v[1] == '\0') || widem64;
+        const bool verify_on = (vf != nullptr && vf[0] == '1' && vf[1] == '\0');
+        int max_ctam = 128;
+        if (mc != nullptr && mc[0] != '\0') {
+            const int parsed = std::atoi(mc);
+            if (parsed == 32 || parsed == 64 || parsed == 128) max_ctam = parsed;
+        }
+        const int sm_arch = haro_mih_runtime_sm_arch();
+        const bool enabled = prefill_flag || widem64;
         if (enabled) {
+            const char* path = prefill_flag ? "prefill" : "widem64";
             std::fprintf(stderr,
-                         "haro mih-mma-v3: HARO_MIH_MMA_PREFILL=1 active "
-                         "(v3 wide-M kCtaM=16/32/64/128 widem_64=%d max_ctam=128 sm_89 ScaleShift=OFF, "
-                         "ldmatrix.x4 + XOR-swizzle + w_reg[8], HARO_MIH_MMA_VERIFY=0)\n",
-                         widem64 ? 1 : 0);
+                         "haro mih-mma-v3: path=%s prefill=%d widem_64=%d "
+                         "(v3 wide-M kCtaM=16/32/64/128 max_ctam=%d sm_%d ScaleShift=OFF, "
+                         "ldmatrix.x4 + XOR-swizzle + w_reg[8], verify=%d)\n",
+                         path, prefill_flag ? 1 : 0, widem64 ? 1 : 0, max_ctam, sm_arch, verify_on ? 1 : 0);
         }
         return enabled;
     }();
@@ -5818,6 +5846,7 @@ bool haro_mih_mma_prefill_v3_on() noexcept {
 }
 
 bool haro_mih_mma_on() noexcept {
+    if (ri690_options().active() || ri690_options().v3()) return true; // CLI overrides cached tier/legacy selection
     static const bool on = [] {
         if (haro_mih_mma_prefill_v3_on()) return true;
         const char* v = std::getenv("HARO_MIH_MMA");
@@ -5841,6 +5870,7 @@ bool haro_mih_mma_verify_on() noexcept {
 }
 
 bool haro_basis_persist_on() noexcept {
+    if (ri690_options().active() || ri690_options().v3()) return true; // CLI overrides cached tier/legacy selection
     static const bool on = [] {
         const char* vp = std::getenv("HARO_BASIS_PERSIST");
         return (vp != nullptr && vp[0] == '1' && vp[1] == '\0');
@@ -6056,7 +6086,7 @@ cudaError_t launch_v3_gu_bucket(const MihLayerDispatch& disp,
     const dim3 grid(static_cast<unsigned>((2 * disp.d_ff) / CTA_N), static_cast<unsigned>(n_tiles), 1u);
     constexpr unsigned kThr = static_cast<unsigned>(WARPS_M * WARPS_N * 32);
     if (indexed_src_dev != nullptr) {
-        constexpr size_t smem_b = mma_v2::v3_grouped_smem_bytes<CTA_M, CTA_N, STAGES, true>();
+        constexpr size_t smem_b = mma_v2::v3_grouped_smem_bytes<CTA_M, CTA_N, STAGES, true, KV>();
         auto* fn = &mma_v2::mih_mma_v3_grouped_prefill_indexed_gu_kernel<KV, CTA_M, CTA_N, WARPS_M, WARPS_N, STAGES, MIN_BLOCKS>;
         if constexpr (smem_b > 49152u) {
             static bool cfg = false;
@@ -6068,7 +6098,7 @@ cudaError_t launch_v3_gu_bucket(const MihLayerDispatch& disp,
         }
         fn<<<grid, kThr, smem_b, st>>>(disp, d_tiles, n_tiles, xs_f16, indexed_src_dev, gu_f32);
     } else {
-        constexpr size_t smem_b = mma_v2::v3_grouped_smem_bytes<CTA_M, CTA_N, STAGES, false>();
+        constexpr size_t smem_b = mma_v2::v3_grouped_smem_bytes<CTA_M, CTA_N, STAGES, false, KV>();
         auto* fn = &mma_v2::mih_mma_v3_grouped_prefill_kernel<KV, CTA_M, CTA_N, WARPS_M, WARPS_N, STAGES, true, MIN_BLOCKS>;
         if constexpr (smem_b > 49152u) {
             static bool cfg = false;
@@ -6093,7 +6123,7 @@ cudaError_t launch_v3_down_bucket(const MihLayerDispatch& disp,
     if (n_tiles <= 0) return cudaSuccess;
     const dim3 grid(static_cast<unsigned>(disp.d_model / CTA_N), static_cast<unsigned>(n_tiles), 1u);
     constexpr unsigned kThr = static_cast<unsigned>(WARPS_M * WARPS_N * 32);
-    constexpr size_t smem_b = mma_v2::v3_grouped_smem_bytes<CTA_M, CTA_N, STAGES, false>();
+    constexpr size_t smem_b = mma_v2::v3_grouped_smem_bytes<CTA_M, CTA_N, STAGES, false, KV>();
     auto* fn = &mma_v2::mih_mma_v3_grouped_prefill_kernel<KV, CTA_M, CTA_N, WARPS_M, WARPS_N, STAGES, false, MIN_BLOCKS>;
     if constexpr (smem_b > 49152u) {
         static bool cfg = false;
@@ -6181,7 +6211,784 @@ int dispatch_v3_buckets(const MihLayerDispatch& disp,
         default: return 1;
     }
 }
+
+// This path is entered only by the chunk-major base MIH1 prefill.
+// The chip must support integer m16n8k32. The normal verifier never calls it.
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+using Ri690Tile = mma_v2::MihMmaMTile;
+struct Ri690Completion {
+    unsigned fault;
+    unsigned bad_row_plus_one[2], recovered[2], max_shift[2]; // GU token / routed DOWN row
+    unsigned gu[3], down[3]; // Actual output CTAs, indexed by height.
+    unsigned gu_rows, down_rows, checks;
+};
+
+__device__ __forceinline__ unsigned ri690_pack4(unsigned c0, unsigned c1) {
+    unsigned a,b,out;
+    // +/-4 around 48. Half ULP = 1/32. Low byte = signed RNE(32*c).
+    asm("add.rn.f16x2 %0, %1, %2;" : "=r"(a) : "r"(c0), "r"(0x52005200u));
+    asm("add.rn.f16x2 %0, %1, %2;" : "=r"(b) : "r"(c1), "r"(0x52005200u));
+    asm("prmt.b32 %0, %1, %2, 0x6420;" : "=r"(out) : "r"(a), "r"(b));
+    return out;
+}
+
+template<int KV>
+__device__ __forceinline__ unsigned ri690_word(const uint32_t* w, int s) {
+    // tqt_step_f16x2 wraps at TqtRate<KV>::words_per_block = 2*KV.
+    using namespace haro::mih_mma_v2;
+    return ri690_pack4(tqt_step_f16x2<KV>(w,s), tqt_step_f16x2<KV>(w,s+1));
+}
+
+__device__ __forceinline__ void ri690_mma(int4& c, unsigned a0,unsigned a1,unsigned a2,
+                                          unsigned a3,unsigned b0,unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+r"(c.x), "+r"(c.y), "+r"(c.z), "+r"(c.w)
+                 : "r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1));
+#else
+    asm volatile("trap;");
+#endif
+}
+
+// One x-CTA owns one entire row. Warp b owns signed Walsh
+// block b. HW_INVARIANT: 512 threads for 2048 features, 128 for 512.
+// Grid.x uses the full int32 row ABI. No product T*8 goes through grid.y,
+// a 16-bit slot, or a byte offset in signed int. No row crosses a CTA.
+//
+// R1 fault bit 1 was an all-ones HALF exponent, not a row-count flag.
+// Reject nonfinite data. For finite Walsh values beyond binary16 range,
+// use a common power-of-two exponent for the whole row. Both half and A8
+// views see the same RNE value. Restore exactly once AFTER its projection,
+// including the cold HMMA strips, before SiLU or the weighted combine.
+// Only exceptional rows change rounding. Do not saturate or discard them.
+template<bool IsDown, int Sub>
+__global__ void __launch_bounds__((IsDown?128:512)) ri690_pack(
+        const uint16_t* __restrict__ mixed, const float* __restrict__ gu,
+        uint16_t* __restrict__ half_view, uint32_t* __restrict__ byte_view,
+        float* __restrict__ d, unsigned* __restrict__ shifts,
+        const int32_t* __restrict__ raw_routes, int32_t* __restrict__ routes,
+        Ri690Completion* done) {
+    using namespace haro::mih_mma_v2;
+    static_assert(Sub==0 || Sub==1);
+    constexpr unsigned side=IsDown?1u:0u;
+    constexpr size_t K=IsDown?512:2048;
+    const unsigned lane=threadIdx.x&31, row=blockIdx.x;
+    if constexpr (!IsDown) {
+        // Validate the grouped gather before any __ldg or cp.async uses it.
+        // The host contract proves rows == 8 * unique, one CTA per unique.
+        if (threadIdx.x<8) {
+            const size_t i=size_t(row)*8+threadIdx.x;
+            const int32_t tok=raw_routes[i];
+            const bool valid=unsigned(tok)<gridDim.x;
+            if (!valid) { atomicOr(&done->fault,64u); atomicCAS(&done->bad_row_plus_one[0],0u,unsigned(i)+1); }
+            routes[i]=valid?tok:0;
+        }
+    }
+    const size_t block=size_t(row)*(K/128)+(threadIdx.x>>5);
+    const size_t pos=block*128+lane*4;
+    float v[4];
+    unsigned bad=0;
+    if constexpr (IsDown) {
+        const size_t ix=pos+size_t(row)*K;
+        const float4 g=__ldg(reinterpret_cast<const float4*>(gu+ix));
+        const float4 u=__ldg(reinterpret_cast<const float4*>(gu+ix+K));
+        // Check source bits as well as the post-SiLU values, even with fast math.
+        if ((__float_as_uint(g.x)&0x7fffffffu)>=0x7f800000u ||
+            (__float_as_uint(g.y)&0x7fffffffu)>=0x7f800000u ||
+            (__float_as_uint(g.z)&0x7fffffffu)>=0x7f800000u ||
+            (__float_as_uint(g.w)&0x7fffffffu)>=0x7f800000u ||
+            (__float_as_uint(u.x)&0x7fffffffu)>=0x7f800000u ||
+            (__float_as_uint(u.y)&0x7fffffffu)>=0x7f800000u ||
+            (__float_as_uint(u.z)&0x7fffffffu)>=0x7f800000u ||
+            (__float_as_uint(u.w)&0x7fffffffu)>=0x7f800000u) bad=1;
+        v[0]=mma_v2::silu_mul_f32(g.x,u.x); v[1]=mma_v2::silu_mul_f32(g.y,u.y);
+        v[2]=mma_v2::silu_mul_f32(g.z,u.z); v[3]=mma_v2::silu_mul_f32(g.w,u.w);
+    } else {
+        const uint2 raw=__ldg(reinterpret_cast<const uint2*>(mixed+pos));
+        v[0]=h2f_u16(uint16_t(raw.x)); v[1]=h2f_u16(uint16_t(raw.x>>16));
+        v[2]=h2f_u16(uint16_t(raw.y)); v[3]=h2f_u16(uint16_t(raw.y>>16));
+#pragma unroll
+        for (int j=0;j<4;++j)
+            if ((__float_as_uint(v[j])&0x7fffffffu)>=0x7f800000u) bad=1;
+    }
+    mma_v2::warp_wht128_sign_f32_inplace(lane,v);
+    unsigned shift=0;
+#pragma unroll
+    for (int j=0;j<4;++j) {
+        const unsigned a=__float_as_uint(v[j])&0x7fffffffu;
+        if (a>=0x7f800000u) bad|=16u;
+        // HW_INVARIANT: 65520 is the first RNE half infinity, float 0x477ff000.
+        // Bring its binade to exponent 14, so rounding never reaches 65520.
+        else if (a>=0x477ff000u) {
+            const unsigned need=(a>>23)-(127u+14u);
+            if (need>shift) shift=need;
+        }
+    }
+    __shared__ unsigned row_shift;
+    if (__syncthreads_or((shift|bad)!=0)) {
+        if (threadIdx.x==0) row_shift=0;
+        __syncthreads();
+        if (bad) {
+            atomicOr(&done->fault,bad);
+            atomicCAS(&done->bad_row_plus_one[side],0u,row+1u);
+        }
+        if (shift) atomicMax(&row_shift,shift);
+        __syncthreads();
+        shift=row_shift;
+        const float scale=__uint_as_float((127u-shift)<<23);
+#pragma unroll
+        for (int j=0;j<4;++j) v[j]=__fmul_rn(v[j],scale);
+        if (!threadIdx.x && shift) {
+            atomicAdd(&done->recovered[side],1u);
+            atomicMax(&done->max_shift[side],shift);
+        }
+    }
+    if (!threadIdx.x) shifts[row]=shift;
+    uint32_t lo=0,hi=0;
+    float peak=0;
+#pragma unroll
+    for (int j=0;j<4;++j) {
+        const unsigned h=f2h_u16(v[j]);
+        if ((h&0x7c00u)==0x7c00u) bad|=32u;
+        if (j<2) lo|=h<<(16*j);
+        else hi|=h<<(16*(j-2));
+        v[j]=h2f_u16(uint16_t(h));
+        peak=fmaxf(peak,fabsf(v[j]));
+    }
+    if (bad) {
+        atomicOr(&done->fault,bad);
+        atomicCAS(&done->bad_row_plus_one[side],0u,row+1u);
+    }
+    // The fault latch rejects the entire layer before publication.
+    if (__any_sync(0xffffffffu,bad!=0)) { lo=hi=0; peak=0; }
+    *reinterpret_cast<uint2*>(half_view+pos)=make_uint2(lo,hi);
+    if constexpr (Sub==1) {
+#pragma unroll
+        for (int k=16;k;k>>=1)
+            peak=fmaxf(peak,__shfl_xor_sync(0xffffffffu,peak,k,32));
+        unsigned pack=0;
+        if (peak>0) {
+#pragma unroll
+            for (int j=0;j<4;++j) {
+                const int q=__float2int_rn(__fdiv_rn(__fmul_rn(127.f,v[j]),peak));
+                pack|=(unsigned(q)&255u)<<(8*j);
+            }
+        }
+        byte_view[pos/4]=pack;
+        if (lane==0) d[block]=__fdiv_rn(peak,4064.f);
+    }
+}
+
+// One thread per output row. No scan of normal activations. GU indexes
+// shifts by original token (including repeated routes), DOWN by output row.
+__global__ void ri690_restore(float* out,const unsigned* shifts,const int32_t* src,
+                              unsigned unique,unsigned rows,Ri690Completion* done) {
+    const unsigned r=blockIdx.x*blockDim.x+threadIdx.x;
+    if (r>=rows) return;
+    const unsigned ix=src?unsigned(src[r]):r;
+    if (ix>=(src?unique:rows)) { atomicOr(&done->fault,64u); return; }
+    const unsigned shift=shifts[ix];
+    if (!shift) return;
+    if (shift>113) { atomicOr(&done->fault,128u); return; } // HW_INVARIANT: 127 - 14
+    const float scale=__uint_as_float((127u+shift)<<23);
+    const unsigned ld=src?1024:2048;
+    float* y=out+size_t(r)*ld;
+#pragma unroll 1
+    for (unsigned i=0;i<ld;++i) {
+        const float a=__fmul_rn(y[i],scale);
+        if ((__float_as_uint(a)&0x7fffffffu)>=0x7f800000u) {
+            atomicOr(&done->fault,256u);
+            atomicCAS(&done->bad_row_plus_one[src?0:1],0u,r+1u);
+        }
+        y[i]=a;
+    }
+}
+
+// One H128 stage. Use aligned async copies for activation and code words.
+// HW_INVARIANT: four-byte SM banks, 32 banks/warp. Shared A words xor
+// 4*(r mod 8) on both sides, so (g,j) addresses 32 banks at each read.
+template<int KV,int M,int N,int Sub>
+struct alignas(16) Ri690Stage {
+    static constexpr int pitch=(KV==8?16:12);
+    static_assert(pitch>=2*KV);
+    uint32_t x[M][32];
+    uint32_t w[N][pitch];
+    float d[Sub][M];
+    uint16_t s[N];
+};
+static_assert(sizeof(Ri690Stage<6,64,32,1>)*2==20096);
+static_assert(sizeof(Ri690Stage<6,128,32,1>)*2==36992);
+static_assert(sizeof(Ri690Stage<8,128,64,1>)*2<=49152); // HW_INVARIANT: static CTA SMEM
+
+template<int KV,int M,int N,int Sub,bool GU,bool Copy738>
+__device__ __forceinline__ void ri690_stage(
+        Ri690Stage<KV,M,N,Sub>& buf, const uint32_t* x, const float* d, const int* src,
+        int off,int live,const uint8_t* codes,const uint16_t* scales,
+        int block,Ri690Completion* done) {
+    using namespace haro::mih_mma_v2;
+    constexpr int NB=GU?16:4;
+    constexpr int threads=M==128?256:128;
+    const int tid=threadIdx.x;
+    for (int i=tid;i<M*8;i+=threads) {
+        const int r=i>>3, chunk=i&7;
+        uint32_t* dst=&buf.x[r][4*(chunk^(r&7))];
+        if (r<live) {
+            const int tok=GU?src[r]:off+r;
+            cp_async_16(dst,x+((size_t(tok)*NB+block)*32+chunk*4));
+        } else *reinterpret_cast<uint4*>(dst)=make_uint4(0,0,0,0);
+    }
+    if (tid<M) {
+        const int tok=GU?src[tid]:off+tid;
+#pragma unroll
+        for (int q=0;q<Sub;++q)
+            buf.d[q][tid]=tid<live ? __ldg(d+(size_t(tok)*NB+block)*Sub+q) : 0.f;
+    }
+    if constexpr (Copy738) {
+        static_assert(KV==5 && M==64 && N==32 && Sub==1 && NB%2==0);
+        static_assert(sizeof(buf.w[0])==48 && sizeof(buf)==10048);
+        // HW_INVARIANT: each 40-byte payload alternates between two alignments.
+        // The odd row's eight-byte prefix is padding, outside the circular payload.
+        const int bias=8*(block&1);
+        if (tid<64) {
+            const int r=tid>>1, a=bias+16*(tid&1);
+            uint8_t* dst=reinterpret_cast<uint8_t*>(buf.w[r])+bias;
+            cp_async_16(dst+a,codes+40*(r*NB+block)+a);
+        }
+        if (tid<32) {
+            const int r=tid, a=bias ? 0 : 32;
+            uint8_t* dst=reinterpret_cast<uint8_t*>(buf.w[r])+bias;
+            cp_async_8(dst+a,codes+40*(r*NB+block)+a);
+        }
+    } else {
+        constexpr int unit=(KV%2)?8:16;
+        constexpr int chunks=KV*8/unit;
+        for (int i=tid;i<N*chunks;i+=threads) {
+            const int r=i/chunks, chunk=i%chunks;
+            const uint8_t* p=codes+(r*NB+block)*KV*8+chunk*unit;
+            if constexpr (unit==16) cp_async_16(&buf.w[r][chunk*4],p);
+            else cp_async_8(&buf.w[r][chunk*2],p);
+        }
+    }
+    if (tid<N) {
+        uint16_t h=__ldg(scales+tid*NB+block);
+        if ((h&0x7c00u)==0x7c00u) { atomicOr(&done->fault,2u); h=0; }
+        buf.s[tid]=h;
+    }
+    cp_async_commit();
+}
+
+__device__ __forceinline__ void ri690_epilogue(float4& a,int4 z,
+                                                 float x0,float x1,float s0,float s1) {
+    a.x=__fmaf_rn(float(z.x),__fmul_rn(s0,x0),a.x);
+    a.y=__fmaf_rn(float(z.y),__fmul_rn(s1,x0),a.y);
+    a.z=__fmaf_rn(float(z.z),__fmul_rn(s0,x1),a.z);
+    a.w=__fmaf_rn(float(z.w),__fmul_rn(s1,x1),a.w);
+}
+
+template<int KV,int M,bool GU,int Sub,bool Copy738=false>
+__global__ void __launch_bounds__((M==128?256:128),(M==128?2:4))
+ri690_imma(const MihLayerDispatch disp,const Ri690Tile* __restrict__ tiles,
+           const uint32_t* __restrict__ x,const float* __restrict__ d,
+           const int32_t* __restrict__ src,float* __restrict__ out,Ri690Completion* done) {
+    using namespace haro::mih_mma_v2;
+    constexpr int N=(!GU && M==128)?64:32;
+    constexpr int NB=GU?16:4, LD=GU?1024:2048;
+    constexpr int U=(M==128?64:M)/16, V=N/32;
+    constexpr int bucket=M==128?2:M==64?1:0;
+    static_assert(Sub==1, "R2 emits A8/128 only");
+    __shared__ Ri690Stage<KV,M,N,Sub> sm[2];
+    __shared__ int sources[GU?M:1];
+    const int tid=threadIdx.x, warp=tid>>5, g=(tid&31)>>2, j=tid&3;
+    const int r0=(warp>>2)*64+g, c0=(warp&3)*(N/4);
+    const uint4 meta=__ldg(reinterpret_cast<const uint4*>(tiles)+blockIdx.y);
+    const int off=int(meta.z), live=int(meta.w);
+    const int nout=blockIdx.x*N, role=GU?nout/512:2, n=GU?nout%512:nout;
+    const uint8_t* base=reinterpret_cast<const uint8_t*>(uint64_t(meta.x)|(uint64_t(meta.y)<<32));
+    const uint8_t* codes=base+disp.base_codes_off[role]+n*NB*8*KV;
+    const uint16_t* scales=reinterpret_cast<const uint16_t*>(base+disp.base_scales_off[role])+n*NB;
+    if constexpr (GU) {
+        if (tid<M) sources[tid]=tid<live ? __ldg(src+off+tid) : 0;
+        __syncthreads();
+    }
+    ri690_stage<KV,M,N,Sub,GU,Copy738>(sm[0],x,d,sources,off,live,codes,scales,0,done);
+    float4 acc[V][U]={};
+#pragma unroll 1
+    for (int b=0;b<NB;++b) {
+        if (b+1<NB) {
+            ri690_stage<KV,M,N,Sub,GU,Copy738>(sm[(b+1)&1],x,d,sources,off,live,codes,scales,b+1,done);
+            cp_async_wait_group<1>();
+        } else cp_async_wait_group<0>();
+        __syncthreads();
+        const auto& cur=sm[b&1];
+#pragma unroll
+        for (int v=0;v<V;++v) {
+            const int col=c0+v*8;
+            const uint32_t* w=cur.w[col+g]+(Copy738 ? 2*(b&1) : 0);
+            const float s0=h2f_u16(cur.s[col+2*j]),s1=h2f_u16(cur.s[col+2*j+1]);
+            // Reset here, never across two blocks with different scales.
+            int4 dot[U]={};
+#pragma unroll
+            for (int u=0;u<4;++u) {
+                const int step=16*u+2*j;
+                const unsigned b0=ri690_word<KV>(w,step), b1=ri690_word<KV>(w,step+8);
+                const int word=(8*u+j)^(4*(g&7));
+#pragma unroll
+                for (int i=0;i<U;++i) {
+                    const int r=r0+16*i;
+                    ri690_mma(dot[i],cur.x[r][word],cur.x[r+8][word],
+                              cur.x[r][word^4],cur.x[r+8][word^4],b0,b1);
+                }
+            }
+            if constexpr (Sub==1) {
+#pragma unroll
+                for (int i=0;i<U;++i) {
+                    const int r=r0+16*i;
+                    ri690_epilogue(acc[v][i],dot[i],cur.d[0][r],cur.d[0][r+8],s0,s1);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int v=0;v<V;++v) {
+        const int col=nout+c0+8*v+2*j;
+#pragma unroll
+        for (int i=0;i<U;++i) {
+            const int r=r0+16*i;
+            const float4 a=acc[v][i];
+            if (r<live) *reinterpret_cast<float2*>(out+size_t(off+r)*LD+col)=make_float2(a.x,a.y);
+            if (r+8<live) *reinterpret_cast<float2*>(out+size_t(off+r+8)*LD+col)=make_float2(a.z,a.w);
+        }
+    }
+    // Retire after all warps write the output. Counts alone never certify SASS.
+    __syncthreads();
+    if (!tid) {
+        atomicAdd(GU?&done->gu[bucket]:&done->down[bucket],1u);
+        if (!blockIdx.x) atomicAdd(GU?&done->gu_rows:&done->down_rows,unsigned(live));
+    }
+}
+
+// The stock half kernels clamp nonfinite scales. Fail the experiment
+// instead. Check only roles that do not already check inside IMMA.
+__global__ void ri690_scales(const MihLayerDispatch disp,const Ri690Tile* tiles,
+                            int cold,bool ig,bool id,Ri690Completion* status) {
+    const int t=blockIdx.x, role=blockIdx.y;
+    if (t>=cold && (role<2?ig:id)) return;
+    const auto* raw=reinterpret_cast<const uint8_t*>(tiles[t].addr)+disp.base_scales_off[role];
+    const auto* s=reinterpret_cast<const uint16_t*>(raw);
+    unsigned bad=0;
+    // 2048*512/128 FP16 scales per projection.
+    for (int i=threadIdx.x;i<8192;i+=blockDim.x)
+        bad|=((__ldg(s+i)&0x7c00u)==0x7c00u);
+    if (bad) atomicOr(&status->fault,8u);
+}
+
+// Independent scalar products at strip corners. Re-derive q with cvt.rni,
+// start from the FP16 view and reduce across warp lanes, bypassing both the
+// byte staging and the MMA fragments. Run on the first packet per shape.
+__global__ void ri690_check(const MihLayerDispatch disp,const Ri690Tile* tiles,
+        const uint16_t* half_view,const int32_t* src,const float* out,
+        int sub,Ri690Completion* status) {
+    using namespace haro::mih_mma_v2;
+    const int warp=threadIdx.x>>5, lane=threadIdx.x&31;
+    const auto tile=tiles[blockIdx.x];
+    const bool gu=src!=nullptr;
+    const int K=gu?2048:512, ld=gu?1024:2048;
+    const int row=tile.row_off+((warp&1)?tile.row_cnt-1:0);
+    const int tok=gu?src[row]:row;
+    const int out_c=(warp>>1)*(ld-1);
+    const int role=gu?out_c/512:2;
+    const uint8_t* p=reinterpret_cast<const uint8_t*>(tile.addr);
+    float result=0;
+    for (int b=0;b<K/128;++b) {
+        const int ix=(gu?out_c%512:out_c)*(K/128)+b;
+        const auto* w=reinterpret_cast<const uint32_t*>(p+disp.base_codes_off[role])+ix*(2*disp.kv);
+        const float s=h2f_u16(reinterpret_cast<const uint16_t*>(p+disp.base_scales_off[role])[ix]);
+        for (int part=0;part<sub;++part) {
+            float peak=0;
+            int sum=0;
+            for (int r=0;r<4/sub;++r) {
+                const int h=(part*(4/sub)+r)*32+lane;
+                const float val=h2f_u16(half_view[size_t(tok)*K+128*b+h]);
+                peak=fmaxf(peak,fabsf(val));
+            }
+#pragma unroll
+            for (int i=16;i;i>>=1) peak=fmaxf(peak,__shfl_xor_sync(0xffffffffu,peak,i));
+            for (int r=0;r<4/sub;++r) {
+                const int h=(part*(4/sub)+r)*32+lane;
+                const float val=h2f_u16(half_view[size_t(tok)*K+128*b+h]);
+                const int qi=peak>0 ? __float2int_rn(__fdiv_rn(127.f*val,peak)) : 0;
+                const int bit=(h/2)*disp.kv, lo=bit/32, hi=(lo+1)%(2*disp.kv);
+                const unsigned v=__funnelshift_r(w[lo],w[hi],bit&31);
+                const unsigned pair=disp.kv==4?c2_pair_f16x2<4>(v):disp.kv==5?c2_pair_f16x2<5>(v):
+                    disp.kv==6?c2_pair_f16x2<6>(v):c2_pair_f16x2<8>(v);
+                const int qw=__float2int_rn(32.f*h2f_u16(uint16_t(pair>>(16*(lane&1)))));
+                sum+=qw*qi;
+            }
+#pragma unroll
+            for (int i=16;i;i>>=1) sum+=__shfl_xor_sync(0xffffffffu,sum,i);
+            result=__fmaf_rn(float(sum),__fmul_rn(s,__fdiv_rn(peak,4064.f)),result);
+        }
+    }
+    if (!lane) {
+        if (!isfinite(result) || result!=out[size_t(row)*ld+out_c]) atomicOr(&status->fault,4u);
+        atomicAdd(&status->checks,1u);
+    }
+}
+
+struct Ri690Span { int pos=0,n=0; };
+struct Ri690Queue {
+    Ri690Span cold[4], hot[3];
+    int live=0;
+    unsigned probe_gu=0,probe_down=0;
+};
+struct Ri690Totals {
+    unsigned long long entries=0;
+    long long layers=0,rows=0,eligible=0,gu[3]{},dn[3]{},gu_rows=0,dn_rows=0;
+    long long guarded_layers=0, guarded_rows=0, partial_layers=0;
+    long long gu_cta=0,dn_cta=0,checks=0,views=0;
+    unsigned max_rows=0,max_tokens=0,peak_shift[2]{};
+    long long rescued[2]{}, scratch_peak=0;
+    int kv=0;
+    unsigned probed_gu[9]{},probed_down[9]{}; // MIH1 wire ids 4/5/6/8
+    unsigned long long copy738[2]{};
+    double ms[6]{};
+};
+thread_local Ri690Totals ri690_totals;
+
+template<bool GU>
+static bool ri738_admit() {
+    static thread_local int checked=-1;
+    int device=-1,blocks=0;
+    if (cudaGetDevice(&device)!=cudaSuccess) return false;
+    if (device==checked) return true;
+    cudaFuncAttributes a{};
+    if (cudaFuncGetAttributes(&a,ri690_imma<5,64,GU,1,true>)!=cudaSuccess ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,ri690_imma<5,64,GU,1,true>,128,0)!=cudaSuccess)
+        return false;
+    const bool ok=a.binaryVersion>=80 && a.maxThreadsPerBlock>=128 && a.numRegs>0 && a.numRegs<=128 &&
+                  a.localSizeBytes==0 && a.sharedSizeBytes==(GU?20352u:20096u) && blocks>=4;
+    std::fprintf(stderr,"RI738_RESOURCE role=%s regs=%d smem=%zu local=%zu blocks_per_sm=%d usable=%d\n",
+        GU?"gu":"down",a.numRegs,size_t(a.sharedSizeBytes),size_t(a.localSizeBytes),blocks,int(ok));
+    if (ok) checked=device;
+    return ok;
+}
+
+// HW_INVARIANT: split the grid at CUDA's y-dimension limit, not the
+// input or expert count. No tile queue is truncated.
+template<int KV, int M, bool GU, int Sub>
+cudaError_t ri690_launch(const MihLayerDispatch& d,const Ri690Tile* tile,int count,
+        const uint16_t* half_view,const uint32_t* a,const float* scales,
+        const int32_t* index,float* y,Ri690Completion* status,
+        bool integer,bool probe,cudaStream_t st) {
+    constexpr int N=(!GU && M==128)?64:32;
+    while (count) {
+        const int n=std::min(count,65535);
+        const dim3 grid((GU?1024:2048)/N,n);
+        if constexpr (M==16) {
+            if (integer) return cudaErrorInvalidValue;
+            if constexpr (GU)
+                mma_v2::mih_mma_v2_grouped_prefill_indexed_gu_kernel<KV,16,32,4>
+                    <<<grid,128,0,st>>>(d,tile,n,half_view,index,y);
+            else
+                mma_v2::mih_mma_v2_grouped_prefill_kernel<KV,16,32,4,false>
+                    <<<grid,128,0,st>>>(d,tile,n,half_view,y);
+        } else if (integer) {
+            if constexpr (KV==5 && M==64 && Sub==1) {
+                if (ri690_options().kv5_copy_m64) {
+                    ri690_imma<5,64,GU,1,true><<<grid,128,0,st>>>(d,tile,a,scales,index,y,status);
+                    ri690_totals.copy738[GU?0:1]+=n;
+                } else {
+                    ri690_imma<KV,M,GU,Sub><<<grid,128,0,st>>>(d,tile,a,scales,index,y,status);
+                }
+            } else {
+                ri690_imma<KV,M,GU,Sub><<<grid,(M==128?256:128),0,st>>>
+                    (d,tile,a,scales,index,y,status);
+            }
+            if (probe) {
+                if (cudaGetLastError()!=cudaSuccess) return cudaErrorLaunchFailure;
+                ri690_check<<<n,128,0,st>>>(d,tile,half_view,index,y,Sub,status);
+            }
+        } else {
+            constexpr int WM=M==128?2:1, stages=M==32?3:2, min_blocks=M==128?1:2;
+            cudaError_t rc;
+            if constexpr (GU)
+                rc=launch_v3_gu_bucket<KV,M,N,WM,4,stages,min_blocks>(d,tile,n,half_view,index,y,st);
+            else
+                rc=launch_v3_down_bucket<KV,M,N,WM,4,stages,min_blocks>(d,tile,n,half_view,y,st);
+            if (rc!=cudaSuccess) return rc;
+        }
+        if (cudaGetLastError()!=cudaSuccess) return cudaErrorLaunchFailure;
+        count-=n; tile+=n;
+    }
+    return cudaSuccess;
+}
+
+template<int KV,bool GU,int Sub>
+bool ri690_project(const MihLayerDispatch& d,const Ri690Queue& q,const Ri690Tile* tiles,
+        const uint16_t* half_view,const uint32_t* a,const float* scales,
+        const int32_t* index,float* y,Ri690Completion* status,
+        bool integer,cudaEvent_t after_hot,cudaStream_t st) {
+    const unsigned probes=GU?q.probe_gu:q.probe_down;
+    auto run=[&](auto height,Ri690Span s,bool use_i,bool probe) {
+        constexpr int H=decltype(height)::value;
+        return ri690_launch<KV,H,GU,Sub>(d,tiles+s.pos,s.n,half_view,a,scales,index,y,
+                                         status,use_i,probe,st)==cudaSuccess;
+    };
+    using H128=std::integral_constant<int,128>;
+    using H64=std::integral_constant<int,64>;
+    using H32=std::integral_constant<int,32>;
+    using H16=std::integral_constant<int,16>;
+    return run(H128{},q.hot[2],integer,probes&4) &&
+           run(H64{}, q.hot[1],integer,probes&2) &&
+           run(H32{}, q.hot[0],integer,probes&1) &&
+           cudaEventRecord(after_hot,st)==cudaSuccess &&
+           run(H128{},q.cold[3],false,false) &&
+           run(H64{}, q.cold[2],false,false) &&
+           run(H32{}, q.cold[1],false,false) &&
+           run(H16{}, q.cold[0],false,false);
+}
+
+struct Ri690Events {
+    cudaStream_t stream;
+    cudaEvent_t ev[7]{};
+    bool pending=false;
+    explicit Ri690Events(cudaStream_t s):stream(s){}
+    bool init() {
+        for (auto& e:ev) if (cudaEventCreate(&e)!=cudaSuccess) return false;
+        return true;
+    }
+    ~Ri690Events() {
+        if (pending) (void)cudaStreamSynchronize(stream);
+        for (auto e:ev) if (e) (void)cudaEventDestroy(e);
+    }
+};
+
+// prefill.cpp builds src from ordered token indices in [0,T).
+// Qwen4 dimensions are the wire geometry. The old output buffers are
+// disjoint and re-used only over dead lifetimes (prefill.cpp 3369-74).
+template<int KV>
+int ri690_layer(const MihLayerDispatch& disp, const int32_t* order, int groups,
+        const int32_t* off,const int32_t* cnt,const uint16_t* mixed,const int32_t* src,
+        int rows,int unique,uint16_t* xs,float* gu,uint16_t* hh,float* dm,
+        cudaStream_t st,MihPrefillMap* resolved,
+        void (*edge)(void*,int),void* cookie) {
+    const auto opt=ri690_options();
+    // HW_INVARIANT: an entire layer must have a device allocation, or an explicit
+    // slot certificate for every expert. Unknown resolution fails closed to HMMA.
+    const bool resident=resolved ? resolved->ri708_full : (disp.base_resident && disp.base_layer_dev);
+    const bool blocked=opt.resident_only && !resident && (opt.gu || opt.down);
+    if (disp.d_model!=2048 || disp.d_ff!=512 || unique<=0 || unique>rows ||
+        int64_t(unique)*8!=rows || (reinterpret_cast<uintptr_t>(xs)&15u) ||
+        !disp.base_expert_bytes || !haro::kernels::v095::tensor_device()) return 1;
+    for (int role=0;role<3;++role) {
+        const auto bo=disp.base_codes_off[role], so=disp.base_scales_off[role];
+        if (bo%16 || so%2 || bo>disp.base_expert_bytes || so>disp.base_expert_bytes ||
+            8192u*8u*KV>disp.base_expert_bytes-bo || 8192u*2u>disp.base_expert_bytes-so) return 1;
+    }
+    if constexpr (KV==5) {
+        if (opt.kv5_copy_m64 && !blocked) {
+            // All offsets and bounds were checked above. Sorted order is not a wire assumption.
+            if (disp.base_expert_bytes!=1032192ull) return 1;
+            for (int i=0;i<6;++i) for (int j=i+1;j<6;++j) {
+                const uint64_t a=i<3 ? disp.base_codes_off[i] : disp.base_scales_off[i-3];
+                const uint64_t b=j<3 ? disp.base_codes_off[j] : disp.base_scales_off[j-3];
+                if (a<b+(j<3?327680u:16384u) && b<a+(i<3?327680u:16384u)) return 1;
+            }
+            if ((opt.gu && !ri738_admit<true>()) || (opt.down && !ri738_admit<false>())) return 1;
+        }
+    }
+    if (edge) edge(cookie,0); // build route queues
+    Ri690Queue q;
+    std::vector<Ri690Tile> bins[7], flat;
+    int cursor=0;
+    for (int i=0;i<groups;++i) {
+        const int e=order[i];
+        if (e<0 || e>=disp.n_experts || off[e]!=cursor || cnt[e]<=0 || cnt[e]>rows-cursor) return 1;
+        const auto addr=prefill_address(disp,e,resolved);
+        if (!addr || (addr&15u)) return 1;
+        int rem=cnt[e];
+        while (rem) {
+            // The v3 breakpoints choose a hardware tile, never a maximum m.
+            // For thresholds beyond 128, admit complete strips of qualifying
+            // experts only. Explicit sub-20 experiments use a masked 32 tile.
+            const int h=rem>=96?128:rem>=48?64:rem>=20 || rem>=opt.min_m?32:16;
+            const int rc=std::min(h,rem);
+            const bool hot=!blocked && cnt[e]>=opt.min_m && (rc>=opt.min_m || rc==128);
+            const int b=h==128?3:h==64?2:h==32?1:0;
+            if (hot && !b) return 1;
+            bins[hot?b+3:b].push_back({addr,cursor,rc});
+            if (hot) q.live+=rc;
+            cursor+=rc; rem-=rc;
+        }
+    }
+    if (cursor!=rows) return 1;
+    auto& totals=ri690_totals;
+    for (int b=0;b<7;++b) {
+        auto& s=b<4?q.cold[b]:q.hot[b-4];
+        s={int(flat.size()),int(bins[b].size())};
+        flat.insert(flat.end(),bins[b].begin(),bins[b].end());
+        if (b>=4 && s.n) {
+            const unsigned bit=1u<<(b-4);
+            if (opt.gu && !(totals.probed_gu[KV]&bit)) q.probe_gu|=bit;
+            if (opt.down && !(totals.probed_down[KV]&bit)) q.probe_down|=bit;
+        }
+    }
+    // Scratch is a checked slice of Xs. No new cudaMalloc or cache. The
+    // high water mark below keeps the tile/status/route tables disjoint
+    // from BOTH the indexed GU half view and the later DOWN A8 view.
+    // HW_INVARIANT: prefill.cpp allocates [T*8,2048] FP16, including tails.
+    static_assert(sizeof(size_t)>=8 && sizeof(unsigned)==4 && sizeof(Ri690Tile)==16);
+    const size_t full=size_t(rows)*2048*sizeof(uint16_t);
+    const size_t gu_view=size_t(unique)*2048*sizeof(uint16_t);
+    const size_t dn_view=size_t(rows)*(512+4*sizeof(float));
+    const size_t start=std::max(gu_view,dn_view);
+    const size_t meta=flat.size()*sizeof(Ri690Tile);
+    const size_t workspace=meta+sizeof(Ri690Completion)+size_t(rows)*(sizeof(int32_t)+sizeof(unsigned));
+    if (flat.empty() || (start&15u) || start>full || workspace>full-start ||
+        size_t(unique)*(2048+16*sizeof(float))>size_t(rows)*2048*sizeof(float)) {
+        std::fprintf(stderr,"RI690 invalid workspace rows=%d tokens=%d begin=%zu bytes=%zu capacity=%zu\n",
+                     rows,unique,start,workspace,full);
+        return 1;
+    }
+    auto* tiles=reinterpret_cast<Ri690Tile*>(reinterpret_cast<uint8_t*>(xs)+start);
+    auto* status=reinterpret_cast<Ri690Completion*>(tiles+flat.size());
+    auto* shifts=reinterpret_cast<unsigned*>(status+1);
+    auto* routes=reinterpret_cast<int32_t*>(shifts+rows);
+    Ri690Completion result{};
+    Ri690Events watch(st);
+    if (!watch.init()) return 2;
+    watch.pending=true;
+    if (cudaMemcpyAsync(tiles,flat.data(),meta,cudaMemcpyHostToDevice,st)!=cudaSuccess ||
+        cudaMemsetAsync(status,0,sizeof(*status),st)!=cudaSuccess) return 2;
+    if (resolved) for (const auto& t:flat) resolved->count(t.addr,disp.base_expert_bytes);
+    auto mark=[&](int n){ return cudaEventRecord(watch.ev[n],st)==cudaSuccess; };
+    // pack_ms includes the fallback-scale guard and both activation views.
+    // Dm provides 8192 bytes per routed row, enough for 2112 per unique
+    // token. Xs becomes dead after GU and provides 4096 per routed row,
+    // enough for 528 per down row. Metadata remains in its disjoint tail.
+    auto* gx=reinterpret_cast<uint32_t*>(dm);
+    auto* gd=reinterpret_cast<float*>(gx+size_t(unique)*512);
+    auto* dx=reinterpret_cast<uint32_t*>(xs);
+    auto* dd=reinterpret_cast<float*>(dx+size_t(rows)*128);
+    const bool ig=opt.gu && q.live, id=opt.down && q.live;
+    if (edge) edge(cookie,1); // device work starts after table uploads
+    if (!mark(0)) return 2;
+    if (!ig || !id || q.hot[0].pos) {
+        ri690_scales<<<dim3(unsigned(flat.size()),3),256,0,st>>>
+            (disp,tiles,q.hot[0].pos,ig,id,status);
+        if (cudaGetLastError()!=cudaSuccess) return 2;
+    }
+    // HW_INVARIANT: CUDA x-grid limit 2^31-1, int32 tile ABI. All
+    // offsets for views, FP32 row strides and block indices use size_t.
+    const unsigned restore_grid=(unsigned(rows)+255u)/256u;
+    if (ig) ri690_pack<false,1><<<unique,512,0,st>>>(mixed,nullptr,xs,gx,gd,shifts,src,routes,status);
+    else ri690_pack<false,0><<<unique,512,0,st>>>(mixed,nullptr,xs,nullptr,nullptr,shifts,src,routes,status);
+    if (cudaGetLastError()!=cudaSuccess || !mark(1)) return 2;
+    if (resolved) resolved->phase(MihPrefillMap::gu);
+    if (!ri690_project<KV,true,1>(disp,q,tiles,xs,gx,gd,routes,gu,status,ig,watch.ev[2],st)) return 2;
+    ri690_restore<<<restore_grid,256,0,st>>>(gu,shifts,routes,unique,rows,status);
+    if (cudaGetLastError()!=cudaSuccess || !mark(3)) return 2;
+    if (resolved) resolved->phase(MihPrefillMap::activation);
+    if (!id) ri690_pack<true,0><<<rows,128,0,st>>>(nullptr,gu,hh,nullptr,nullptr,shifts,nullptr,nullptr,status);
+    else ri690_pack<true,1><<<rows,128,0,st>>>(nullptr,gu,hh,dx,dd,shifts,nullptr,nullptr,status);
+    if (cudaGetLastError()!=cudaSuccess || !mark(4)) return 2;
+    if (resolved) resolved->phase(MihPrefillMap::down);
+    if (!ri690_project<KV,false,1>(disp,q,tiles,hh,dx,dd,nullptr,dm,status,id,watch.ev[5],st)) return 2;
+    ri690_restore<<<restore_grid,256,0,st>>>(dm,shifts,nullptr,unique,rows,status);
+    if (cudaGetLastError()!=cudaSuccess || !mark(6)) return 2;
+    if (resolved) resolved->phase(MihPrefillMap::end);
+    if (edge) edge(cookie,2); // before status download and mandatory fence
+    // Fail before moe_combine. Charge event, status copy, wait and any
+    // launch overhead to observed wall time, never to the GPU-only phases.
+    if (cudaMemcpyAsync(&result,status,sizeof(result),cudaMemcpyDeviceToHost,st)!=cudaSuccess ||
+        cudaStreamSynchronize(st)!=cudaSuccess) return 2;
+    watch.pending=false;
+    unsigned expected=0;
+    if (result.fault || result.gu_rows!=unsigned(ig?q.live:0) ||
+        result.down_rows!=unsigned(id?q.live:0)) {
+        std::fprintf(stderr,"RI690 invalid layer fault=%u kv=%d tokens=%d routed=%d gu=%u/%d down=%u/%d "
+                     "gu_bad_plus1=%u down_bad_plus1=%u gu_rescaled=%u down_rescaled=%u "
+                     "bits=1:source,2:scale,4:dot,8:half_scale,16:walsh,32:half,64:route,128:shift,256:restore\n",
+                     result.fault,KV,unique,rows,result.gu_rows,ig?q.live:0,result.down_rows,id?q.live:0,
+                     result.bad_row_plus_one[0],result.bad_row_plus_one[1],result.recovered[0],result.recovered[1]);
+        return 2;
+    }
+    for (int b=0;b<3;++b) {
+        const unsigned n=q.hot[b].n;
+        if (result.gu[b]!=(ig?32u*n:0u) || result.down[b]!=(id?(b==2?32u:64u)*n:0u)) return 2;
+        expected+=4u*n*(((q.probe_gu>>b)&1)+((q.probe_down>>b)&1));
+        totals.gu[b]+=ig?n:0;
+        totals.dn[b]+=id?n:0;
+        totals.gu_cta+=result.gu[b]; totals.dn_cta+=result.down[b];
+    }
+    if (expected!=result.checks) return 2;
+    totals.checks+=expected;
+    totals.probed_gu[KV]|=q.probe_gu;
+    totals.probed_down[KV]|=q.probe_down;
+    totals.gu_rows+=result.gu_rows; totals.dn_rows+=result.down_rows;
+    totals.max_rows=std::max(totals.max_rows,unsigned(rows));
+    totals.max_tokens=std::max(totals.max_tokens,unsigned(unique));
+    if (workspace>size_t(totals.scratch_peak)) totals.scratch_peak=static_cast<long long>(workspace);
+    for (int side=0;side<2;++side) {
+        totals.rescued[side]+=result.recovered[side];
+        totals.peak_shift[side]=std::max(totals.peak_shift[side],result.max_shift[side]);
+    }
+    totals.eligible+=q.live;
+    totals.kv|=(1<<KV);
+    ++totals.layers; totals.rows+=rows;
+    totals.partial_layers+=!resident;
+    if (blocked) { ++totals.guarded_layers; totals.guarded_rows+=rows; }
+    totals.views+=ig?unique:0;
+    for (int i=0;i<6;++i) {
+        float ms=0;
+        if (cudaEventElapsedTime(&ms,watch.ev[i],watch.ev[i+1])!=cudaSuccess) return 2;
+        totals.ms[i]+=ms;
+    }
+    return 0;
+}
+#endif
 }  // namespace
+
+Ri690Options& ri690_options() noexcept {
+    static Ri690Options options;
+    return options;
+}
+
+void ri690_report(bool reset_only) noexcept {
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    const auto& c=ri690_options();
+    auto& t=ri690_totals;
+    if (!reset_only)
+        std::fprintf(stderr,"RI727_ROUTE permanent=%llu total=%llu eligible=%d active=%d entries=%llu fallback_rows=%lld\n",
+            (unsigned long long)c.permanent,(unsigned long long)c.total,int(c.eligible()),int(c.active()),
+            t.entries,t.rows-t.gu_rows);
+    if (!c.active() && !t.entries) { t=Ri690Totals{}; return; }
+    if (!reset_only) {
+        if (c.kv5_copy_m64)
+            std::fprintf(stderr,"RI738_COPY gu_m64=%llu down_m64=%llu\n",t.copy738[0],t.copy738[1]);
+        std::fprintf(stderr,
+            "RI690_STATS gu=%d down=%d min_m=%d profile=%d kv_mask=%d layers=%lld rows=%lld "
+            "eligible=%lld imma_gu_strips_32=%lld imma_gu_strips_64=%lld imma_gu_strips_128=%lld "
+            "imma_gu_rows=%lld imma_fp16_fallback_rows=%lld imma_down_strips=%lld "
+            "imma_down_subblocks=%d imma_down_rows=%lld dn32=%lld dn64=%lld dn128=%lld "
+            "gu_ctas=%lld down_ctas=%lld checked_dots=%lld unique_packed=%lld "
+            "pack_ms=%.6f gu_ms=%.6f gu_hot_ms=%.6f activation_pack_ms=%.6f "
+            "down_ms=%.6f down_hot_ms=%.6f max_tokens_chunk=%u max_routed_rows=%u scratch_peak=%lld "
+            "gu_rescaled=%lld down_rescaled=%lld gu_max_shift=%u down_max_shift=%u resident_only=%d partial_layers=%lld guarded_layers=%lld guarded_rows=%lld\n",
+            c.gu,c.down,c.min_m,c.profile,t.kv,t.layers,t.rows,t.eligible,t.gu[0],t.gu[1],t.gu[2],
+            t.gu_rows,t.rows-t.gu_rows,t.dn[0]+t.dn[1]+t.dn[2],c.sub,t.dn_rows,t.dn[0],t.dn[1],t.dn[2],
+            t.gu_cta,t.dn_cta,t.checks,t.views,t.ms[0],t.ms[1]+t.ms[2],t.ms[1],t.ms[3],
+            t.ms[4]+t.ms[5],t.ms[4],t.max_tokens,t.max_rows,t.scratch_peak,
+            t.rescued[0],t.rescued[1],t.peak_shift[0],t.peak_shift[1],
+            c.resident_only,t.partial_layers,t.guarded_layers,t.guarded_rows);
+    }
+    t=Ri690Totals{};
+#else
+    (void)reset_only;
+#endif
+}
 
 int mih_mma_v2_prefill_layer_cuda(const MihLayerDispatch& disp,
                                   const int32_t* order_host, int64_t n_groups,
@@ -6191,9 +6998,10 @@ int mih_mma_v2_prefill_layer_cuda(const MihLayerDispatch& disp,
                                   uint16_t* xs_f16, float* gu_f32, uint16_t* hh_f16, float* dm_f32,
                                   void* tile_scratch_dev, size_t tile_scratch_bytes,
                                   void* stream,
-                                  int64_t n_unique_tok, MihPrefillMap* resolved) {
+                                  int64_t n_unique_tok, MihPrefillMap* resolved,
+        void (*edge)(void*,int),void* cookie) {
     if (!disp.base_layer_dev || disp.res_tier != 0 || disp.is_5trit ||
-        !(disp.kv == 4 || disp.kv == 5 || disp.kv == 6) ||
+        !(disp.kv == 4 || disp.kv == 5 || disp.kv == 6 || (disp.kv==8 && ri690_options().active())) ||
         (disp.d_model % 128) != 0 || (disp.d_ff % 128) != 0 ||
         !order_host || !off_host || !cnt_host || !mixed_h_f16 || !src_dev ||
         !xs_f16 || !gu_f32 || !hh_f16 || !dm_f32 || !tile_scratch_dev) {
@@ -6204,6 +7012,23 @@ int mih_mma_v2_prefill_layer_cuda(const MihLayerDispatch& disp,
         (resolved && disp.kv!=5 && disp.kv!=6)) return 1;
 
 #if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    if (ri690_options().active()) {
+        ++ri690_totals.entries; // independent of timing, before forming any queues
+        if (haro::v095::mih_on() || n_unique_tok<=0 || n_unique_tok>total_rows ||
+            n_unique_tok*8!=total_rows) return 1; // HW_INVARIANT: MIH1 full top-8 ABI
+        auto call=[&](auto k) {
+            return ri690_layer<decltype(k)::value>(disp,order_host,int(n_groups),off_host,cnt_host,
+                mixed_h_f16,src_dev,int(total_rows),int(n_unique_tok),xs_f16,gu_f32,hh_f16,dm_f32,
+                reinterpret_cast<cudaStream_t>(stream),resolved,edge,cookie);
+        };
+        switch (disp.kv) {
+            case 4: return call(std::integral_constant<int,4>{});
+            case 5: return call(std::integral_constant<int,5>{});
+            case 6: return call(std::integral_constant<int,6>{});
+            case 8: return call(std::integral_constant<int,8>{});
+            default: return 1;
+        }
+    }
     if (v095k::eligible(disp)) {
         for (int64_t gi=0; gi<n_groups; ++gi) {
             const int e=order_host[gi];
@@ -6268,7 +7093,7 @@ int mih_mma_v2_prefill_layer_cuda(const MihLayerDispatch& disp,
     int v3_max_ctam = v3_max_ctam_env;
     if (haro_widem_dense_on()) {
         const auto wp = haro::kernels::lop3_widem::plan_wide_m_dense_tile(
-            static_cast<int>(max_cnt), disp.d_model, disp.kv, 89, /*allow_wide_m_dense=*/true, !disp.base_resident);
+            static_cast<int>(max_cnt), disp.d_model, disp.kv, haro_mih_runtime_sm_arch(), /*allow_wide_m_dense=*/true, !disp.base_resident);
         if (wp.use_dense_coalesce && wp.cta_m > v3_max_ctam) {
             v3_max_ctam = wp.cta_m;
         }
@@ -6583,7 +7408,7 @@ int mih_shadow_remap_ptrs_cuda(const unsigned long long* p_ptr_in,
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 
-// RI-569b: In-graph coalesced uint4 cold-miss bulk staging kernel for 8/12/16 GiB MIH1 partial-VRAM.
+// In-graph coalesced uint4 cold-miss bulk staging kernel for 8/12/16 GiB MIH1 partial-VRAM.
 // Hot CTAs exit in ~3 instructions; cold CTAs claim a ring slot atomically (overflow keeps original ptr safely).
 __global__ void mih1_stage_cold_groups_uint4_kernel(
     const unsigned long long* __restrict__ p_ptr_in,
@@ -6665,7 +7490,7 @@ int mih1_stage_cold_groups_cuda(const unsigned long long* p_ptr_in,
 }
 
 // =================================================================================================
-// RI-586/RI-590 Compute-Near-Data Split-MoE (CPU/GPU Overlap, CUDA-Graph-safe mapped doorbell)
+// Compute-Near-Data Split-MoE (CPU/GPU Overlap, CUDA-Graph-safe mapped doorbell)
 // Zero edits to existing hot kernels above.
 // =================================================================================================
 
@@ -6715,7 +7540,12 @@ __global__ void cnd_ring_doorbell_kernel(
     int32_t* __restrict__ d_gpu_gn,
     int32_t* __restrict__ d_gpu_p_dst,
     int32_t* __restrict__ d_gpu_p_tok,
-    CndMailboxPod* __restrict__ mb)
+    CndMailboxPod* __restrict__ mb,
+    unsigned long long* __restrict__ d_cold_gp,
+    int32_t* __restrict__ d_cold_gs,
+    int32_t* __restrict__ d_cold_gn,
+    int32_t* __restrict__ d_cold_p_dst,
+    int32_t* __restrict__ d_cold_p_tok)
 {
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
 
@@ -6739,6 +7569,11 @@ __global__ void cnd_ring_doorbell_kernel(
     uint64_t dma_g = 0ull;
     int gpu_g = 0;
     int gpu_e = 0;
+    int cold_g = 0;
+    int cold_e = 0;
+    const bool split_mode_a = (d_cold_gp != nullptr && d_cold_gs != nullptr &&
+                               d_cold_gn != nullptr && d_cold_p_dst != nullptr &&
+                               d_cold_p_tok != nullptr);
 
     for (int g = 0; g < ng; ++g) {
         const unsigned long long ptr = p_ptr_in[g];
@@ -6792,8 +7627,20 @@ __global__ void cnd_ring_doorbell_kernel(
             ++cpu_g;
         } else {
             if (is_cold_host) ++dma_g;
-            if (gpu_g < static_cast<int>(kCndMaxGpuCap) &&
-                gpu_e + cnt <= static_cast<int>(kCndMaxGpuCap)) {
+            if (split_mode_a && !is_vram_hot) {
+                if (cold_g < static_cast<int>(kCndMaxGpuCap) &&
+                    cold_e + cnt <= static_cast<int>(kCndMaxGpuCap)) {
+                    d_cold_gp[cold_g] = ptr;
+                    d_cold_gs[cold_g] = cold_e;
+                    for (int i = 0; i < cnt; ++i) {
+                        d_cold_p_dst[cold_e + i] = p_dst_in[s0 + i];
+                        d_cold_p_tok[cold_e + i] = p_tok_in[s0 + i];
+                    }
+                    cold_e += cnt;
+                    ++cold_g;
+                }
+            } else if (gpu_g < static_cast<int>(kCndMaxGpuCap) &&
+                       gpu_e + cnt <= static_cast<int>(kCndMaxGpuCap)) {
                 d_gpu_gp[gpu_g] = ptr;
                 d_gpu_gs[gpu_g] = gpu_e;
                 for (int i = 0; i < cnt; ++i) {
@@ -6811,6 +7658,13 @@ __global__ void cnd_ring_doorbell_kernel(
     d_gpu_gn[1] = p_counts_in[1];
     d_gpu_gn[2] = p_counts_in[2];
     d_gpu_gn[3] = p_counts_in[3];
+    if (split_mode_a) {
+        d_cold_gs[cold_g] = cold_e;
+        d_cold_gn[0] = cold_g;
+        d_cold_gn[1] = p_counts_in[1];
+        d_cold_gn[2] = p_counts_in[2];
+        d_cold_gn[3] = p_counts_in[3];
+    }
 
     if (mb != nullptr) {
         if (dma_g > 0ull) mb->gpu_dma_groups += dma_g;
@@ -6917,7 +7771,12 @@ int cnd_ring_doorbell_cuda(const unsigned long long* p_ptr_in,
                            int32_t* d_gpu_p_dst,
                            int32_t* d_gpu_p_tok,
                            CndMailboxPod* mailbox_dev,
-                           void* stream) {
+                           void* stream,
+                           unsigned long long* d_cold_gp,
+                           int32_t* d_cold_gs,
+                           int32_t* d_cold_gn,
+                           int32_t* d_cold_p_dst,
+                           int32_t* d_cold_p_tok) {
     if (!p_ptr_in || !p_start_in || !p_counts_in || !p_dst_in || !p_tok_in || !d_x_f32 ||
         !d_seq_ctr || !d_active_seq || !d_gpu_gp || !d_gpu_gs || !d_gpu_gn || !d_gpu_p_dst || !d_gpu_p_tok ||
         !mailbox_dev || cap_groups <= 0) {
@@ -6933,7 +7792,7 @@ int cnd_ring_doorbell_cuda(const unsigned long long* p_ptr_in,
         n_tok, cap_groups, layer, d_model, d_ff, kv, max_ta,
         vlo, vhi, hlo, hhi, static_cast<unsigned long long>(expert_bytes), n_experts, d_q4_slot,
         d_seq_ctr, d_active_seq, d_gpu_gp, d_gpu_gs, d_gpu_gn, d_gpu_p_dst, d_gpu_p_tok,
-        mailbox_dev);
+        mailbox_dev, d_cold_gp, d_cold_gs, d_cold_gn, d_cold_p_dst, d_cold_p_tok);
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 

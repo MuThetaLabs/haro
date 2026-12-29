@@ -21,7 +21,7 @@ __device__ __forceinline__ uint16_t gdn_f32_to_bf16_rn(float f) {
     return (uint16_t) (u >> 16);
 }
 static int gdn_state_fmt() {
-    return haro::core::haro_gdn_state_fmt();   // 0=FP32, 1=BF16, 2=Q8-128 (RI-351a)
+    return haro::core::haro_gdn_state_fmt();   // 0=FP32, 1=BF16, 2=Q8-128 
 }
 
 __device__ __forceinline__ const uint16_t* gdn_q8_scales_ro(const float* state, int h_v) {

@@ -23,6 +23,8 @@
   <nav class="st-tabs" role="tablist" aria-label="Views" data-i18n-label="tab.views">
     <button class="st-tab" role="tab" id="tab-btn-chat" aria-controls="view-chat" aria-selected="true" data-tab="chat">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-chat"/></svg><span data-i18n="tab.chat">Chat</span></button>
+    <button class="st-tab" role="tab" id="tab-btn-omni" aria-controls="view-omni" aria-selected="false" data-tab="omni">
+      <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-activity"/></svg><span>Omni</span></button>
     <button class="st-tab" role="tab" id="tab-btn-images" aria-controls="view-images" aria-selected="false" data-tab="images" hidden>
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-image"/></svg><span data-i18n="tab.images">Images</span></button>
     <button class="st-tab" role="tab" id="tab-btn-monitor" aria-controls="view-monitor" aria-selected="false" data-tab="monitor">
@@ -94,6 +96,16 @@
               <svg class="st-icon"><use href="web/sprite.svg#i-send"/></svg></button>
           </div>
         </form>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================ Omni (All-Winners Live Telemetry) ============================ -->
+  <section class="view view--omni" id="view-omni" role="tabpanel" aria-labelledby="tab-btn-omni" hidden>
+    <div class="monitor">
+      <div class="st-card">
+        <div class="req-head"><span class="card-title">Haro v12 All-Winners Omni Telemetry</span><span class="muted small" id="omni-status-badge">Connecting&hellip;</span></div>
+        <dl class="facts" id="omni-all-winners-facts"></dl>
       </div>
     </div>
   </section>
@@ -353,6 +365,7 @@
 <script src="web/ime.js"></script>
 <script src="web/experts.js"></script>
 <script src="web/chats-ui.js"></script>
+<script src="web/omni.js"></script>
 <script src="web/app.js"></script>
 </body>
 </html>

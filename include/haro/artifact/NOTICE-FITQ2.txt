@@ -1,10 +1,10 @@
-Apache-2.0 Attribution Notice — FITQ 2.0 Native Reader & Kernels (RI-562)
+Apache-2.0 Attribution Notice — FITQ 2.0 Native Reader & Kernels
 ===========================================================================
 
 Includes or derived from FITQ by Morrowmake (https://github.com/Morrowmake/fitq),
 Apache-2.0 / CC-BY-4.0.
 
-Normative sources referenced on disk (upstream FITQ 2.0 specification repository):
+Reference files in the upstream FITQ 2.0 repository
 - FORMAT.md (FITQ 2.0 Format Specification, container version 2)
 - reader2/fitq_codec.py (immutable 15-code fq0p5..fq6 specs, ring/fine layout,
   rotation, and float-free weights_sha256 algorithm)

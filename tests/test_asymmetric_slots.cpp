@@ -26,7 +26,7 @@ template<class F> void rejects(F fn,int line) {
 #define NO(...) rejects([&]{(void)(__VA_ARGS__);},__LINE__)
 Config config(Sizes ns={262144,131072,131072,131072},Placement where=mapped) {
     Config c{};
-    c.identity={1,2,3,4,5,6,7,8,Drafter::vortex_d_06};
+    c.identity={1,2,3,4,5,6,7,8,Drafter::DFlash2_06};
     c.capacities=std::move(ns);
     c.generation=10;c.lanes=4;c.verify_rows=48;
     c.placement=where;

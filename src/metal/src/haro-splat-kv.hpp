@@ -14,6 +14,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include "ggml.h"
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +22,8 @@
 #include <cstring>
 #include <numeric>
 #include <vector>
+#include <stdexcept>
+#include <limits>
 
 struct haro_splat_kv_config {
     bool     enabled       = false;
@@ -59,12 +62,40 @@ struct haro_splat_var_u2_t {
 };
 static_assert(sizeof(haro_splat_var_u2_t) == 18, "haro_splat_var_u2_t must be 18 bytes");
 
+static inline uint32_t ri739_ratio(const char * s) {
+    if (!s || !*s || *s == '0') throw std::invalid_argument("noncanonical Splat ratio");
+    uint32_t n = 0;
+    for (; *s; ++s) {
+        if (*s < '0' || *s > '9' || n > (UINT32_MAX-uint32_t(*s-'0'))/10)
+            throw std::invalid_argument("invalid or overflowing Splat ratio");
+        n = n*10 + uint32_t(*s-'0');
+    }
+    if (n < 2) throw std::invalid_argument("select --splat-kv off for dense attention");
+    return n;
+}
+static inline uint32_t ri739_count(const char * s, uint32_t minimum) {
+    // HW_INVARIANT: both CPU and shader index live positions with signed 32-bit IDs.
+    if (!s || !*s) throw std::invalid_argument("empty Splat count");
+    uint32_t n = 0;
+    for (; *s; ++s) {
+        if (*s < '0' || *s > '9' || n > (INT32_MAX-uint32_t(*s-'0'))/10)
+            throw std::invalid_argument("invalid Splat count");
+        n = n*10 + uint32_t(*s-'0');
+    }
+    if (n < minimum) throw std::invalid_argument("Splat chunk needs one salient and one cold position");
+    return n;
+}
+static inline uint64_t ri739_ceil(uint64_t x, uint64_t d) {
+    if (!d) throw std::invalid_argument("zero divisor in Splat layout");
+    return x/d + (x%d != 0);
+}
+
 static inline haro_splat_kv_config haro_splat_kv_get_config() {
     haro_splat_kv_config cfg{};
-    if (const char * e = std::getenv("HARO_SPLAT_KV_ENABLE")) {
+    if (const char * e = ggml_ri739_option("HARO_SPLAT_KV_ENABLE")) {
         cfg.enabled = (std::atoi(e) != 0);
     }
-    if (const char * e = std::getenv("HARO_SPLAT_KV_MODE")) {
+    if (const char * e = ggml_ri739_option("HARO_SPLAT_KV_MODE")) {
         if (std::strcmp(e, "kv4") == 0 || std::strcmp(e, "4bit") == 0) {
             cfg.enabled       = true;
             cfg.kv4_mode      = true;
@@ -75,35 +106,39 @@ static inline haro_splat_kv_config haro_splat_kv_get_config() {
             cfg.salient_frac  = 0.06f;
         }
     }
-    if (const char * e = std::getenv("HARO_SPLAT_BH_ENABLE")) {
+    if (const char * e = ggml_ri739_option("HARO_SPLAT_BH_ENABLE")) {
         cfg.bh_enabled = (std::atoi(e) != 0);
     }
-    if (const char * e = std::getenv("HARO_SPLAT_BH_TAU")) {
+    if (const char * e = ggml_ri739_option("HARO_SPLAT_BH_TAU")) {
         cfg.bh_tau = std::clamp((float) std::atof(e), 4.0f, 32.0f);
     }
-    if (const char * e = std::getenv("HARO_SPLAT_SPILL")) {
+    if (const char * e = ggml_ri739_option("HARO_SPLAT_SPILL")) {
         cfg.spill_enabled = (std::atoi(e) != 0);
     }
-    if (const char * e = std::getenv("HARO_SPLAT_KV_VAR_U2")) {
+    if (const char * e = ggml_ri739_option("HARO_SPLAT_KV_VAR_U2")) {
         cfg.var_u2 = (std::atoi(e) != 0);
     }
-    if (const char * e = std::getenv("HARO_SPLAT_KV_RATIO")) {
-        cfg.ratio = (uint32_t) std::clamp(std::atoi(e), 4, 64);
+    const char * ratio = ggml_ri739_option("HARO_SPLAT_KV_RATIO");
+    if (!ratio) ratio = ggml_ri739_option("HARO_SPLAT_KV_TIER_RATIO");
+    if (ratio) cfg.ratio = ri739_ratio(ratio); // HW_INVARIANT: uint32_t wire
+    const char * sal = ggml_ri739_option("HARO_SPLAT_KV_SAL_FRAC");
+    if (sal) {
+        char * end = nullptr;
+        float f = std::strtof(sal, &end);
+        if (end == sal || *end || !(f > 0 && f < 1)) throw std::invalid_argument("invalid Splat salience");
+        cfg.salient_frac = f;
     }
-    if (const char * e = std::getenv("HARO_SPLAT_KV_SAL_FRAC")) {
-        cfg.salient_frac = std::clamp((float) std::atof(e), 0.01f, 0.50f);
-    }
-    if (const char * e = std::getenv("HARO_SPLAT_KV_MGF_SCALE")) {
+    if (const char * e = ggml_ri739_option("HARO_SPLAT_KV_MGF_SCALE")) {
         cfg.mgf_scale = std::clamp((float) std::atof(e), 0.0f, 2.0f);
     }
-    if (const char * e = std::getenv("HARO_SPLAT_KV_CHUNK")) {
-        cfg.chunk_size = (uint32_t) std::clamp(std::atoi(e), 512, 16384);
+    if (const char * e = ggml_ri739_option("HARO_SPLAT_KV_CHUNK")) {
+        cfg.chunk_size = ri739_count(e, 2);
     }
-    if (const char * e = std::getenv("HARO_SPLAT_KV_SINK")) {
-        cfg.sink_len = (uint32_t) std::clamp(std::atoi(e), 4, 256);
+    if (const char * e = ggml_ri739_option("HARO_SPLAT_KV_SINK")) {
+        cfg.sink_len = ri739_count(e, 0);
     }
-    if (const char * e = std::getenv("HARO_SPLAT_KV_RECENT")) {
-        cfg.recent_len = (uint32_t) std::clamp(std::atoi(e), 128, 4096);
+    if (const char * e = ggml_ri739_option("HARO_SPLAT_KV_RECENT")) {
+        cfg.recent_len = ri739_count(e, 0);
     }
     return cfg;
 }
@@ -112,29 +147,31 @@ static inline void haro_splat_kv_chunk_counts(const haro_splat_kv_config & cfg, 
     n_sal = (uint32_t) std::ceil((double) cfg.chunk_size * (double) cfg.salient_frac);
     n_sal = std::clamp(n_sal, 1u, cfg.chunk_size - 1u);
     const uint32_t n_cold = cfg.chunk_size - n_sal;
-    n_splat = (n_cold + cfg.ratio - 1u) / cfg.ratio;
+    n_splat = uint32_t(ri739_ceil(n_cold, cfg.ratio));
 }
 
-static inline uint32_t haro_splat_kv_phys_size(uint32_t n_ctx_logical, const haro_splat_kv_config & cfg) {
+static inline uint32_t haro_splat_kv_phys_size(uint32_t n_ctx_logical, const haro_splat_kv_config & cfg, uint32_t ubatch) {
     if (!cfg.enabled || n_ctx_logical <= 16384u) {
         return n_ctx_logical;
     }
     uint32_t n_sal = 0, n_splat = 0;
     haro_splat_kv_chunk_counts(cfg, n_sal, n_splat);
     const uint32_t out_per_chunk = n_sal + n_splat;
-    const uint32_t n_chunks = (n_ctx_logical + cfg.chunk_size - 1u) / cfg.chunk_size;
-    // Headroom: sink + recent + 1 uncompressed incoming chunk + all compacted chunks + 4096 decode/gen margin
+    const uint64_t n_chunks = ri739_ceil(n_ctx_logical, cfg.chunk_size);
+    // Headroom: sink + recent + 1 uncompressed incoming chunk + all compacted chunks + the larger of the control margin and one complete incoming microbatch
     const uint64_t need = (uint64_t) cfg.sink_len + cfg.recent_len + cfg.chunk_size
-                        + (uint64_t) n_chunks * out_per_chunk + 4096ull;
-    const uint32_t aligned = (uint32_t) GGML_PAD(need, 256ull);
-    return std::min<uint32_t>(aligned, n_ctx_logical);
+                        + (uint64_t) n_chunks * out_per_chunk + std::max<uint64_t>(4096ull, ubatch);
+    const uint64_t aligned = ri739_ceil(need, 256) * 256;
+    return uint32_t(std::min<uint64_t>(aligned, n_ctx_logical));
 }
 
 static inline uint32_t haro_splat_kv_max_splats(uint32_t n_ctx_logical, const haro_splat_kv_config & cfg) {
     uint32_t n_sal = 0, n_splat = 0;
     haro_splat_kv_chunk_counts(cfg, n_sal, n_splat);
-    const uint32_t n_chunks = (n_ctx_logical + cfg.chunk_size - 1u) / cfg.chunk_size;
-    return std::max<uint32_t>(256u, (uint32_t) GGML_PAD((uint64_t) n_chunks * n_splat + 512ull, 64ull));
+    const uint64_t n_chunks = ri739_ceil(n_ctx_logical, cfg.chunk_size);
+    const uint64_t count = ri739_ceil(n_chunks*n_splat + 512, 64)*64;
+    if (count > INT32_MAX) throw std::overflow_error("Splat signed ID overflow");
+    return uint32_t(count);
 }
 
 static inline void haro_splat_pack_var_u4_row(const float * src, haro_splat_var_u4_t * dst, int64_t n_dims) {
@@ -225,6 +262,9 @@ static inline std::vector<haro_splat_output_slot> haro_splat_kv_plan_chunk(
         const std::vector<float>   & scores,
         const std::vector<int32_t> & orig_pos,
         const haro_splat_kv_config & cfg) {
+    if (scores.size() != orig_pos.size() || scores.size() > cfg.chunk_size ||
+        !std::all_of(scores.begin(), scores.end(), [](float x){ return std::isfinite(x); }))
+        throw std::invalid_argument("bad Splat chunk");
     const uint32_t N = (uint32_t) scores.size();
     uint32_t n_sal = 0, n_splat_est = 0;
     haro_splat_kv_chunk_counts(cfg, n_sal, n_splat_est);
@@ -260,14 +300,17 @@ static inline std::vector<haro_splat_output_slot> haro_splat_kv_plan_chunk(
     }
 
     std::vector<haro_splat_output_slot> splat_slots;
-    splat_slots.reserve((cold_idxs.size() + cfg.ratio - 1) / cfg.ratio);
-    for (size_t i = 0; i < cold_idxs.size(); i += cfg.ratio) {
-        const size_t j = std::min(cold_idxs.size(), i + cfg.ratio);
+    splat_slots.reserve(ri739_ceil(cold_idxs.size(), cfg.ratio));
+    for (size_t i = 0; i < cold_idxs.size(); ) {
+        const size_t j = i + std::min<size_t>(cold_idxs.size()-i, cfg.ratio);
         haro_splat_output_slot s{};
         s.is_splat = true;
         s.members.assign(cold_idxs.begin() + (ptrdiff_t) i, cold_idxs.begin() + (ptrdiff_t) j);
         s.pos   = orig_pos[s.members[s.members.size() / 2]];
         s.log_w = std::log((float) s.members.size());
+        if (s.members.empty() || s.members.size() > cfg.ratio || !std::isfinite(s.log_w))
+            throw std::runtime_error("invalid cold group");
+        i = j;
         splat_slots.push_back(std::move(s));
     }
 
@@ -284,6 +327,10 @@ static inline std::vector<haro_splat_output_slot> haro_splat_kv_plan_chunk(
     }
     while (a < sal_slots.size())   out.push_back(std::move(sal_slots[a++]));
     while (b < splat_slots.size()) out.push_back(std::move(splat_slots[b++]));
+    uint64_t mass = 0;
+    for (const auto & slot : out) mass += slot.members.size();
+    if (mass != N || (N == cfg.chunk_size && out.size() != uint64_t(n_sal) + n_splat_est))
+        throw std::runtime_error("Splat coverage mismatch");
     return out;
 }
 

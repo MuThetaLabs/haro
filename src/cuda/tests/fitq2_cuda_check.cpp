@@ -554,7 +554,7 @@ void run_bench_ordinary() {
 
 int main(int argc, char** argv) {
     try {
-        std::string vec_dir = R"(tests/fixtures/fitq2/vectors_v2/e2e_256x512)";
+        std::string vec_dir = R"(vectors_v2/e2e_256x512)";
         bool do_bench = true;
         bool bench_ordinary = false;
         for (int i = 1; i < argc; ++i) {

@@ -1,6 +1,6 @@
 // haro_r100_engram_graphcond_cuda.cu - Laptop r100 Century Build:
 //   - Real CUDA 12.4+/13.0 cudaGraphCondTypeWhile speculative loop kernels (0 stack/local/LDL/STL)
-//   - Optional tiny gated residual injection kernel for RI-420 Engram (gate != 0.0 only)
+// Optional tiny gated residual injection kernel for Engram (gate != 0.0 only)
 
 #include "haro/kernels/haro_r100_engram_graphcond.hpp"
 #include "haro/kernels/haro_trimodal_vad.hpp"
@@ -201,7 +201,7 @@ bool haro_r100_engram_add_scaled_f32(float* d_dst,
 }
 
 // ---------------------------------------------------------------------------
-// Haro v13 (RI-359 / RI-458): Unified Tri-Modal LOP3.LUT VAD Runtime
+// Unified Tri-Modal LOP3.LUT VAD Runtime
 // Strictly default-OFF (0 B allocated when disabled).
 // ---------------------------------------------------------------------------
 namespace {

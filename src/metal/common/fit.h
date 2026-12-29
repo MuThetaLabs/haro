@@ -20,6 +20,11 @@ struct common_fit_extra_model {
     llama_model_params * mparams;
     llama_context_params * cparams;
     bool shares_model;
+    bool ri753_required = false;
+    uint64_t vision_bytes = 0;
+    uint64_t vision_device_bytes = 0;
+    uint64_t guard_bytes = 0;
+    uint64_t * draft_charge = nullptr;
 };
 
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)

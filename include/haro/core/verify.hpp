@@ -56,6 +56,15 @@ namespace haro::wave2 { struct Wave2Arena; }
 #include <vector>
 
 namespace haro::core {
+// Process startup publishes the plan before constructing the first
+// verifier. Slot clones and graph capture read the same immutable decision.
+struct BatchPlan727 {
+    bool dec_batch=true, batch_slot_runs=true, dma_mode_a=false;
+};
+inline BatchPlan727& batch_plan727() noexcept {
+    static BatchPlan727 value{};
+    return value;
+}
 
 class PeerExperts;
 
@@ -167,7 +176,7 @@ public:
         return next_ == nullptr && lb_ == 0 && count > 1 && count <= max_t_ && count <= haro::kernels::kVerifyMaxT && count <= haro::tree::wave;
 #endif
     }
-    /// Vortex-D spine-plus-leaves window. Uses a single captured graph per T
+    /// DFlash2 spine-plus-leaves window. Uses a single captured graph per T
     /// across all tree topologies (0 recaptures); a fused tree also supports an all-spine layout.
     bool run_tree(const haro::vxdf::VxdfTreeSpec& tree, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                   std::string& err);
@@ -301,7 +310,7 @@ public:
     // Queue only a verified linear prefix. commit() still owns publication.
     bool prepare_commit6(int n_keep, std::string& err);
     bool ticketed6() const { return ticket6_; }
-    /// Commit a Vortex-D v0.5 tree window: keeps spine nodes `0..spine_keep-1`, and if `accepted_leaf >= spine_keep`
+    /// Commit a DFlash2 v0.5 tree window: keeps spine nodes `0..spine_keep-1`, and if `accepted_leaf >= spine_keep`
     /// promotes that branch leaf's GDN/QSA/tap state into slot `spine_keep` before committing `spine_keep + 1` tokens.
     bool commit_tree(int spine_keep, int accepted_leaf, std::string& err);
 
@@ -624,7 +633,7 @@ private:
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
-    bool indirect_batch_graph_ = false;    ///< Haro v13 r6 RI-472: opt-in 256 B slot-indirect table + bounded cap
+    bool indirect_batch_graph_ = false;    ///<: opt-in 256 B slot-indirect table + bounded cap
     haro::core::indirect_bg::IndirectBatchSlotMap* d_indirect_slot_map_ = nullptr;  ///< lazy 256 B device slot map (0 B when OFF)
     uint32_t indirect_upload_seq_ = 0u;
     int last_rows_[haro::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
@@ -1193,15 +1202,15 @@ private:
     float* wide_val_dev_ = nullptr;
     int32_t* wide_idx_dev_ = nullptr;
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
-    void* opp_state_ = nullptr;   // RI-352 / RI-350 opt-in cold-MoE opposite-pivot state (nullptr when OFF)
-    void* partb_state_ = nullptr; // r96 Sealed Part-B (RI-411/413/366b) cold-MoE state (nullptr when OFF or 40/40 VRAM)
+    void* opp_state_ = nullptr;   // opt-in cold-MoE opposite-pivot state (nullptr when OFF)
+    void* partb_state_ = nullptr; // r96 Sealed Part-B cold-MoE state (nullptr when OFF or 40/40 VRAM)
     void ensure_opposite_pivot();
     void destroy_opposite_pivot();
     void ensure_partb_state();
     void destroy_partb_state();
 };
 
-/// Unified RI-352 (Splat-KV + Cold-MoE Shadow RAM Frame) and RI-350 (ActShip RAM Co-Processor) metrics snapshot.
+/// Unified (Splat-KV + Cold-MoE Shadow RAM Frame) and (ActShip RAM Co-Processor) metrics snapshot.
 bool haro_opposite_stats_snapshot(ShadowRamMetrics* shadow_out, ActShipMetrics* actship_out);
 void haro_opposite_stats_reset();
 

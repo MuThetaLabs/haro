@@ -61,8 +61,30 @@ public:
     // dispatch if the legacy path must handle this tensor.
     bool q8_direct(const uint16_t* X, const void* W, float* Y, int64_t T, int64_t N,
                    int64_t K, int64_t ldy, int64_t ldx, bool bf16);
+    // Borrowed FP16 input and Q8_0 projection. No pointer survives q8_group.
+    struct View708 {
+        const uint16_t* x;
+        const void* w;
+        float* y;
+        void* stream;
+        int64_t layer, m, n, k, stride;
+        uint64_t generation;
+        bool bf16;
+        int type;
+    };
+    // 0: declined before writing, 1: submitted, -1: fatal submission failure.
+    int q8_group(const View708* group, size_t count, size_t scratch_bytes);
+    // Edges 0..1 span expansion, 2..3 the exposed compute wait, 3..4 the product.
+    struct Trace728 {
+        void* event[5]{};
+        int slot=-1;
+        bool failed=false;
+        void edge(int index,void* stream);
+    };
+    bool qkvz728(const uint16_t* x,int type,const void* qkv,const void* z,
+                 float* y,int64_t rows,Trace728* trace);
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
-                int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0);
+                int64_t ldy = 0, float beta = 0.0f, int64_t ldx = 0, Trace728* trace728 = nullptr);
 
     /// HIP gfx103x (prompt_f16()): bf16() takes X as the FP16 image the prompt path's kernels write (set_act_f16),
     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in

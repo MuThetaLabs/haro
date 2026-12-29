@@ -714,7 +714,7 @@ set_source_files_properties(src/core/mih_runtime.cpp PROPERTIES COMPILE_OPTIONS 
   target_include_directories(rope_analytical_test PRIVATE ${_haro_gpu_include_directories})
   target_link_libraries(rope_analytical_test PRIVATE haro_core haro_kernels haro_kernels_cpu ${_haro_gpu_runtime_target})
 
-  # Native VXDF (Vortex-D / Eolo) v4/v5 binary loader + T_OPT T=8..16 tree verifier + CUDA-Graph parity & latency test
+  # Native VXDF (DFlash2) v4/v5 binary loader + T_OPT T=8..16 tree verifier + CUDA-Graph parity & latency test
   add_executable(haro_vxdf_test tests/core/haro_vxdf_test.cpp)
   set_target_properties(haro_vxdf_test PROPERTIES OUTPUT_NAME "haro-vxdf-test")
   target_include_directories(haro_vxdf_test PRIVATE ${_haro_gpu_include_directories})

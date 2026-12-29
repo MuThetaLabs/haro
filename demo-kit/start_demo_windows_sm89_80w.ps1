@@ -12,11 +12,11 @@ param(
     [int]$SplatReserveMib = 256,
     [ValidateSet(0, 1)]
     [int]$CowSharedAttn = 0,
-    [string]$ServerExe = $(if ($env:HARO_WINDOWS_BIN) { $env:HARO_WINDOWS_BIN } else { "D:\experiments\builds\haro-v09-r7f2-rc1-sm89-80w\bin\haro-server.exe" }),
-    [string]$MihOverlay = $(if ($env:HARO_MIH_KV5) { $env:HARO_MIH_KV5 } else { "D:\experiments\models\mih42\qwen4_mih42_kv5_ldlq_16gb_bf16.mih" }),
-    [string]$DrafterVxdf = $(if ($env:HARO_DRAFTER_VXDF) { $env:HARO_DRAFTER_VXDF } else { "D:\experiments\models\drafters\qwen4_dflash2_5l.vxdf" }),
-    [string]$PackDir = $(if ($env:HARO_PACK_DIR) { $env:HARO_PACK_DIR } else { "D:\experiments\models\qwen4-pack\UD-IQ2_XXS\pack-trunk40" }),
-    [string]$NativeGguf = $(if ($env:HARO_NATIVE_GGUF) { $env:HARO_NATIVE_GGUF } else { "D:\experiments\models\qwen4-pack\UD-IQ2_XXS\Qwen4-35B-A3B-UD-IQ2_XXS-trunk40.gguf" })
+    [string]$ServerExe = $(if ($env:HARO_WINDOWS_BIN) { $env:HARO_WINDOWS_BIN } else { "$PSScriptRoot\..\build\cuda\bin\haro-server.exe" }),
+    [string]$MihOverlay = $(if ($env:HARO_MIH_KV5) { $env:HARO_MIH_KV5 } else { "$HOME\models\mih42\qwen4_mih42_kv5_ldlq_16gb_bf16.mih" }),
+    [string]$DrafterVxdf = $(if ($env:HARO_DRAFTER_VXDF) { $env:HARO_DRAFTER_VXDF } else { "$HOME\models\drafters\qwen4_dflash2_5l.vxdf" }),
+    [string]$PackDir = $(if ($env:HARO_PACK_DIR) { $env:HARO_PACK_DIR } else { "$HOME\models\qwen4-pack\UD-IQ2_XXS\pack-trunk40" }),
+    [string]$NativeGguf = $(if ($env:HARO_NATIVE_GGUF) { $env:HARO_NATIVE_GGUF } else { "$HOME\models\qwen4-pack\UD-IQ2_XXS\Qwen4-35B-A3B-UD-IQ2_XXS-trunk40.gguf" })
 )
 
 $ErrorActionPreference = "Stop"

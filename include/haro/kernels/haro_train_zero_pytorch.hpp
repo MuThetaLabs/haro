@@ -1,5 +1,5 @@
 #pragma once
-// haro_train_zero_pytorch.hpp - RI-460 Unified Zero-PyTorch C++/CUDA Training Library (Haro v13 r3)
+// haro_train_zero_pytorch.hpp - Unified Zero-PyTorch C++/CUDA Training Library (Haro v13 r3)
 // Strictly default-OFF (0 B overhead when not invoked).
 
 #include <stdint.h>

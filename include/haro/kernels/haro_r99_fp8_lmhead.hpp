@@ -1,5 +1,5 @@
 #pragma once
-// haro_r99_fp8_lmhead.hpp - RI-425 sm_89 Rowwise FP8 e4m3 lm_head + Bloom Kernel Link Anchor.
+// haro_r99_fp8_lmhead.hpp - sm_89 Rowwise FP8 e4m3 lm_head + Bloom Kernel Link Anchor.
 //
 // Strictly opt-in default-OFF (--haro-fp8-lmhead 0|1 / HARO_FP8_LMHEAD=0|1):
 //   - When OFF: 0 B VRAM allocated, 0 CUDA calls, 512/512 bit-exact parity.
@@ -68,7 +68,7 @@ bool fp8_lmhead_gemv_f32(const uint8_t* fp8_weights,
                          int ncols,
                          void* stream) noexcept;
 
-/// Host launch wrapper for RI-428 `haro_engram_bloom_query_lop3_kernel` (ensures sm_89 SASS
+/// Host launch wrapper for `haro_engram_bloom_query_lop3_kernel` (ensures sm_89 SASS
 /// compilation and enables direct live dispatch from verify.cpp without pulling CUDA headers into .cpp).
 bool haro_engram_bloom_probe_launch(const uint64_t* d_keys,
                                     const uint32_t* d_bloom_bits,

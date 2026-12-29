@@ -20,19 +20,19 @@ Pre-release draft staged outside both byte-frozen `v1.0.0` trees (`MuThetaLabs/h
 
 ### 3. Damped-TAP Spin-Glass Cavity Quantization (`MIH1 kv=6`, `+0 B`)
 - `40/40` MoE layers refined inside the identical `12,582,915,072 B` (`11.72 GiB`, `+0 B`) container (`0` NaN/Inf, `slot0_max_abs_err=0.0`, `0` VRAM leak).
-- Stage-1 QuantMark `fast70` (`72,743` scored tokens, `10` domains): `macro_kl=0.08355` vs Step 5 `0.08509` (`-1.82%`), `fidelity_pct=91.985%` vs `91.843%` (`+0.142` points), `argmax_rate=89.03%`, `2,135,334` TAP row wins (`-8.81%` cumulative KL cut since Step 2). Full Stage-2 public eval and vision check are queued after the `v1.1.0` pack refreshes.
+- Stage-1 QuantMark `fast70` (`72,743` scored tokens, `10` domains): `macro_kl=0.08355` vs Pro-24GB (MIH1 kv=6) `0.08509` (`-1.82%`), `fidelity_pct=91.985%` vs `91.843%` (`+0.142` points), `argmax_rate=89.03%`, `2,135,334` TAP row wins (`-8.81%` cumulative KL cut since Step 2). Full Stage-2 public eval and vision check are queued after the `v1.1.0` pack refreshes.
 
 ### 4. Codec-Independent `9B -> 4B` `BF16` LoRA Plugin (Stage-1 Screen)
 - `85.0 MB` (`84,970,680 B`, `r=32`, `BF16`, `reload_max_abs_diff=0.0`, `0` NaN/Inf, `0` VRAM leak).
 - Colab L4 Stage-1 (`64`-item math and coding screen, seed `0`): **`40/64 (62.50%)`** (`+4/-0` flips, val KL `0.05781 [-10.7%]`, `93.8%` EOS) vs `36/64` stock `4B`, `37/64` norm-matched shuffled control (`7.15e-6`), and `36/64` `9B` teacher ref. Vision and long-horizon checks remain queued.
 
-- **Laptop `AIME-60` (`hybrid_fast` + Step 5, `80.000 W`, zero env vars):** **`54/60 (90.0%)`** new ATH (`A24=27/30`, `A25=27/30`, `+2` above `Q8_0` `52/60 [86.67%]`), **`154.99 tok/s` sustained** / `177.76 tok/s` mean (`1,066,924` output tokens, `82.2%` resident, `15.52 GiB` peak, `0` breaches, `0` timeouts, `vram_leak_bytes=0`, `repeat=1`, `seed=0`, `max_tokens=131,072`; text-only pass, `vision=NOT_RUN`).
+- **Laptop `AIME-60` (`hybrid_fast` + Pro-24GB (MIH1 kv=6), `80.000 W`, zero env vars):** **`54/60 (90.0%)`** new ATH (`A24=27/30`, `A25=27/30`, `+2` above `Q8_0` `52/60 [86.67%]`), **`154.99 tok/s` sustained** / `177.76 tok/s` mean (`1,066,924` output tokens, `82.2%` resident, `15.52 GiB` peak, `0` breaches, `0` timeouts, `vram_leak_bytes=0`, `repeat=1`, `seed=0`, `max_tokens=131,072`; text-only pass, `vision=NOT_RUN`).
 - **4-tier `MIH1` Hugging Face weights (`MuThetaLabs/Qwen4-35B-A3B-Mih42`):** `Pro-24GB` (`kv=6`, `11.72 GiB`) live at [HF PR #1](https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/1); **`Balanced-16GB` (`kv=5`, `10,569,649,152 B` / `9.84 GiB`, Damped-TAP)** byte-verified and **open at [HF PR #2](https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/2)** (`fast70` KL `0.13628612`, `87.2593%` fid; Stage-2 evals pending); **`Lite-8GB` (`kv=4`, `8,556,383,232 B` / `7.97 GiB`, Damped-TAP)** byte-verified on `refs/pr/3` and **open at [HF PR #3](https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/3)** (`fast70` KL `0.22504654`, `79.8479%` fid; Stage-2 evals pending); `Ultra-24GB` (`kv=8`) packing on Blackwell.
 - **Public Lean-First Engineering Ledger (`lean.html`):** **`146` public `Lean 4.36.0` gates / `7,611` proven theorems** (`0` `sorry`, `0` custom axioms: `35` killed pre-GPU, `23` promoted to silicon, `88` conditional; CPU-only analytical bounds).
 
 ## Active Stage-2 Gate (`[PENDING]`)
 
-- **Home VM (`250 W` RTX 3090) `MIH1` Step 5 `LiveCodeBench-v6` (`175/175`):** **`119/175 (68.00%, +9 / +5.14 percentage points vs prior kv6_ldlq 110/175; stdin 66/112 [58.93%], func 53/63 [84.13%]; Easy 42/43 [97.7%], Medium 36/52 [69.2%], Hard 41/80 [51.25%, +14 vs 27/80]; 362.75 tok/s, 172/175 [98.29%] EOS, 0 breaches, 0 B leak, --tier auto, 0 env vars, 131,072-token cap; two-part merge after fixing functional grader dispatch on rows 112..174; text-only pass, BF16 vision verified in Stage-1)`**.
+- **Home VM (`250 W` RTX 3090) `MIH1` kv=6 `LiveCodeBench-v6` (`175/175`):** **`119/175 (68.00%, +9 / +5.14 percentage points vs prior kv6_ldlq 110/175; stdin 66/112 [58.93%], func 53/63 [84.13%]; Easy 42/43 [97.7%], Medium 36/52 [69.2%], Hard 41/80 [51.25%, +14 vs 27/80]; 362.75 tok/s, 172/175 [98.29%] EOS, 0 breaches, 0 B leak, --tier auto, 0 env vars, 131,072-token cap; two-part merge after fixing functional grader dispatch on rows 112..174; text-only pass, BF16 vision verified in Stage-1)`**.
 
 
 ### Updated Launch-Day Snapshot (Synced Dec 27)

@@ -171,7 +171,7 @@
           <tr><td>Step 2 (Calib ESS)</td><td class="num">0.091623</td><td class="num">baseline</td><td class="num">91.2449%</td><td>Stage-1 sweep</td></tr>
           <tr><td>Step 3 (E3 Guard)</td><td class="num">0.088490</td><td class="num">-3.42%</td><td class="num">91.5312%</td><td>Stage-1 sweep</td></tr>
           <tr><td>Step 4 (GSQ ncand3)</td><td class="num">0.086027</td><td class="num">-2.78%</td><td class="num">91.7570%</td><td>Stage-1 sweep</td></tr>
-          <tr><td>Step 5 (Kron2s Down, v1.0.0)</td><td class="num">0.085095</td><td class="num">-1.08%</td><td class="num">91.8425%</td><td>Live Pro-24GB (93.51% QuantMark v1.0)</td></tr>
+          <tr><td>Pro-24GB (MIH1 kv=6, two-sided Kronecker LDLQ, v1.0.0)</td><td class="num">0.085095</td><td class="num">-1.08%</td><td class="num">91.8425%</td><td>Live Pro-24GB (93.51% QuantMark v1.0)</td></tr>
           <tr><td><strong>Damped-TAP Cavity (40 layers)</strong></td><td class="num acc">0.083548</td><td class="num acc">-1.82%</td><td class="num acc">91.9847%</td><td>-8.81% cum. KL; 2,135,334 TAP wins</td></tr>
         </tbody>
       </table>
@@ -179,13 +179,13 @@
 
     <figure class="card-fig">
       <img src="./assets/card34_mih1_5step_monotonic_ladder.png" alt="Card 34: 5-step monotonic MIH1 quantization ladder at +0 bytes" loading="lazy" decoding="async" />
-      <figcaption>Card 34: 5-step monotonic MIH1 KL ladder at exact 12,582,915,072 B (+0 B). Step 5 Stage-2 verified; Damped-TAP Stage-2 eval queued.</figcaption>
+      <figcaption>Card 34: 5-step monotonic MIH1 KL ladder at exact 12,582,915,072 B (+0 B). Pro-24GB (MIH1 kv=6) Stage-2 verified; Damped-TAP Stage-2 eval queued.</figcaption>
     </figure>
 
     <ul>
       <li><strong>QuantMark v1.0 (70/70):</strong> 93.51% (KL 0.06715) vs FITQ 2.0 92.24% (13.34 GiB).</li>
       <li><strong>GPQA Diamond (198):</strong> 168/198 (84.85%) at 330.1 tok/s with DFlash2 (250 W RTX 3090).</li>
-      <li><strong>AIME 2024+2025 (60):</strong> 53/60 (88.3%) at 352.0 tok/s (250 W RTX 3090), 52/60 (86.67%) at 147.1 tok/s (Q8_0 baseline, 16 GiB 80 W Laptop RTX 4090), and <strong>54/60 (90.0%) new ATH</strong> (27/30 + 27/30, +2 vs Q8_0, 154.99 tok/s sustained / 177.76 mean, 82.2% expert residency, 0 env vars, 0 breaches, 0 B leak, text-only pass) with <code>hybrid_fast</code> + Step 5.</li>
+      <li><strong>AIME 2024+2025 (60):</strong> 53/60 (88.3%) at 352.0 tok/s (250 W RTX 3090), 52/60 (86.67%) at 147.1 tok/s (Q8_0 baseline, 16 GiB 80 W Laptop RTX 4090), and <strong>54/60 (90.0%) new ATH</strong> (27/30 + 27/30, +2 vs Q8_0, 154.99 tok/s sustained / 177.76 mean, 82.2% expert residency, 0 env vars, 0 breaches, 0 B leak, text-only pass) with <code>hybrid_fast</code> + Pro-24GB (MIH1 kv=6).</li>
       <li><strong>Native BF16 Vision (250 W RTX 3090):</strong> MMMU 70.2% (632/900) and OCRBench v1 872/1,000 with zero recaptures.</li>
     </ul>
 
@@ -275,7 +275,7 @@
 
     <h2>Limits</h2>
     <ul>
-      <li><strong>Pending Stage-2 evaluations:</strong> Damped-TAP (full40) Stage-2 public eval and vision check, remains pending (live Qwen4-35B-A3B RULER-13 is now complete: 89.81% / 90.00% / 95.00% across 64K/128K/256K, 156/156 rows, 0 B leak; no matched 24 GiB BF16 ref). (Step 5 LiveCodeBench-v6 finished at <strong>119/175, 68.00%</strong>, +9 vs prior kv6_ldlq, 41/80 Hard [+14], 362.75 tok/s; laptop <code>hybrid_fast</code> + Step 5 AIME-60 finished at <strong>54/60, 90.0% ATH</strong>; both text-only passes.)</li>
+      <li><strong>Pending Stage-2 evaluations:</strong> Damped-TAP (full40) Stage-2 public eval and vision check, remains pending (live Qwen4-35B-A3B RULER-13 is now complete: 89.81% / 90.00% / 95.00% across 64K/128K/256K, 156/156 rows, 0 B leak; no matched 24 GiB BF16 ref). (Pro-24GB (MIH1 kv=6) `LiveCodeBench-v6` finished at <strong>119/175, 68.00%</strong>, +9 vs prior kv6_ldlq, 41/80 Hard [+14], 362.75 tok/s; laptop <code>hybrid_fast</code> + Pro-24GB (MIH1 kv=6) `AIME-60` finished at <strong>54/60, 90.0% ATH</strong>; both text-only passes.)</li>
       <li><strong>In-progress tiers:</strong> Balanced-16GB (kv=5, Damped-TAP, 10,569,649,152 B / 9.84 GiB) is open at <a href="https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/2">HF PR #2</a> (fast70 KL 0.13628612, 87.2593% fid; Stage-2 pending); Lite-8GB (kv=4, Damped-TAP, 8,556,383,232 B / 7.97 GiB) is open at <a href="https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/3">HF PR #3</a> (refs/pr/3 verified, fast70 KL 0.22504654, 79.8479% fid; Stage-2 pending); Ultra-24GB (kv=8) is packing on Blackwell.</li>
       <li><strong>Mac Mini M4 pending items:</strong> Matching public quality evals, the live K={2,3,4,6,8} sweep, and an MLX baseline remain queued.</li>
       <li><strong>Scope &amp; date-flagged sets:</strong> 96.15% RULER ran on Qwen3-8B; MATH-500 (2021) and AIME 2024 carry contamination risk and are shown for comparability only.</li>

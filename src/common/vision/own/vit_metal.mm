@@ -124,9 +124,7 @@ struct VitGpuImpl {
     int align_for(size_t n) const { return q_align ? q_align : n > 16384 ? 64 : 1; }
     size_t padded(size_t n) const { const size_t p = (size_t) pad_for(n); return (n + p - 1) / p * p; }
     bool round_out = false;
-    // BF16 matrices: BF16_TO_F16 (K_HF) by default; HARO_VIT_BF16_AS_F16=0 (a diagnostic) keeps them BF16 as stored.  The BF16-rounded kind (1) of the
-    // CUDA / HIP tower has no Metal kernel: 1 reads as 0 here.
-    int bf16_mode = BF16_TO_F16;
+    int bf16_mode = BF16_STORED;
 
     ~VitGpuImpl() { finish(); }
 
@@ -157,25 +155,12 @@ struct VitGpuImpl {
         w.rows = (int) t->ne[1];
         const size_t n = (size_t) t->nelem();
         std::vector<uint16_t> raw(n);
-        if (t->type == GT_F16 || t->type == GT_BF16) {        // as stored; a BF16 matrix as F16 (K_HF) unless a weight is beyond F16's range
-            if (!gg.read_raw(*t, raw.data(), err)) return false;
-            w.kind = t->type == GT_F16 ? K_F16 : K_BF16;
-            if (w.kind == K_BF16 && bf16_mode == BF16_TO_F16 && bf16_matrix_fits_f16(bf16_count_beyond_f16(raw.data(), (long long) n))) {
-                w.kind = K_HF;
-                for (size_t i = 0; i < n; ++i) {           // BF16 -> float32 (exact) -> F16, round to nearest even
-                    const uint32_t u = (uint32_t) raw[i] << 16;
-                    float f;
-                    std::memcpy(&f, &u, 4);
-                    raw[i] = host_f32_to_f16(f);
-                }
-            }
-        } else {                                                // F32 -> BF16, Q8_0 -> F16
-            std::vector<float> f(n);
-            if (!gg.read_f32(*t, f.data(), err)) return false;
-            const bool bf = t->type == GT_F32;
-            w.kind = bf ? K_BF16 : K_F16;
-            for (size_t i = 0; i < n; ++i) raw[i] = bf ? host_f32_to_bf16(f[i]) : host_f32_to_f16(f[i]);
+        if (t->type != GT_BF16 || bf16_mode != BF16_STORED || t->nbytes != n * sizeof(uint16_t)) {
+            err = "native image matrices require stored BF16";
+            return false;
         }
+        if (!gg.read_raw(*t, raw.data(), err)) return false;
+        w.kind = K_BF16;
         w.b = buf_from(raw.data(), n * 2, err);
         return w.b != nil;
     }
@@ -442,7 +427,7 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         m.bytes = m.work_bytes = 0;
         footprint_note("kernels compiled, self-test done");
         // the patch embedding: the two temporal taps summed, kept in float32 (a small matrix)
-        m.bf16_mode = vit_gpu_bf16_mode(std::getenv("HARO_VIT_BF16_AS_F16"), BF16_TO_F16) == BF16_TO_F16 ? BF16_TO_F16 : BF16_STORED;     // before the matrices are uploaded
+        m.bf16_mode = BF16_STORED;
         {
             const GgufTensorInfo* t0 = gg.tensor("v.patch_embd.weight");
             if (!t0) { err = "the mmproj file lacks v.patch_embd.weight"; return false; }
@@ -474,6 +459,8 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
                 !m.upload_matrix(L.down, gg, p + "ffn_down.weight", err) || !m.upload_f32(L.down_b, gg, p + "ffn_down.bias", err))
                 return false;
         }
+        if (std::getenv("HARO_TRACE"))
+            std::fprintf(stderr, "haro-vision: native BF16 matrices loaded, f16_downconv=0\n");
         if (const char* e = std::getenv("HARO_VIT_REF_ROUND")) m.round_out = std::atoi(e) != 0;
         if (const char* e = std::getenv("HARO_VIT_ROWS")) { const int v = std::atoi(e); if (v >= 16) m.kRows = v; }
         if (const char* e = std::getenv("HARO_VIT_SCORES")) { const int v = std::atoi(e); if (v >= 1) { m.kScoreElems = (size_t) v << 20; m.scores_env = true; } }

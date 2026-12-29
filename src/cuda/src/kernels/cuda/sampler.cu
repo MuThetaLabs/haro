@@ -998,24 +998,82 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
         __syncwarp();
     } else {
         n_keep = sampled_probs_warp(sel_logit, k, p, ex);
+        if (n_keep > haro::core::kSpecQEntries) n_keep = haro::core::kSpecQEntries;
         if (lane == 0) {
+            // Option 1 (zero ABI change, exact TV=0): project normalized probabilities onto the
+            // exact binary32 dyadic grid c_i / 2^23 (sum c_i == 2^23) so float(ex[i]) is bit-exact.
+            constexpr int32_t kDyadM = 1 << 23;
+            constexpr double kDyadScale = (double) kDyadM;
+            constexpr double kDyadInv = 1.0 / kDyadScale;
+            int32_t qc[haro::core::kSpecQEntries];
+            double qfrac[haro::core::kSpecQEntries];
+            double kept_sum = 0.0;
+            for (int i = 0; i < n_keep; ++i) kept_sum += (isfinite(ex[i]) && ex[i] > 0.0) ? ex[i] : 0.0;
+            if (n_keep <= 0) {
+                n_keep = 1;
+                qc[0] = kDyadM;
+                qfrac[0] = 0.0;
+            } else if (!(kept_sum > 0.0) || !isfinite(kept_sum)) {
+                for (int i = 0; i < n_keep; ++i) { qc[i] = 0; qfrac[i] = 0.0; }
+                qc[0] = kDyadM;
+            } else {
+                const double inv_k = 1.0 / kept_sum;
+                int32_t csum = 0;
+                for (int i = 0; i < n_keep; ++i) {
+                    const double p_i = (isfinite(ex[i]) && ex[i] > 0.0) ? (ex[i] * inv_k) : 0.0;
+                    const double scaled = p_i * kDyadScale;
+                    int32_t ci = (int32_t) floor(scaled);
+                    if (ci < 0) ci = 0;
+                    if (ci > kDyadM) ci = kDyadM;
+                    qc[i] = ci;
+                    qfrac[i] = scaled - (double) ci;
+                    csum += ci;
+                }
+                int32_t rem = kDyadM - csum;
+                while (rem > 0) {
+                    int best = 0;
+                    double best_f = -1.0;
+                    for (int i = 0; i < n_keep; ++i) {
+                        if (qfrac[i] > best_f) { best_f = qfrac[i]; best = i; }
+                    }
+                    ++qc[best];
+                    qfrac[best] = -2.0;
+                    --rem;
+                }
+                while (rem < 0) {
+                    int best = 0;
+                    int32_t best_c = -1;
+                    for (int i = 0; i < n_keep; ++i) {
+                        if (qc[i] > best_c) { best_c = qc[i]; best = i; }
+                    }
+                    if (qc[best] <= 0) break;
+                    --qc[best];
+                    ++rem;
+                }
+            }
+            int last_nz = 0;
+            for (int i = 0; i < n_keep; ++i) {
+                ex[i] = (double) (float) ((double) qc[i] * kDyadInv);
+                if (qc[i] > 0) last_nz = i;
+            }
             const float u = philox_uniform(p.seed, haro::core::coupled_draft_counter((int64_t) step_rec[0]) |
                                                        haro::core::kSpecCtrDraft);
             double cum = 0.0;
-            int pi = n_keep > 0 ? n_keep - 1 : 0;
+            int pi = last_nz;
             for (int i = 0; i < n_keep; ++i) {
+                if (qc[i] <= 0) continue;
                 cum += ex[i];
                 if ((double) u < cum) { pi = i; break; }
             }
             pick[0] = pi;
             // the gate for --spec-min-p: q's top probability (how sure the draft head is), or the drawn token's own
-            prob[0] = n_keep > 0 ? (float) ex[gate_pick ? pi : 0] : 1.0f;
+            prob[0] = (float) ex[gate_pick ? pi : 0];
         }
         __syncwarp();
     }
     // q's list in token ids (the subset's index mapped back), -1 after the last entry
     for (int i = lane; i < haro::core::kSpecQEntries; i += 32) {
-        if (i < n_keep) {
+        if (i < n_keep && ex[i] > 0.0) {
             const int s = sel_ids[i];
             qrow[i] = sub_to_id != nullptr ? sub_to_id[s] : s;
             ((float*) qrow)[haro::core::kSpecQEntries + i] = (float) ex[i];

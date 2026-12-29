@@ -1,4 +1,4 @@
-// haro_r104_vortex_t2_cuda.cu - Laptop r104: RI-457 Vortex-D T=2 Confidence-Gated Parallel Remasking
+// haro_r104_vortex_t2_cuda.cu - Laptop r104: DFlash2 T=2 Confidence-Gated Parallel Remasking
 // Single-warp inline PTX lop3.b32 (0xCA select, 0xF8 mask combine) + __ballot_sync + __popc.
 // 0 shared memory, 0 __syncthreads(), 0 spills, 0 CPU sync inside kernel.
 
@@ -21,7 +21,7 @@ __device__ __forceinline__ uint32_t haro_lop3_0xca_u32(uint32_t sel_mask, uint32
 
 __device__ __forceinline__ uint32_t haro_lop3_0xf8_u32(uint32_t a, uint32_t b, uint32_t c) {
     uint32_t out;
-    // Truth table 0xF8: (a & b) | c
+    // Truth table 0xF8: a | (b & c) (matches (a & b) | c only when c == 0u; )
     asm volatile("lop3.b32 %0, %1, %2, %3, 0xF8;" : "=r"(out) : "r"(a), "r"(b), "r"(c));
     return out;
 }
@@ -52,7 +52,7 @@ __global__ __launch_bounds__(32, 1) void haro_vortex_t2_remask_lop3_kernel(
     const uint32_t lock_mask = __ballot_sync(0xFFFFFFFFu, keep);
     const uint32_t valid_mask = __ballot_sync(0xFFFFFFFFu, valid);
 
-    // Combine lock predicate & active-slot mask via lop3.b32 (0xF8: (a & b) | c).
+    // Combine lock predicate & active-slot mask via lop3.b32 (0xF8: a | (b & c); c=0u yields a & b, ).
     const uint32_t eff_lock_mask = haro_lop3_0xf8_u32(lock_mask, valid_mask, 0u);
 
     if (valid) {

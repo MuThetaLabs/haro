@@ -73,6 +73,7 @@ typedef void * ggml_metal_cmd_buf_t;
 typedef struct ggml_metal_encoder * ggml_metal_encoder_t;
 
 ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent);
+struct ggml_metal_buffer_id ggml_metal_route_scratch(ggml_metal_cmd_buf_t raw, size_t bytes);
 void ggml_metal_encoder_free(ggml_metal_encoder_t encoder);
 
 void ggml_metal_encoder_debug_group_push(ggml_metal_encoder_t encoder, const char * name);
@@ -147,7 +148,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mih1_mv_id        (ggml_metal_library_t lib, bool use_lut, bool has_res2);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mih1_mm_grouped   (ggml_metal_library_t lib, bool use_lut, bool has_res2);
-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mih1_mm_id        (ggml_metal_library_t lib, const struct ggml_tensor * op, bool use_lut, bool has_res2);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mih1_mm_id        (ggml_metal_library_t lib, const struct ggml_tensor * op, bool use_lut, bool has_res2, bool verify4);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax            (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_part       (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_final      (ggml_metal_library_t lib);
@@ -344,6 +345,9 @@ void ggml_metal_device_free(ggml_metal_device_t dev);
 ggml_metal_device_t ggml_metal_device_get(int device, int n_devices);
 
 void * ggml_metal_device_get_obj  (ggml_metal_device_t dev); // id<MTLDevice>
+// The label is attached synchronously. The completion block only reads immutable values and the completed CB.
+void ggml_ri753_label_cb(void * command, const void * backend, const char * family, uint64_t generation,
+                         int slot, int first, int end, const char * node, const char * op, size_t queued);
 void * ggml_metal_device_get_queue(ggml_metal_device_t dev); // id<MTLCommandQueue>
 
 ggml_metal_library_t ggml_metal_device_get_library(ggml_metal_device_t dev);

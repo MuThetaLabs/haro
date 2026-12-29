@@ -2,8 +2,7 @@ cff-version: 1.2.0
 message: "If you use Haro Engine in your research or software, please cite it using the metadata below."
 type: software
 title: "Haro Engine: High-Density CUDA/Metal Inference Engine"
-version: "1.0.0"
-date-released: "2026-12-13"
+version: "1.2.0"
 license: "Apache-2.0"
 repository-code: "https://github.com/MuThetaLabs/haro"
 url: "https://github.com/MuThetaLabs/haro"

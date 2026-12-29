@@ -764,7 +764,7 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
     if (const char* ev = std::getenv("HARO_MIH_BASE_KEEP_FREE_MIB"); ev != nullptr && ev[0] != '\0') {
         eff_base_keep_mib = std::max<int64_t>(256, std::atoll(ev));
     }
-    const uint64_t keep_free_b = static_cast<uint64_t>(eff_base_keep_mib) << 20;
+    const uint64_t keep_free_b = (std::max)(static_cast<uint64_t>(eff_base_keep_mib) << 20, hotpin_cfg_.vision_floor_bytes);
 
     const uint32_t L = hdr.n_layers;
     const uint32_t E = hdr.n_experts;
@@ -912,7 +912,7 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
             close();
             return false;
         }
-    } else if (!force_split_base && free_before >= hdr.base_slab_bytes + eff_keep_free_b) {
+    } else if (!force_split_base && free_before >= eff_keep_free_b && hdr.base_slab_bytes <= free_before - eff_keep_free_b) {
         if (cudaMalloc(reinterpret_cast<void**>(&contiguous_base_vram_), static_cast<size_t>(hdr.base_slab_bytes)) == cudaSuccess) {
             uint64_t cur_vram_off = 0u;
             for (uint32_t l = 0u; l < L; ++l) {
@@ -977,23 +977,53 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
             stats_.base_vram_bytes = hdr.base_slab_bytes;
             cache_base_dev_ = contiguous_base_vram_;
             if (reader_.is_per_layer_kv()) {
+                // (Gate #143): require complete L*E (10,240 for Qwen4-35B-A3B) monotonic non-overlapping slot table.
+                const uint64_t expected_slots = static_cast<uint64_t>(L) * static_cast<uint64_t>(E);
+                if (E == 0u || L == 0u || expected_slots != total_exp_u64) {
+                    free_staging();
+                    err = "MIH1: per-layer mixed-KV slot table dimension mismatch";
+                    close();
+                    return false;
+                }
                 slot_off_host_.resize(static_cast<size_t>(total_exp_u64));
                 const uint64_t base_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cache_base_dev_));
+                uint64_t prev_end_off = 0u;
                 for (uint32_t l = 0u; l < L; ++l) {
+                    if (base_layer_dev_[l] == nullptr) {
+                        free_staging();
+                        err = "MIH1: per-layer mixed-KV missing device base for layer " + std::to_string(l);
+                        close();
+                        return false;
+                    }
                     const uint64_t l_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(base_layer_dev_[l]));
                     const uint64_t eb = reader_.layer_geom(l).base_expert_bytes;
+                    if (eb == 0u || l_addr < base_addr || (l_addr - base_addr) < prev_end_off ||
+                        (l_addr - base_addr) > hdr.base_slab_bytes ||
+                        static_cast<uint64_t>(E) * eb > (hdr.base_slab_bytes - (l_addr - base_addr))) {
+                        free_staging();
+                        err = "MIH1: per-layer mixed-KV non-monotonic or out-of-slab offset at layer " + std::to_string(l);
+                        close();
+                        return false;
+                    }
                     for (uint32_t e = 0u; e < E; ++e) {
                         slot_off_host_[static_cast<size_t>(l) * E + e] = (l_addr + uint64_t(e) * eb) - base_addr;
                     }
+                    prev_end_off = (l_addr - base_addr) + static_cast<uint64_t>(E) * eb;
                 }
             }
         } else {
             (void) cudaGetLastError();
             contiguous_base_vram_ = nullptr;
+            if (reader_.is_per_layer_kv()) {
+                free_staging();
+                err = "MIH1: per-layer mixed-KV requires fully resident base VRAM allocation; refusing silent uniform/partial fallback";
+                close();
+                return false;
+            }
         }
     }
 
-    // Fallback: RI-554 global per-expert Heat-LRU (auto-enabled on partial-VRAM MIH1; zero edits to 24 GiB all-VRAM fast path!)
+    // Fallback: global per-expert Heat-LRU (auto-enabled on partial-VRAM MIH1; zero edits to 24 GiB all-VRAM fast path!)
     // OR legacy whole-layer spillover when --haro-mih1-hotpin 0 / HARO_MIH1_HOTPIN=0.
     hotpin_cfg_.apply_env_fallback();
     std::vector<std::vector<int32_t>> hotpin_initial_order;
@@ -1058,12 +1088,17 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
             }
         }
 
-        // 3. Size flat global VRAM expert slab across all L * E experts (+ optional RI-569 32-slot DMA scratch ring)
+        // 3. Size flat global VRAM expert slab across all L * E experts (+ optional 32-slot DMA scratch ring)
         const uint64_t eb = hdr.base_expert_bytes;
         size_t fb_raw = 0u, tb_raw = 0u;
-        (void) cudaMemGetInfo(&fb_raw, &tb_raw);
-        const uint64_t fb_hp = static_cast<uint64_t>(mih_device_free_bytes());
+        const bool quote738=hotpin_cfg_.text_floor_bytes!=0;
+        const bool valid738=cudaMemGetInfo(&fb_raw,&tb_raw)==cudaSuccess;
+        const uint64_t fb_hp = quote738 ? uint64_t(fb_raw) : static_cast<uint64_t>(mih_device_free_bytes());
         const uint64_t tb_hp = static_cast<uint64_t>(tb_raw > 0u ? tb_raw : fb_hp);
+        if (quote738 && (!valid738 || !fb_hp || fb_hp>tb_hp || tb_hp!=hotpin_cfg_.text_total_bytes ||
+                         hdr.kv!=6 || L!=40 || E!=256 || eb!=1228800 || reader_.is_per_layer_kv())) {
+            free_staging(); err="RI738 invalid Pro device snapshot or wire"; close(); return false;
+        }
         const uint64_t base_hp_keep_mib = (hotpin_cfg_.keep_free_mib > 0)
                                               ? static_cast<uint64_t>(hotpin_cfg_.keep_free_mib)
                                               : static_cast<uint64_t>(eff_base_keep_mib);
@@ -1084,9 +1119,39 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
         uint64_t dma_ring_slots = init_ring_slots;
         uint64_t dma_ring_bytes = dma_ring_slots * eb;
         const uint64_t splat_extra_b = mih1_hotpin::splat_extra_reserve_bytes(tier_cap_b, coda_hp_mib > 0u);
-        uint64_t extra_hp_res_b = (coda_hp_mib << 20) + splat_extra_b + dma_ring_bytes;
-        uint64_t avail_hp = mih1_hotpin::compute_capped_budget_bytes(
-            tb_hp, fb_hp, base_hp_keep_b, tier_cap_b, extra_hp_res_b);
+        // HW_INVARIANT: price a contiguous CUDA slab and its separate ring in 2 MiB
+        // allocation pages. The residual index, slot counters and CND lists have not
+        // been allocated yet. The pending 512 MiB already contains CoDA and graphs.
+        constexpr uint64_t page738=2ull<<20;
+        const auto up738=[](uint64_t n)->uint64_t {
+            constexpr uint64_t mask=(2ull<<20)-1;
+            return n>UINT64_MAX-mask ? UINT64_MAX : (n+mask)&~mask;
+        };
+        const uint64_t unpriced738=quote738 ? up738(total_exp_u64*2*sizeof(int32_t)+
+            uint64_t(L)*sizeof(uint32_t)+(uint64_t(kernels::mih::kCndMaxGpuCap)*5+7)*sizeof(uint32_t)) : 0;
+        if (quote738 && hotpin_cfg_.text_floor_bytes>UINT64_MAX-unpriced738) {
+            free_staging(); err="RI738 floor overflow"; close(); return false;
+        }
+        const uint64_t physical738=(std::max)(hotpin_cfg_.vision_floor_bytes,
+            hotpin_cfg_.text_floor_bytes+unpriced738);
+        // The simulated-tier policy can cap keep_free. Enforce the physical
+        // vision floor independently on both DMA plans, after pricing the ring.
+        const auto pin_budget732 = [&](uint64_t ring) -> uint64_t {
+            const uint64_t extra = (coda_hp_mib << 20) + splat_extra_b + ring;
+            const uint64_t ordinary = mih1_hotpin::compute_capped_budget_bytes(
+                tb_hp, fb_hp, base_hp_keep_b, tier_cap_b, extra);
+            if (!physical738) return ordinary;
+            const uint64_t charge=quote738 ? up738(ring) : ring;
+            const uint64_t left=fb_hp>physical738 ? fb_hp-physical738 : 0;
+            const uint64_t avail=left>charge ? left-charge : 0;
+            if (!quote738) return (std::min)(ordinary,avail);
+            const uint64_t safe=(std::min)(ordinary/eb,(avail/page738*page738)/eb);
+            std::fprintf(stderr,"RI738_PIN free_B=%llu floor_B=%llu unpriced_B=%llu ring_B=%llu ordinary=%llu n_safe=%llu\n",
+                (unsigned long long)fb_hp,(unsigned long long)physical738,(unsigned long long)unpriced738,
+                (unsigned long long)charge,(unsigned long long)(ordinary/eb),(unsigned long long)safe);
+            return safe*eb;
+        };
+        uint64_t avail_hp = pin_budget732(dma_ring_bytes);
         auto hp_budget = mih1_hotpin::compute_budget(L, E, eb, avail_hp);
         const char* ds_src = "auto";
         const bool want_decode_stage = want_dma_ring &&
@@ -1099,10 +1164,49 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
         if (final_ring_slots != dma_ring_slots) {
             dma_ring_slots = final_ring_slots;
             dma_ring_bytes = dma_ring_slots * eb;
-            extra_hp_res_b = (coda_hp_mib << 20) + splat_extra_b + dma_ring_bytes;
-            avail_hp = mih1_hotpin::compute_capped_budget_bytes(
-                tb_hp, fb_hp, base_hp_keep_b, tier_cap_b, extra_hp_res_b);
+            avail_hp = pin_budget732(dma_ring_bytes);
             hp_budget = mih1_hotpin::compute_budget(L, E, eb, avail_hp);
+        }
+        // If the smaller ring crossed the stage threshold in the other direction,
+        // retain the smaller (safe for both) set of permanent placements.
+        std::vector<std::pair<int32_t,int32_t>> ordered738;
+        if (quote738) {
+            if (want_dma_ring && want_decode_stage!=mih1_hotpin::resolve_decode_stage(
+                    hp_budget.n_vram,total_exp_u64,ds_env_override)) {
+                hp_budget=mih1_hotpin::compute_budget(L,E,eb,(std::min)(avail_hp,
+                    pin_budget732(init_ring_slots*eb)));
+                if (want_decode_stage!=mih1_hotpin::resolve_decode_stage(
+                        hp_budget.n_vram,total_exp_u64,ds_env_override)) {
+                    free_staging(); err="RI738 inconsistent DMA plan"; close(); return false;
+                }
+            }
+            // Explicit pins and one expert per layer precede optional heat-ranked slots.
+            std::vector<unsigned char> seen(total_exp_u64,0), covered(L,0);
+            const auto add738=[&](int32_t l,int32_t e) {
+                if (l<0 || e<0 || uint32_t(l)>=L || uint32_t(e)>=E) return false;
+                const size_t id=size_t(l)*E+e;
+                if (!seen[id]) { seen[id]=covered[l]=1; ordered738.emplace_back(l,e); }
+                return true;
+            };
+            for (const auto& pin:pin_experts_) if (!add738(pin.first,pin.second)) {
+                free_staging(); err="RI738 invalid explicit pin"; close(); return false;
+            }
+            if (active_prof) for (const auto& h:*active_prof)
+                if (uint32_t(h.first)<L && !covered[h.first]) add738(h.first,h.second);
+            for (uint32_t l=0;l<L;++l) if (!covered[l]) add738(l,0);
+            if (ordered738.size()>hp_budget.n_vram) {
+                free_staging(); err="RI738 preferred tile conflicts with mandatory pins"; close(); return false;
+            }
+            if (active_prof) for (const auto& h:*active_prof) add738(h.first,h.second);
+            active_prof=&ordered738;
+            size_t now=0,total=0;
+            const auto ring=up738(dma_ring_bytes),slab=up738(hp_budget.vram_bytes);
+            if (cudaMemGetInfo(&now,&total)!=cudaSuccess || total!=tb_hp || now>total ||
+                now<physical738 || ring>now-physical738 || slab>now-physical738-ring) {
+                free_staging(); err="RI738 stale placement quote"; close(); return false;
+            }
+            std::fprintf(stderr,"RI738_PIN stage=commit slots=%u ring_slots=%llu projected_B=%llu\n",
+                unsigned(hp_budget.n_vram),(unsigned long long)dma_ring_slots,(unsigned long long)(now-ring-slab));
         }
         const auto hp_plan = mih1_hotpin::build_plan(L, E, eb, hp_budget.n_vram, active_prof, 0u);
 
@@ -1191,6 +1295,9 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
                 hotpin_vram_slab_ = nullptr;
             }
         }
+        if (quote738 && (!hotpin_active_ || (want_dma_ring && !mih1_dma_slab_))) {
+            free_staging(); err="RI738 incomplete placement"; close(); return false;
+        }
     } else if (contiguous_base_vram_ == nullptr && false) {
         // 1. Place full base weights in mapped pinned host RAM (100% scale-validated; prefill & cold-tail reads)
         for (uint32_t l = 0u; l < L; ++l) {
@@ -1232,7 +1339,7 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
         const uint64_t hp_keep_mib = (hotpin_cfg_.keep_free_mib > 0)
                                          ? static_cast<uint64_t>(hotpin_cfg_.keep_free_mib)
                                          : 1536ull;
-        const uint64_t hp_keep_b = hp_keep_mib << 20;
+        const uint64_t hp_keep_b = (std::max)(hp_keep_mib << 20, hotpin_cfg_.vision_floor_bytes);
         const uint64_t avail_hp = (fb_hp > hp_keep_b) ? (fb_hp - hp_keep_b) : 0ull;
         const uint64_t per_slot_all_l = static_cast<uint64_t>(L) * eb;
         uint32_t k_vram = (per_slot_all_l > 0u) ? static_cast<uint32_t>(avail_hp / per_slot_all_l) : 0u;
@@ -1356,7 +1463,7 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
             const uint64_t fb = static_cast<uint64_t>(mih_device_free_bytes());
             bool in_vram = false;
             const bool allow_vram = (max_vram_base_layers < 0) || (stats_.base_vram_layers < max_vram_base_layers);
-            if (allow_vram && fb >= lb + keep_free_b) {
+            if (allow_vram && fb >= keep_free_b && lb <= fb - keep_free_b) {
                 if (cudaMalloc(reinterpret_cast<void**>(&base_layer_vram_[l]), static_cast<size_t>(lb)) == cudaSuccess) {
                     const uint8_t* copy_src = src;
                     if (n_stage > 0) {
@@ -1503,7 +1610,7 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
         if (const char* ev = std::getenv("HARO_MIH_RES_KEEP_FREE_MIB"); ev != nullptr && ev[0] != '\0') {
             eff_res_keep_mib = std::max<int64_t>(256, std::atoll(ev));
         }
-        const uint64_t res_floor_base = static_cast<uint64_t>(eff_res_keep_mib > 0 ? eff_res_keep_mib : 1024) << 20;
+        const uint64_t res_floor_base = (std::max)(static_cast<uint64_t>(eff_res_keep_mib > 0 ? eff_res_keep_mib : 1024) << 20, hotpin_cfg_.vision_floor_bytes);
         const uint64_t res_vram_floor = res_floor_base + (static_cast<uint64_t>(res_extra_keep_mib_) << 20);
 
         uint64_t target_vram_exp = 0u;
@@ -1852,7 +1959,7 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
         }
     }
 
-    // 4. Laptop r98 Sealed Pack: RI-421 L2 Hardware Pinning + RI-419 Threshold-Gated Unbound Context.
+    // 4. Laptop r98 Sealed Pack: L2 Hardware Pinning + Threshold-Gated Unbound Context.
     // Strictly default-OFF: zero CUDA calls and zero policy changes when l2_pin_mib == 0 / threshold == 0.
     l2_pin_cfg_.apply_env_fallback();
     if (l2_pin_cfg_.enabled()) {
@@ -1874,8 +1981,8 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
                      unbound_gate_.stats().mode_name());
     }
 
-    // 4a. Haro v13 / Laptop r100 Sealed Packs: Live RI-420/428 HENG v1 & Mimir v3.1 HENG v2 (2+3-gram) Engram+Bloom,
-    //     Live RI-424 CUDA 13.0 GraphCond, Live NVML RI-431 PowerRouter, and 8-Hop RI-432 IoProf (ALL strictly default-OFF).
+    // 4a. Haro v13 / Laptop r100 Sealed Packs: Live HENG v1 & Mimir v3.1 HENG v2 (2+3-gram) Engram+Bloom,
+    // Live CUDA 13.0 GraphCond, Live NVML PowerRouter, and 8-Hop IoProf (ALL strictly default-OFF).
     engram_bloom_cfg_.apply_env_fallback();
     engram_bloom_.configure(engram_bloom_cfg_);
     if (engram_bloom_cfg_.enabled()) {
@@ -2019,7 +2126,7 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
             }
         }
     }
-    // Laptop r103: RI-442 fused Residual+RMSNorm toggle (strictly default-OFF).
+    // Laptop r103: fused Residual+RMSNorm toggle (strictly default-OFF).
     if (!fused_res_rmsnorm_req_ && umf_v2::env_flag_on("HARO_FUSED_RES_RMSNORM")) {
         fused_res_rmsnorm_req_ = true;
     }
@@ -2068,7 +2175,7 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
             std::fprintf(stderr, "haro bvh-cull: warning: init failed\n");
         }
     }
-    // 4c. Laptop r102 RI-445 40-Layer Hot-Path Waveguide 4-Hop Async Prefetch (strictly default-OFF).
+    // 4c. 40-Layer Hot-Path Waveguide 4-Hop Async Prefetch (strictly default-OFF).
     wg_cfg_.apply_env_fallback();
     if (!wg_cfg_.dump_path.empty()) {
         wg_dump_fp_ = std::fopen(wg_cfg_.dump_path.c_str(), "wb");
@@ -2165,13 +2272,24 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
         layer_disp_[l] = d;
     }
 
-    // 4z. RI-586/RI-590 Compute-Near-Data Split-MoE (zero HARO_* env vars; auto-per-tier defaults).
+    // 4z. Compute-Near-Data Split-MoE (zero HARO_* env vars; auto-per-tier defaults).
     // Complete bypass on all-VRAM tiers (`contiguous_base_vram_ != nullptr`: 0 threads, 0 RAM, 0 graph change).
-    if (contiguous_base_vram_ == nullptr && hotpin_global_ && stats_.base_host_layers > 0 && active_tier_ == artifact::kMihTierBase) {
+    if (contiguous_base_vram_ == nullptr && hotpin_global_ && mih1_hotpin_.n_host()>0 && stats_.base_host_layers > 0 && active_tier_ == artifact::kMihTierBase) {
         size_t fb_cnd = 0u, tb_cnd = 0u;
         (void) cudaMemGetInfo(&fb_cnd, &tb_cnd);
         const bool tier_le_16g = (hotpin_cfg_.tier_vram_cap_mib > 0) || (tb_cnd <= (17ull << 30));
-        const int eff_threads = (cnd_cfg_.cpu_threads >= 0) ? cnd_cfg_.cpu_threads : (tier_le_16g ? 2 : 4);
+        const unsigned hw=cnd::worker_slots();
+        if (cnd_cfg_.cpu_threads>0 && unsigned(cnd_cfg_.cpu_threads)>hw) {
+            err="CND threads exceed available logical CPUs"; return false;
+        }
+        // Tier is the power-policy proxy. Only partial residency reaches here.
+        // An explicit 0 still disables CND. Full-resident paths never start a pool.
+        const int normal=1; // CAP-012. Zero disables, explicit workers use the logical CPU budget.
+        const int eff_threads=cnd_cfg_.cpu_threads>=0 ? cnd_cfg_.cpu_threads :
+                              int((std::min)(unsigned(normal),hw));
+        if (cnd_cfg_.auto_threads_v2 || cnd_cfg_.cpu_threads>=0)
+            std::fprintf(stderr,"RI698_CND logical=%u requested=%d auto_v2=%d low_power=%d chosen=%d\n",
+                         hw,cnd_cfg_.cpu_threads,int(cnd_cfg_.auto_threads_v2),int(tier_le_16g),eff_threads);
         const int eff_max_ta = (cnd_cfg_.max_ta >= 0) ? cnd_cfg_.max_ta : (tier_le_16g ? 1 : 2);
         if (eff_threads <= 0 || eff_max_ta <= 0) {
             std::fprintf(stderr, "haro cnd-split-moe: enabled=0 threads=%d max_ta=%d reason=disabled\n",
@@ -2278,7 +2396,10 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
     umf_cfg_.apply_env_fallback();
     lookahead_cfg_.apply_env_fallback();
     heat_cfg_.apply_env_fallback();
-    if (stats_.base_host_layers > 0 && (umf_cfg_.enabled || lookahead_cfg_.enabled || heat_cfg_.enabled || hotpin_active_)) {
+    if (reader_.is_per_layer_kv() && stats_.base_host_layers > 0 &&
+        (umf_cfg_.enabled || lookahead_cfg_.enabled || heat_cfg_.enabled || hotpin_active_)) {
+        std::fprintf(stderr, "haro ri653: blocked mixed-KV partial-pool/heat/lookahead reuse (uniform pitch assumption unsafe on is_per_layer_kv)\n");
+    } else if (stats_.base_host_layers > 0 && (umf_cfg_.enabled || lookahead_cfg_.enabled || heat_cfg_.enabled || hotpin_active_)) {
         cold_layer_idx_.assign(L, -1);
         uint32_t cold_cnt = 0u;
         uint64_t max_cold_eb = 0u;
@@ -2327,9 +2448,9 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
         }
 
         if (hotpin_global_) {
-            // Global flat-slab RI-554 MIH1 Heat-LRU is already initialized from plan (no legacy per-layer tracker).
+            // Global flat-slab MIH1 Heat-LRU is already initialized from plan (no legacy per-layer tracker).
         } else if (hotpin_active_) {
-            // Unified r97 Hot-Pin + RI-366b Shadow-LRU pool: all hotpin_slots_per_layer_ slots across ALL L layers
+            // Unified r97 Hot-Pin + Shadow-LRU pool: all hotpin_slots_per_layer_ slots across ALL L layers
             // are managed directly through slot_off_d_ with 0 duplicate VRAM slab and 0 remap kernel overhead!
             heat_cfg_.enabled = true;
             heat_cfg_.n_layers = L;

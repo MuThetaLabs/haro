@@ -1521,7 +1521,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     // Haro: Native MIH1 v1 Base MoE expert overlay (7.969 GiB zero-copy mmap on Metal!)
     {
-        const char * mih1_env = std::getenv("HARO_MIH1_PATH");
+        const char * mih1_env = ggml_ri739_option("HARO_MIH1_PATH");
         const bool layer_is_gpu = buft_list_layer && !buft_list_layer->empty() &&
             buft_list_layer->front().first != nullptr &&
             ggml_backend_dev_type(buft_list_layer->front().first) == GGML_BACKEND_DEVICE_TYPE_GPU;

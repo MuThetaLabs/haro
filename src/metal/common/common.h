@@ -8,6 +8,7 @@
 #include "ggml.h"
 #include "llama.h"
 
+#include <memory>
 #include <array>
 #include <list>
 #include <set>
@@ -819,6 +820,13 @@ struct common_params {
     std::string tts_speaker_text = "";
 
     bool is_gen_docs = false; // whether we are running inside llama-gen-docs
+    std::shared_ptr<void> ri739_bridge; // owns the private VXDF staging directory through draft load
+    // Only the selected one-slot M4 Lite profile requires a paired quote.
+    bool ri753_auto = false;
+    uint64_t ri753_vision = 0;
+    uint64_t ri753_vision_device = 0;
+    uint64_t ri753_guard = 0;
+    uint64_t ri753_draft = 0;
 };
 
 // call once at the start of a program if it uses libcommon
@@ -1044,6 +1052,7 @@ struct common_init_result {
 
     llama_model * model();
     llama_context * context();
+    void fail_startup();
 
     common_sampler * sampler(llama_seq_id seq_id);
     void reset_samplers();
@@ -1089,7 +1098,7 @@ struct common_threadpools {
     common_threadpools(const common_threadpools &) = delete;
     common_threadpools & operator=(const common_threadpools &) = delete;
 
-    void init(llama_context * ctx, const common_params & params);
+    bool init(llama_context * ctx, const common_params & params);
 
 private:
     ggml_threadpool * threadpool       = nullptr;

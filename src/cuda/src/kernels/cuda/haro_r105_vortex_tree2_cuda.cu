@@ -1,4 +1,4 @@
-// haro_r105_vortex_tree2_cuda.cu - Laptop r105/r106: RI-457 Option B Parallel Top-2 Branch Tree
+// haro_r105_vortex_tree2_cuda.cu - Laptop r105/r106: Option B Parallel Top-2 Branch Tree
 // with r106 Budgeted <=8-Node Tail-Trim Rule (strictly total_nodes <= max_nodes, min_spine >= 4).
 // Single-warp inline PTX lop3.b32 (0xCA select, 0xF8 mask combine) + __ballot_sync + __popc.
 // 0 shared memory, 0 __syncthreads(), 0 spills, 0 CPU sync inside kernel.
@@ -22,7 +22,7 @@ __device__ __forceinline__ uint32_t r105_lop3_0xca_u32(uint32_t sel_mask, uint32
 
 __device__ __forceinline__ uint32_t r105_lop3_0xf8_u32(uint32_t a, uint32_t b, uint32_t c) {
     uint32_t out;
-    // Truth table 0xF8: (a & b) | c
+    // Truth table 0xF8: a | (b & c) (matches (a & b) | c only when c == 0u; )
     asm volatile("lop3.b32 %0, %1, %2, %3, 0xF8;" : "=r"(out) : "r"(a), "r"(b), "r"(c));
     return out;
 }

@@ -1,5 +1,7 @@
 // src/prefill/gemm.cu - see include/haro/prefill/gemm.hpp.
 #include "haro/prefill/gemm.hpp"
+#include "haro/core/v095_policy.hpp"
+#include <climits>
 #include "haro/kernels/dequant_bf16.hpp"
 #include "haro/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "haro/core/emulate.hpp"
@@ -1381,6 +1383,8 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
         st = f16_gemm(CUBLAS_GEMM_ALGO2);
     }
     ck(st, "cublasGemmEx f16");
+    if (st==CUBLAS_STATUS_SUCCESS && haro::v095::ri708().active())
+        ++haro::v095::ri708_trace().cublas;
 #else
     ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
                     CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_32F, (int) ldy,
@@ -1489,6 +1493,77 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 #endif
 }
 
+int Gemm::q8_group(const View708* group, size_t count, size_t scratch_bytes) {
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    namespace q8 = haro::kernels::v095;
+    if (!haro::v095::ri708().shared || !group || count<2 || f16_io_ ||
+        !scratch_ || scratch_elems_<=0 || uint64_t(scratch_elems_)>SIZE_MAX/2 ||
+        scratch_bytes>size_t(scratch_elems_)*2 || uintptr_t(scratch_)%alignof(q8::X32) ||
+        !q8::tensor_device()) return 0;
+    const auto& v=group[0];
+    if (!v.x || uintptr_t(v.x)%2 || v.stream!=stream_ || v.layer<0 || !v.generation ||
+        v.m<4 || v.m>INT_MAX || v.k<=0 || v.k%32 || v.stride<v.k || v.stride>INT_MAX) return 0;
+    const int nb=int(v.k/32);
+    // HW_INVARIANT: grid.y, uint32 global thread index in pack_x, and actual scratch.
+    const size_t row_bytes=size_t(nb)*sizeof(q8::X32);
+    const int64_t cap=std::min<int64_t>(65535*16,
+        std::min<size_t>(scratch_bytes/row_bytes,(UINT32_MAX/32u)/size_t(nb)));
+    if (cap<4 || (v.m>cap && cap<8)) return 0;
+    auto overlaps=[](const void* a,size_t ax,const void* b,size_t bx) {
+        const uintptr_t x=uintptr_t(a), y=uintptr_t(b);
+        return x<=y ? y-x<ax : x-y<bx;
+    };
+    static_assert(sizeof(size_t)>=8,"CUDA address ABI");
+    const size_t xbytes=size_t(v.m)*v.stride*2;
+    if (overlaps(scratch_,scratch_bytes,v.x,xbytes)) return 0;
+    // Validate every consumer before touching X32 or any output. The existing
+    // v095::project path accepts both interleaved W32 and registered SoA.
+    for (size_t i=0;i<count;++i) {
+        const auto& a=group[i];
+        if (a.layer!=v.layer || a.generation!=v.generation || a.stream!=v.stream ||
+            a.x!=v.x || a.bf16!=v.bf16 || a.m!=v.m || a.k!=v.k || a.stride!=v.stride ||
+            a.type!=8 || !a.w || uintptr_t(a.w)%2 || !a.y || uintptr_t(a.y)%4 ||
+            a.n<=0 || (a.n&1) || a.n>=248320) return 0; // v095 FC excludes vocabulary
+        const size_t ybytes=size_t(a.m)*a.n*4;
+        if (overlaps(a.y,ybytes,scratch_,scratch_bytes) || overlaps(a.y,ybytes,v.x,xbytes)) return 0;
+        for (size_t j=0;j<i;++j)
+            if (overlaps(a.y,ybytes,group[j].y,size_t(v.m)*group[j].n*4)) return 0;
+        const int8_t* codes=nullptr;
+        const void* scales=nullptr;
+        int pk=0,pn=0;
+        if (haro::kernels::native_q8_0_packed_lookup(a.w,&codes,&scales,&pk,&pn) &&
+            (!codes || !scales || pk!=v.k || pn!=a.n)) return 0;
+    }
+    const auto cs=static_cast<cudaStream_t>(stream_);
+    if (side_scratch_ && cudaStreamWaitEvent(cs,(cudaEvent_t)side_ready_[0],0)!=cudaSuccess) return -1;
+    auto* packed=reinterpret_cast<q8::X32*>(scratch_);
+    auto& stats=haro::v095::ri708_trace();
+    for (int64_t first=0;first<v.m;) {
+        int64_t rows=std::min<int64_t>(v.m-first,cap);
+        if (v.m-first>rows && v.m-first-rows<4) rows-=4;
+        const int blocks=int(rows)*nb;
+        q8::pack_x<<<(blocks+7)/8,256,0,cs>>>(v.x+first*v.stride,int(v.stride),packed,blocks,nb,v.bf16);
+        if (cudaGetLastError()!=cudaSuccess) return -1;
+        for (size_t j=0;j<count;++j) {
+            const auto& a=group[j];
+            if (!q8::project(a.w,packed,a.y+first*a.n,int(rows),int(a.n),int(v.k),stream_,
+                             int(a.n),nullptr,int(v.stride),scratch_bytes,v.bf16,true) ||
+                cudaGetLastError()!=cudaSuccess) return -1;
+        }
+        ++stats.packs;
+        stats.consumers+=count;
+        stats.bytes+=rows*row_bytes;
+        stats.avoided+=rows*row_bytes*(count-1);
+        first+=rows;
+    }
+    // Last reader precedes scratch reuse, including the alternate dequant stream.
+    if (side_scratch_ && cudaEventRecord((cudaEvent_t)side_free_[0],cs)!=cudaSuccess) return -1;
+    return 1;
+#else
+    (void)group; (void)count; (void)scratch_bytes;
+    return 0;
+#endif
+}
 bool Gemm::q8_direct(const uint16_t* X, const void* W, float* Y, int64_t T, int64_t N,
                       int64_t K, int64_t ldy, int64_t ldx, bool bf16) {
 #if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
@@ -1513,9 +1588,44 @@ bool Gemm::q8_direct(const uint16_t* X, const void* W, float* Y, int64_t T, int6
 #endif
 }
 
+void Gemm::Trace728::edge(int i,void* stream) {
+    if (cudaEventRecord((cudaEvent_t)event[i],(cudaStream_t)stream)!=cudaSuccess) failed=true;
+}
+
+// The two independent weight images share one lease. No copy, output
+// transpose or extra dequant buffer. The caller validates views and types.
+bool Gemm::qkvz728(const uint16_t* x,int type,const void* qkv,const void* z,
+                   float* y,int64_t rows,Trace728* trace) {
+    constexpr int64_t K=2048, Q=8192, Z=4096;
+    if (!scratch_ || scratch_elems_<(Q+Z)*K || !x || !qkv || !z || !y ||
+        (type!=8 && type!=13) || rows<1 || rows>INT32_MAX) return false;
+    const int i=side_scratch_ ? side_cur_ : 0;
+    auto* const dst=i ? side_scratch_ : scratch_;
+    const auto st=(cudaStream_t)(side_scratch_ ? side_stream_ : stream_);
+    const auto cs=(cudaStream_t)stream_;
+    if (side_scratch_ && cudaStreamWaitEvent(st,(cudaEvent_t)side_free_[i],0)!=cudaSuccess) return false;
+    if (trace) { trace->slot=side_scratch_ ? i : 2; trace->edge(0,st); }
+    haro::kernels::dequant_f16(type,qkv,0,Q,K,dst,st);
+    haro::kernels::dequant_f16(type,z,0,Z,K,dst+Q*K,st);
+    if (trace) trace->edge(1,st);
+    if (side_scratch_ && cudaEventRecord((cudaEvent_t)side_ready_[i],st)!=cudaSuccess) return false;
+    if (trace) trace->edge(2,cs);
+    if (side_scratch_ && cudaStreamWaitEvent(cs,(cudaEvent_t)side_ready_[i],0)!=cudaSuccess) return false;
+    if (trace) trace->edge(3,cs);
+    f16(x,dst,y,rows,Q+Z,K,Q+Z,0.0f);
+    if (trace) trace->edge(4,cs);
+    if (side_scratch_) {
+        if (cudaEventRecord((cudaEvent_t)side_free_[i],cs)!=cudaSuccess) return false;
+        side_cur_^=1;
+        ++haro::v095::ri708_trace().side;
+    } else ++haro::v095::ri708_trace().dequant;
+    ++haro::v095::ri708_trace().projected;
+    return cudaPeekAtLastError()==cudaSuccess;
+}
+
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
-                  int64_t ldy, float beta, int64_t ldx) {
-    if (ggml_type==8 && beta==0.f && q8_direct(X,W_blocks,Y,T,N,K,ldy,ldx,false)) return;
+                  int64_t ldy, float beta, int64_t ldx, Trace728* trace728) {
+    if (ggml_type==8 && beta==0.f && q8_direct(X,W_blocks,Y,T,N,K,ldy,ldx,false)) { if (haro::v095::ri708().active()) ++haro::v095::ri708_trace().direct; return; }
 #ifdef HARO_USE_HIP
     // S23 (opt-in HARO_PF_PAD=1, with HARO_PF_GEMM=1 on chunks of HARO_PF_SWITCH_MIN_T+ tokens): the weight
     // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory
@@ -1562,11 +1672,12 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         std::exit(1);
     }
 #if defined(HARO_PREFILL_MMQ) && defined(__HIPCC__)
-    if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
+    if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) { if (haro::v095::ri708().active()) ++haro::v095::ri708_trace().mmq; return; }
 #endif
 #if !defined(__HIPCC__)
     if (ggml_type == 40 && (ldx == 0 || ldx == K) &&
         haro::prefill::dense_fp4_tc::gemm_f16_nvfp4(X, W_blocks, Y, T, N, K, ldy, beta, stream_)) {
+        if (haro::v095::ri708().active()) ++haro::v095::ri708_trace().other;
         return;
     }
 #endif
@@ -1606,6 +1717,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                 const int64_t ldy_eff = ldy > 0 ? ldy : N;
                 native(X + T_al * K, ggml_type, W_blocks, Y + T_al * ldy_eff, T_rem, N, K, ldy, beta, ldx);
             }
+            if (haro::v095::ri708().active()) ++haro::v095::ri708_trace().other;
             return;
         }
         if (dctx.used_scratch && dctx.side_free)
@@ -1667,6 +1779,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         }
         if (cw != nullptr) {
             f16(X, cw, Y, T, N, K, ldy, beta);
+            if (haro::v095::ri708().active()) ++haro::v095::ri708_trace().cached;
             return;
         }
     }
@@ -1683,6 +1796,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         }
         // the side stream's next dequant into scratch_ waits for these slices' reads and writes of it
         if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+        if (haro::v095::ri708().active()) ++haro::v095::ri708_trace().sliced;
         return;
     }
     if (side_scratch_) {
@@ -1693,16 +1807,26 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         // ahead of this GEMM do.
         uint16_t* const s = side_cur_ == 0 ? scratch_ : side_scratch_;
         (void) cudaStreamWaitEvent((cudaStream_t) side_stream_, (cudaEvent_t) side_free_[side_cur_], 0);
+        if (trace728) { trace728->slot=side_cur_; trace728->edge(0,side_stream_); }
         haro::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, s, side_stream_);
+        if (trace728) { trace728->edge(1,side_stream_); }
         (void) cudaEventRecord((cudaEvent_t) side_ready_[side_cur_], (cudaStream_t) side_stream_);
+        if (trace728) { trace728->edge(2,stream_); }
         (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[side_cur_], 0);
+        if (trace728) { trace728->edge(3,stream_); }
         f16(X, s, Y, T, N, K, ldy, beta);
+        if (trace728) { trace728->edge(4,stream_); }
         (void) cudaEventRecord((cudaEvent_t) side_free_[side_cur_], (cudaStream_t) stream_);
         side_cur_ ^= 1;
+        if (haro::v095::ri708().active()) ++haro::v095::ri708_trace().side;
         return;
     }
+    if (haro::v095::ri708().active()) ++haro::v095::ri708_trace().dequant;
+    if (trace728) { trace728->slot=2; trace728->edge(0,stream_); }
     haro::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+    if (trace728) { for (int i=1;i<=3;++i) trace728->edge(i,stream_); }
     f16(X, scratch_, Y, T, N, K, ldy, beta);
+    if (trace728) trace728->edge(4,stream_);
 }
 
 }  // namespace haro::prefill

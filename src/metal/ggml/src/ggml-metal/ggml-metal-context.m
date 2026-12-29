@@ -43,6 +43,11 @@ struct ggml_metal {
 
     int debug_graph;
 
+    // opt-in prefill GPU phase profiler (HARO_METAL_PHASE_PROF=1, default off -> 0 B / 0 overhead)
+    bool phase_prof;
+    double phase_ms[4];           // 0=other, 1=dense, 2=moe, 3=gdn_qsa
+    NSMutableArray * phase_cb_tags;
+
     struct ggml_metal_fusion_info * finfo;
 
     // capture state
@@ -82,6 +87,7 @@ struct ggml_metal {
     // error state - set when a command buffer fails during synchronize
     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
     bool has_error;
+    uint64_t ri753_graph;
 };
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
@@ -99,6 +105,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         // init context
         ggml_metal_t res = calloc(1, sizeof(struct ggml_metal));
+        if (!res || !dev) { free(res); return NULL; }
 
         id<MTLDevice> device = ggml_metal_device_get_obj(dev);
 
@@ -116,19 +123,13 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         res->dev = dev;
         res->lib = ggml_metal_device_get_library(dev);
-        if (res->lib == NULL) {
-            GGML_LOG_WARN("%s: the device does not have a precompiled Metal library - this is unexpected\n", __func__);
-            GGML_LOG_WARN("%s: will try to compile it on the fly\n", __func__);
-
-            res->lib = ggml_metal_library_init(dev);
-            if (res->lib == NULL) {
-                GGML_LOG_ERROR("%s: error: failed to initialize the Metal library\n", __func__);
-
-                free(res);
-
-                return NULL;
-            }
+        if (!res->lib || ggml_metal_library_get_device(res->lib) != dev) {
+            GGML_LOG_ERROR("RI739 missing device-owned library\n");
+            free(res);
+            return NULL;
         }
+        GGML_LOG_INFO("RI739_LIBRARY device_lib=%p context_lib=%p\n",
+                (void *) ggml_metal_device_get_library(dev), (void *) res->lib);
 
         res->ev_cpy  = ggml_metal_device_event_init(dev);
         res->ev_sync = ggml_metal_device_event_init(dev);
@@ -138,12 +139,25 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
         snprintf(res->name, sizeof(res->name), "%s", props_dev->name);
 
         res->d_queue = dispatch_queue_create("ggml-metal", DISPATCH_QUEUE_CONCURRENT);
+        if (!res->ev_cpy || !res->ev_sync || !res->d_queue) {
+            if (res->d_queue) dispatch_release(res->d_queue);
+            if (res->ev_sync) ggml_metal_device_event_free(dev, res->ev_sync);
+            if (res->ev_cpy) ggml_metal_device_event_free(dev, res->ev_cpy);
+            free(res);
+            return NULL;
+        }
 
         res->use_concurrency = getenv("GGML_METAL_CONCURRENCY_DISABLE") == nil;
 
         {
             const char * val = getenv("GGML_METAL_GRAPH_DEBUG");
             res->debug_graph = val ? atoi(val) : 0;
+        }
+        {
+            const char * pp = getenv("HARO_METAL_PHASE_PROF");
+            res->phase_prof = (pp != NULL && pp[0] == '1');
+            for (int k = 0; k < 4; ++k) res->phase_ms[k] = 0.0;
+            res->phase_cb_tags = res->phase_prof ? [[NSMutableArray alloc] init] : nil;
         }
 
         res->use_graph_optimize = true;
@@ -177,7 +191,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         res->gf = nil;
         res->encode_async = nil;
-        for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
+        for (int i = 0; i <= GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
             res->cmd_bufs[i].obj = nil;
         }
 
@@ -195,7 +209,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 void ggml_metal_free(ggml_metal_t ctx) {
     GGML_LOG_INFO("%s: deallocating\n", __func__);
 
-    for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
+    for (int i = 0; i <= GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
         if (ctx->cmd_bufs[i].obj) {
             [ctx->cmd_bufs[i].obj release];
         }
@@ -213,6 +227,10 @@ void ggml_metal_free(ggml_metal_t ctx) {
     @autoreleasepool {
         [ctx->buf_refs removeAllObjects];
         [ctx->buf_refs release];
+    }
+    if (ctx->phase_cb_tags) {
+        [ctx->phase_cb_tags release];
+        ctx->phase_cb_tags = nil;
     }
 
     if (ctx->pipelines_ext) {
@@ -270,10 +288,12 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
 
             MTLCommandBufferStatus status = [cmd_buf status];
             if (status != MTLCommandBufferStatusCompleted) {
-                GGML_LOG_ERROR("%s: error: command buffer %d failed with status %d\n", __func__, cb_idx, (int) status);
+                GGML_LOG_ERROR("%s: error: main command buffer %d failed with status %d label=%s\n",
+                    __func__, (int) cb_idx, (int)status, cmd_buf.label.UTF8String);
                 if (status == MTLCommandBufferStatusError) {
                     GGML_LOG_ERROR("error: %s\n", [[cmd_buf error].localizedDescription UTF8String]);
                 }
+                if (ggml_ri739_option("RI739_AUTO")) ggml_ri753_latch(UINT64_MAX);
                 ctx->has_error = true;
                 return;
             }
@@ -287,7 +307,8 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
 
             MTLCommandBufferStatus status = [cmd_buf status];
             if (status != MTLCommandBufferStatusCompleted) {
-                GGML_LOG_ERROR("%s: error: command buffer %d failed with status %d\n", __func__, (int) i, (int) status);
+                GGML_LOG_ERROR("%s: error: ext command buffer %d failed with status %d label=%s\n",
+                    __func__, (int) i, (int)status, cmd_buf.label.UTF8String);
                 if (status == MTLCommandBufferStatusError) {
                     GGML_LOG_ERROR("error: %s\n", [[cmd_buf error].localizedDescription UTF8String]);
                 }
@@ -297,20 +318,48 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
                     [ctx->cmd_bufs_ext[j] release];
                 }
                 [ctx->cmd_bufs_ext removeAllObjects];
+                if (ctx->phase_cb_tags) [ctx->phase_cb_tags removeAllObjects];
 
+                if (ggml_ri739_option("RI739_AUTO")) ggml_ri753_latch(UINT64_MAX);
                 ctx->has_error = true;
                 return;
+            }
+            if (ctx->phase_prof && ctx->phase_cb_tags && i < ctx->phase_cb_tags.count) {
+                const int ph = [ctx->phase_cb_tags[i] intValue];
+                if (ph >= 0 && ph < 4 && cmd_buf.GPUEndTime > cmd_buf.GPUStartTime) {
+                    ctx->phase_ms[ph] += (cmd_buf.GPUEndTime - cmd_buf.GPUStartTime) * 1000.0;
+                }
             }
 
             [cmd_buf release];
         }
 
         [ctx->cmd_bufs_ext removeAllObjects];
+        if (ctx->phase_prof && ctx->phase_cb_tags) {
+            [ctx->phase_cb_tags removeAllObjects];
+            const double tot = ctx->phase_ms[0] + ctx->phase_ms[1] + ctx->phase_ms[2] + ctx->phase_ms[3];
+            if (tot > 0.0) {
+                fprintf(stderr, "[metal_phase_prof] dense_pct=%.2f moe_pct=%.2f gdn_qsa_pct=%.2f other_pct=%.2f total_ms=%.3f breakeven_pct=34.09\n",
+                        100.0 * ctx->phase_ms[1] / tot, 100.0 * ctx->phase_ms[2] / tot,
+                        100.0 * ctx->phase_ms[3] / tot, 100.0 * ctx->phase_ms[0] / tot, tot);
+                for (int k = 0; k < 4; ++k) ctx->phase_ms[k] = 0.0;
+            }
+        }
     }
 
     @autoreleasepool {
         [ctx->buf_refs removeAllObjects];
     }
+}
+
+static int ri575_classify_node(const struct ggml_tensor * node) {
+    if (!node) return 0;
+    const char * n0 = node->name[0] != '\0' ? node->name : "";
+    const char * n1 = (node->src[1] && node->src[1]->name[0] != '\0') ? node->src[1]->name : "";
+    if (strstr(n0, "_exps") || strstr(n1, "_exps") || strstr(n0, "ffn_gate_inp")) return 2;
+    if (strstr(n0, "attn_") || strstr(n0, "ssm_") || strstr(n0, "gdn") || strstr(n0, "qsa") || strstr(n0, "kq_")) return 3;
+    if (strstr(n0, "ffn_") || strstr(n0, "norm") || strstr(n0, "output") || node->op == GGML_OP_MUL_MAT) return 1;
+    return 0;
 }
 
 static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_tensor * t) {
@@ -324,6 +373,7 @@ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_te
 }
 
 void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    if (ggml_ri753_failed()) return;
     @autoreleasepool {
         // wrap the source data into a Metal buffer
         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
@@ -344,6 +394,8 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, 
         // this will be queued at the end, after any currently ongoing GPU operations
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+        ggml_ri753_label_cb(cmd_buf,ctx,"ext",ctx->ri753_graph,-1,0,0,"-","async.set",ctx->cmd_bufs_ext.count);
+        if (!cmd_buf) { [buf_src release]; return; }
         id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
 
         [encoder copyFromBuffer:buf_src
@@ -370,6 +422,7 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, 
 }
 
 void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    if (ggml_ri753_failed()) return;
     @autoreleasepool {
         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
         id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:data
@@ -390,6 +443,8 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
         // this will be queued at the end, after any currently ongoing GPU operations
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+        ggml_ri753_label_cb(cmd_buf,ctx,"ext",ctx->ri753_graph,-1,0,0,"-","async.get",ctx->cmd_bufs_ext.count);
+        if (!cmd_buf) { [buf_dst release]; return; }
         id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
 
         [encoder copyFromBuffer:bid_src.metal
@@ -416,6 +471,7 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
 }
 
 bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, const struct ggml_tensor * src, struct ggml_tensor * dst) {
+    if (ggml_ri753_failed()) return false;
     @autoreleasepool {
         struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(src);
         struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(dst);
@@ -426,7 +482,8 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
 
         id<MTLCommandQueue> dst_queue = ggml_metal_device_get_queue(ctx_dst->dev);
         id<MTLCommandBuffer> sync_cmd_buf = [dst_queue commandBuffer];
-
+        ggml_ri753_label_cb(sync_cmd_buf,ctx_dst,"ext",ctx_dst->ri753_graph,-1,0,0,"-","copy.signal",ctx_dst->cmd_bufs_ext.count);
+        if (!sync_cmd_buf) return false;
         ggml_metal_event_encode_signal(ctx_dst->ev_sync, sync_cmd_buf);
 
         [sync_cmd_buf commit];
@@ -440,6 +497,8 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
         // this will be queued at the end, after any currently ongoing GPU operations
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx_src->dev);
         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
+        ggml_ri753_label_cb(cmd_buf,ctx_src,"ext",ctx_src->ri753_graph,-1,0,0,"-","copy.wait",ctx_src->cmd_bufs_ext.count);
+        if (!cmd_buf) return false;
         ggml_metal_event_encode_wait(ctx_dst->ev_sync, cmd_buf);
         id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
 
@@ -471,8 +530,16 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
     }
 }
 
+static void ri753_graph_label(ggml_metal_t ctx, id<MTLCommandBuffer> cb, const char * family, int slot, int begin, int end) {
+    const struct ggml_tensor * node = begin >= 0 && begin < end && end <= ctx->gf->n_nodes ? ctx->gf->nodes[begin] : NULL;
+    ggml_ri753_label_cb(cb,ctx,family,ctx->ri753_graph,slot,begin,end,
+        node ? node->name : "-",node ? ggml_op_name(node->op) : "-",ctx->cmd_bufs_ext.count);
+}
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
-    if (ctx->has_error) {
+    if (!ctx || !gf || !ctx->dev || !ctx->d_queue || !ctx->lib ||
+            ctx->lib != ggml_metal_device_get_library(ctx->dev)) return GGML_STATUS_FAILED;
+    if (ctx->has_error || ggml_ri753_failed()) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
         return GGML_STATUS_FAILED;
     }
@@ -499,6 +566,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
     @autoreleasepool {
         ctx->gf = gf;
+        ++ctx->ri753_graph;
 
         // the main thread encodes [0, cb_start[0]) and the extra command buffer i encodes [cb_start[i], cb_start[i + 1])
         // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
@@ -571,13 +639,19 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
             for (int i0 = 0; i0 < gf->n_nodes; ) {
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
+                const int ph0 = ctx->phase_prof ? ri575_classify_node(gf->nodes[i0]) : 0;
                 int i1 = i0;
                 while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
+                    if (ctx->phase_prof && i1 > i0 && ri575_classify_node(gf->nodes[i1]) != ph0) {
+                        break;
+                    }
                     i1 += ggml_metal_fusion_max(gf, i1);
                 }
                 i1 = MIN(i1, gf->n_nodes);
 
                 id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+                ri753_graph_label(ctx,cmd_buf,"graph.ext",(int)ctx->cmd_bufs_ext.count,i0,i1);
+                if (!cmd_buf) return GGML_STATUS_FAILED;
                 [cmd_buf retain];
                 [cmd_buf enqueue];
 
@@ -599,19 +673,24 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 // checked and released by ggml_metal_synchronize
                 [ctx->cmd_bufs_ext addObject:cmd_buf];
+                if (ctx->phase_prof && ctx->phase_cb_tags) {
+                    [ctx->phase_cb_tags addObject:@(ph0)];
+                }
 
                 ctx->cmd_buf_last = cmd_buf;
 
                 i0 = i1;
             }
 
-            return GGML_STATUS_SUCCESS;
+            return ggml_ri753_failed() ? GGML_STATUS_FAILED : GGML_STATUS_SUCCESS;
         }
 
         // the main thread commits the first few commands immediately
         // cmd_buf[n_cb]
         {
             id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+            ri753_graph_label(ctx,cmd_buf,"graph.main",n_cb,0,ctx->cb_start[0]);
+            if (!cmd_buf) return GGML_STATUS_FAILED;
             [cmd_buf retain];
 
             if (ctx->cmd_bufs[n_cb].obj) {
@@ -631,6 +710,15 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // cmd_buf[0.. n_cb)
         for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
             id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+            ri753_graph_label(ctx,cmd_buf,"graph.worker",cb_idx,ctx->cb_start[cb_idx],ctx->cb_start[cb_idx+1]);
+            if (!cmd_buf) {
+                // Retire any earlier empty queued workers before returning a failed graph.
+                for (int j = 0; j < cb_idx; ++j) {
+                    id<MTLCommandBuffer> pending = ctx->cmd_bufs[j].obj;
+                    if (pending.status == MTLCommandBufferStatusEnqueued) [pending commit];
+                }
+                return GGML_STATUS_FAILED;
+            }
             [cmd_buf retain];
 
             if (ctx->cmd_bufs[cb_idx].obj) {
@@ -667,7 +755,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 MTLCommandBufferStatus status = [cmd_buf status];
                 if (status != MTLCommandBufferStatusCompleted) {
-                    GGML_LOG_INFO("%s: command buffer %d failed with status %lu\n", __func__, n_cb, status);
+                    GGML_LOG_ERROR("%s: capture buffer %d failed with status %ld label=%s\n", __func__, n_cb, (long)status, cmd_buf.label.UTF8String);
+                    if (ggml_ri739_option("RI739_AUTO")) ggml_ri753_latch(UINT64_MAX);
                     if (status == MTLCommandBufferStatusError) {
                         GGML_LOG_INFO("error: %s\n", [[cmd_buf error].localizedDescription UTF8String]);
                     }
@@ -682,7 +771,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 MTLCommandBufferStatus status = [cmd_buf status];
                 if (status != MTLCommandBufferStatusCompleted) {
-                    GGML_LOG_INFO("%s: command buffer %d failed with status %lu\n", __func__, i, status);
+                    GGML_LOG_ERROR("%s: capture buffer %d failed with status %ld label=%s\n", __func__, i, (long)status, cmd_buf.label.UTF8String);
+                    if (ggml_ri739_option("RI739_AUTO")) ggml_ri753_latch(UINT64_MAX);
                     if (status == MTLCommandBufferStatusError) {
                         GGML_LOG_INFO("error: %s\n", [[cmd_buf error].localizedDescription UTF8String]);
                     }
@@ -723,7 +813,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         }
     }
 
-    return GGML_STATUS_SUCCESS;
+    return ggml_ri753_failed() ? GGML_STATUS_FAILED : GGML_STATUS_SUCCESS;
 }
 
 void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
@@ -740,7 +830,8 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
     @autoreleasepool {
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
-
+        ggml_ri753_label_cb(cmd_buf,ctx,"ext",ctx->ri753_graph,-1,0,0,"-","event.record",ctx->cmd_bufs_ext.count);
+        if (!cmd_buf) return;
         ggml_metal_event_encode_signal(ev, cmd_buf);
 
         [cmd_buf commit];
@@ -756,7 +847,8 @@ void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
     @autoreleasepool {
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
-
+        ggml_ri753_label_cb(cmd_buf,ctx,"ext",ctx->ri753_graph,-1,0,0,"-","event.wait",ctx->cmd_bufs_ext.count);
+        if (!cmd_buf) return;
         ggml_metal_event_encode_wait(ev, cmd_buf);
 
         [cmd_buf commit];

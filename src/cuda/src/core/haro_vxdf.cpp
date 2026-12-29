@@ -59,7 +59,7 @@ bool parse_vxdf_v5_file(const std::string& path, VxdfV5File& out, std::string& e
         return false;
     }
 
-    // HEADER_STRUCT = "<4s17I2d4f4Q5B39s76x" (exact match to vortexd_v5_vxdf.py!)
+    // HEADER_STRUCT = "<4s17I2d4f4Q5B39s76x" (exact match to the VXDF encoder!)
     const uint32_t magic = rd_u32(hdr + 0);
     if (magic != kVxdfMagic) {
         err = "vxdf v5: bad magic (expected 'VXDF')";
@@ -263,8 +263,9 @@ VxdfTreeSpec build_vxdf_tree(TreeMode mode, int32_t anchor_tok, int n_drafts,
                              const int32_t* tok1, const float* prob1,
                              const int32_t* tok2, const float* prob2,
                              const float* ent_pred,
-                             float gamma_branch, float ent_blend, int max_nodes) {
+                             float gamma_branch, float ent_blend, int max_nodes, const ToptPrice738* shadow) {
     VxdfTreeSpec tr{};
+    if (shadow && shadow->result) *shadow->result=ToptDecision738{};
     const int cap = std::clamp(max_nodes, 1, kToptMaxNodes);
     const int nd = std::clamp(n_drafts, 0, cap - 1);
 
@@ -399,6 +400,13 @@ VxdfTreeSpec build_vxdf_tree(TreeMode mode, int32_t anchor_tok, int n_drafts,
     int best_sp_d = conf_trim ? 0 : nd;
     float best_score = conf_trim ? (1.0f / (trim_base + trim_slope * 1.0f)) : -1.0f;
     std::vector<int> best_leaves;
+    // Observe the original enumeration only. S scales both the cost and
+    // comparison margin, so reuse the production float decision exactly.
+    const bool observe=shadow && shadow->result && (shadow->kv==4 || shadow->kv==5) &&
+        conf_trim && cap<=8 && trim_base==7.5f && trim_slope==1.05f;
+    const double intercept=observe && shadow->kv==5 ? 59501.0/3455.0 : 204273.0/11680.0;
+    int picked=1, p_budget=1, p_rows=1;
+    double p_score=1.0/(intercept+0.50);
 
     const int b_min = conf_trim ? 2 : cap;
     for (int budget = b_min; budget <= cap; ++budget) {
@@ -429,7 +437,16 @@ VxdfTreeSpec build_vxdf_tree(TreeMode mode, int32_t anchor_tok, int n_drafts,
                 chosen.push_back(cands[(size_t) j].second);
             }
             const float score = conf_trim ? ((1.0f + gain) / cost_ms) : gain;
+            if (observe) {
+                const double shadow_score=(1.0+double(gain))/(intercept+0.50*budget);
+                if (shadow_score>p_score+1e-6) {
+                    p_score=shadow_score;
+                    p_budget=budget;
+                    p_rows=1+sp_d+int(chosen.size());
+                }
+            }
             if (score > best_score + 1e-6f) {
+                picked=budget;
                 best_score = score;
                 best_sp_d = sp_d;
                 best_leaves = std::move(chosen);
@@ -458,6 +475,10 @@ VxdfTreeSpec build_vxdf_tree(TreeMode mode, int32_t anchor_tok, int n_drafts,
         tr.ancestor_mask[idx] = (uint16_t) (tr.ancestor_mask[pk] | (1u << idx));
         tr.cum_prob[idx] = surv[pk] * eff_p2[pk];
         tr.origin[idx] = NodeOrigin::NeuralDraft;
+    }
+    if (observe) {
+        const double z=shadow->kv==5 ? 12938.0/7845.0 : 229333.0/140226.0;
+        *shadow->result={picked,int(tr.n_nodes),int(tr.spine_len),p_budget,p_rows,z*(7.5+1.05*picked)};
     }
     return tr;
 }

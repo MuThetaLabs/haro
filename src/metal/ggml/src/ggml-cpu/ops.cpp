@@ -6312,6 +6312,9 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_I32:
         case GGML_TYPE_I64:
         case GGML_TYPE_F64:
+        case GGML_TYPE_TQT_KV4:
+        case GGML_TYPE_TQT_KV5:
+        case GGML_TYPE_MIH1_BASE:
         case GGML_TYPE_COUNT:
             {
                 GGML_ABORT("fatal error");

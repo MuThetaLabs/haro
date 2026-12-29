@@ -624,6 +624,25 @@ static bool ggml_backend_metal_cpy_tensor_async(ggml_backend_t backend_src, ggml
 static enum ggml_status ggml_backend_metal_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_metal_t ctx = (ggml_metal_t)backend->context;
 
+    if (!ctx || !cgraph || (cgraph->n_nodes && !cgraph->nodes)) return GGML_STATUS_FAILED;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        auto * node = cgraph->nodes[i];
+        if (!node) return GGML_STATUS_FAILED;
+        if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE) || ggml_is_empty(node) ||
+                node->op == GGML_OP_NONE || node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
+                node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) continue;
+        for (int j = -1; j < GGML_MAX_SRC; ++j) {
+            const auto * t = j < 0 ? node : node->src[j];
+            if (!t || ggml_is_empty(t)) continue;
+            const auto * owner = t->view_src ? t->view_src : t;
+            auto * b = owner->buffer;
+            if (!b || !b->context || !ggml_backend_buffer_is_metal(b) ||
+                    !ggml_metal_buffer_get_id((ggml_metal_buffer_t)b->context, t).metal) {
+                GGML_LOG_ERROR("RI739 unmapped op=%d tensor=%s type=%d bytes=%zu\n", i, t->name, (int)t->type, ggml_nbytes(t));
+                return GGML_STATUS_FAILED;
+            }
+        }
+    }
     return ggml_metal_graph_compute(ctx, cgraph);
 }
 
@@ -686,6 +705,7 @@ static ggml_guid_t ggml_backend_metal_guid(void) {
 }
 
 ggml_backend_t ggml_backend_metal_init(void) {
+    if (!ggml_backend_reg_dev_count(ggml_backend_metal_reg())) return nullptr;
     ggml_backend_dev_t dev = ggml_backend_reg_dev_get(ggml_backend_metal_reg(), 0);
     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
 
@@ -864,7 +884,7 @@ static ggml_backend_event_t ggml_backend_metal_device_event_new(ggml_backend_dev
     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
 
     ggml_metal_event_t event = ggml_metal_device_event_init(ctx_dev);
-    GGML_ASSERT(event);
+    if (!event) return nullptr;
 
     ggml_backend_event_t ev = new ggml_backend_event {
         /* .device  = */ dev,
@@ -1070,10 +1090,12 @@ static ggml_backend_reg_i ggml_backend_metal_reg_i = {
 };
 
 static ggml_backend_dev_t ggml_backend_metal_device_init(ggml_backend_reg_t reg, int device) {
+    auto * metal = ggml_metal_device_get(device, g_devices);
+    if (!metal || !ggml_metal_device_get_library(metal)) return nullptr;
     return new ggml_backend_device {
         /* .iface   = */ ggml_backend_metal_device_i,
         /* .reg     = */ reg,
-        /* .context = */ ggml_metal_device_get(device, g_devices),
+        /* .context = */ metal,
     };
 }
 
@@ -1113,6 +1135,7 @@ ggml_backend_reg_t ggml_backend_metal_reg(void) {
 
             for (int i = 0; i < g_devices; ++i) {
                 auto * dev = ggml_backend_metal_device_init(&reg, i);
+                if (!dev) { g_devices = i; break; }
                 devs.emplace_back(dev);
 
                 reg_ctx->devices.push_back(dev);

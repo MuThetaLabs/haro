@@ -257,7 +257,7 @@
    "tools": [
     "read_file"
    ],
-   "input": "I should check the <tool> project note to see what's already been completed and what's still open, then look at the current live state to understand w\n\n\n<tool_call>\n<function=read_file>\n<parameter=path>\n/workspace/<private-path>\n</parameter>\n<parameter=limit>\n120\n</parameter>\n</function>\n</tool_call>",
+   "input": "I should check the <tool> project note to see what's already been completed and what's still open, then look at the current live state to understand w\n\n\n<tool_call>\n<function=read_file>\n<parameter=path>\nsample\\Documents\\<private-path>\n</parameter>\n<parameter=limit>\n120\n</parameter>\n</function>\n</tool_call>",
    "calls": []
   },
   {
@@ -310,7 +310,7 @@
    "tools": [
     "search_files"
    ],
-   "input": "Index.md'yi kontrol edip güncellemem gerekiyor, sonra skill'i yamamam, backup dosyasını silmem, commit ve push işlemini yapmam, codegraph sync ve grap\n\n\n<tool_call>\n<function=search_files>\n<parameter=context>\n2\n</parameter>\n<parameter=output_mode>\ncontent\n</parameter>\n<parameter=path>\n/workspace/<private-path>\n</parameter>\n<parameter=pattern>\nemulat|Emulat|borç|kopya\n</parameter>\n</function>\n</tool_call>",
+   "input": "Index.md'yi kontrol edip güncellemem gerekiyor, sonra skill'i yamamam, backup dosyasını silmem, commit ve push işlemini yapmam, codegraph sync ve grap\n\n\n<tool_call>\n<function=search_files>\n<parameter=context>\n2\n</parameter>\n<parameter=output_mode>\ncontent\n</parameter>\n<parameter=path>\nsample\\Documents\\<private-path>\n</parameter>\n<parameter=pattern>\nemulat|Emulat|borç|kopya\n</parameter>\n</function>\n</tool_call>",
    "calls": [
     "search_files"
    ]
@@ -321,7 +321,7 @@
    "tools": [
     "terminal"
    ],
-   "input": "Now the full picture is in place. Let me audit the claims in the environment hint one by one:\n\n\n<tool_call>\n<function=terminal>\n<parameter=command>\ndate \"+%Y-%m-%d %A %Z %z\"; echo ---; sed -n '60,64p' \"/c/Users/Ai/AppData/Local/hermes/con …\n</parameter>\n</function>\n</tool_call>",
+   "input": "Now the full picture is in place. Let me audit the claims in the environment hint one by one:\n\n\n<tool_call>\n<function=terminal>\n<parameter=command>\ndate \"+%Y-%m-%d %A %Z %z\"; echo ---; sed -n '60,64p' \"/sample/AppData/Local/hermes/con …\n</parameter>\n</function>\n</tool_call>",
    "calls": [
     "terminal"
    ]

@@ -1,6 +1,6 @@
 # Haro Engine: High-Density CUDA/Metal Inference Engine
 
-> **Release `v1.0.0` (`MuThetaLabs/haro`):** Clean-room C++/CUDA/Metal source code, verified benchmark receipts, and provenance for [`https://github.com/MuThetaLabs/haro`](https://github.com/MuThetaLabs/haro) (Apache-2.0).
+> **[Release v1.2.0](RELEASE-v1.2.0.md) (`MuThetaLabs/haro`):** Clean-room C++/CUDA/Metal source code, verified benchmark receipts, and provenance for [`https://github.com/MuThetaLabs/haro`](https://github.com/MuThetaLabs/haro) (Apache-2.0).
 > **Author:** Marco P. Tenorio-Esparza (`MuTheta Lab`, `mtenorio@mutheta.dev`, `@MuTheta_x`)
 > **Companion Codec (Public Live):** [`MuThetaLabs/mih`](https://github.com/MuThetaLabs/mih) (Apache-2.0 zero-LUT `MIH1` / `TQT-c2` / `TQT-KV4` kernels, zero-LUT multi-shell `E8` 8D lattice preview, and `24/24` Lean `4.36.0` proofs, `0 sorry`).
 
@@ -46,7 +46,7 @@ All rows use enforced power caps, `max_tokens=131,072`, native `BF16` vision pre
 
 | Hardware & Enforced Cap | Configuration | Speed & Long-Context Receipts | Public Quality Benchmarks |
 | :--- | :--- | :--- | :--- |
-| **RTX 3090 24 GB (250.00 W cap)** | `Mih` (`11.72 GiB` `MIH1 kv=6`, zero env vars) + `DFlash2` | `64K = 339.6 tok/s`, `256K = 261.5 tok/s`, `1M = 202.3 tok/s`, `4M = 174.8 tok/s` (`20.13 GiB` VRAM flat); `64K x 8` lockstep = `526.7 agg tok/s` (`65.8/str`) | `QuantMark v1.0 = 93.51%` (`KL 0.06715`, vs `FITQ 2.0` `92.24%` @ `13.34 GiB`); `GPQA Diamond = 168/198 (84.85%)` @ `330.1 tok/s`; `AIME 2024+2025 = 53/60 (88.3%)` @ `352.0 tok/s`; `MMMU val = 632/900 (70.2%)`; `OCRBench v1 = 872/1,000`; **Step 5 `LiveCodeBench-v6 (175/175)`: `119/175 (68.00%, +9 vs prior kv6_ldlq 110/175; Hard 41/80 [+14], stdin 66/112, func 53/63; 362.75 tok/s, 98.29% EOS, 0 B leak; two-part merge post grader fix)`** |
+| **RTX 3090 24 GB (250.00 W cap)** | `Mih` (`11.72 GiB` `MIH1 kv=6`, zero env vars) + `DFlash2` | `64K = 339.6 tok/s`, `256K = 261.5 tok/s`, `1M = 202.3 tok/s`, `4M = 174.8 tok/s` (`20.13 GiB` VRAM flat); `64K x 8` lockstep = `526.7 agg tok/s` (`65.8/str`) | `QuantMark v1.0 = 93.51%` (`KL 0.06715`, vs `FITQ 2.0` `92.24%` @ `13.34 GiB`); `GPQA Diamond = 168/198 (84.85%)` @ `330.1 tok/s`; `AIME 2024+2025 = 53/60 (88.3%)` @ `352.0 tok/s`; `MMMU val = 632/900 (70.2%)`; `OCRBench v1 = 872/1,000`; **Pro-24GB (MIH1 kv=6) `LiveCodeBench-v6` (175/175)`: `119/175 (68.00%, +9 vs prior kv6_ldlq 110/175; Hard 41/80 [+14], stdin 66/112, func 53/63; 362.75 tok/s, 98.29% EOS, 0 B leak; two-part merge post grader fix)`** |
 | **80.000 W Laptop RTX 4090 (16 GB)** | `Mih` (`11.72 GiB` `MIH1 kv=6`) + Split-MoE (`hybrid_fast`, zero env vars) | `8 GiB 64K = 69.96 tok/s` (`+24.0%`), `8 GiB 128K = 48.61 tok/s` (`+16.7%`), `12 GiB 64K = 109.00 tok/s` (`+16.4%`), `12 GiB 512K = 76.24 tok/s` (`+4.1%`), `16 GiB 64K = 136.04 tok/s` (`+5.1%`); stacked `256K` (`topk=16`) = **`136.37 tok/s`**; `1M` high = **`105.16 tok/s`** (retry `95.10`, step `-7.8%`, pf `+7.2%`) | `MATH-500 (500) = 489/500 (97.80%)` @ `168.6 tok/s` (public since 2021; comparability only); **`AIME 2024+2025 (60) = 54/60 (90.0%)` ATH** (`A24=27/30`, `A25=27/30`, `+2` vs `Q8_0` `52/60`, `154.99` sust / `177.76` mean `tok/s`, `82.2%` res., `0` env vars, `0` breaches, `0` leak; text-only pass) |
 | **16 GB Mac Mini M4 (Apple Metal)** | `Mih` (`11.72 GiB` `MIH1 kv=6`, zero env vars, `0` OS swap-outs) | `0K` to `1M` (`945,060 tok`) = `34.4` to `30.0 tok/s`, `227.1 tok/s` prefill, `~3.4 GiB` flat RSS, `0` OS swap-outs | Native `BF16` vision preserved (matching public quality pass tracked separately) |
 
@@ -76,7 +76,7 @@ Licensed under the **Apache License 2.0**. Open credits:
 
 ---
 
-## Latest Verified Release Measurements (Qwen4-35B-A3B, Zero Env Vars)
+## Earlier release measurements (Qwen4-35B-A3B, Zero Env Vars)
 
 All measurements below run under enforced power caps (`250 W` RTX 3090, `80 W` laptop RTX 4090, `0` OS swap-outs on `16 GB` Mac Mini M4) with `max_tokens=131,072` (`128K` output cap), native `BF16` Vision preserved, and explicit credit to `FITQ 2.0 (Apache-2.0, Morrowmake)`, `DFlash2`, and `Haro Engine`:
 
@@ -148,23 +148,15 @@ All public quality evaluations below run on `Qwen4-35B-A3B` with greedy decoding
 
 ## CLI & Configuration Interface (`haro-server`)
 
-All commands, environment variables, and HTTP extensions use the canonical **`haro`** namespace:
+The CUDA worker reads requests on standard input. Supply matching model files for the pack, trunk, PLE shard and expert overlay. The vision switch accepts image embeddings from the BF16 vision encoder.
 
 ```bash
-# Single-GPU pure-VRAM serving with SealKV B=64, LSA-32 +-1 halo, Vision, and live DFlash2 (VXDF v5) + Haro Engine
-HARO_KV_FORMAT=tqt_kv4 \
-HARO_SEALKV_BLOCK=64 \
-HARO_LSA_HALO=1 \
-HARO_MAX_OUTPUT_TOKENS=131072 \
-haro-server \
-  --model /path/to/qwen4-35b-a3b.mih1 \
-  --vision /path/to/mmproj-bf16.bin \
-  --draft-vxdf /path/to/qwen4_dflash2_5l.vxdf \
-  --ctx-size 1048576 \
-  --yarn auto \
-  --pin-experts-json /path/to/pinned_experts.json \
-  --host 127.0.0.1 \
-  --port 8080
+haro-server --serve --tier auto --max-context 1048576 --max-new 131072 \
+  --pack /path/to/pack-trunk40 --native /path/to/trunk.gguf \
+  --ple-gguf /path/to/ple-shard.gguf --ple-io ram \
+  --mih-overlay /path/to/experts.mih --mih-tier base \
+  --splat-kv on --splat-page-router on --splat-tree on \
+  --spec 8 --draft dflash2 --draft-vxdf /path/to/dflash2.vxdf --vision
 ```
 
 | Environment Variable / Endpoint | Purpose | Default |

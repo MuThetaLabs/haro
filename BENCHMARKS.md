@@ -144,4 +144,4 @@ Fidelity against the exact BF16 model:
 ## References
 
 - Codec, CUDA/Metal kernels, and 24/24 Lean 4 proofs (Apache-2.0): `https://github.com/MuThetaLabs/mih`
-- Upstream prior art: `SealKV` (`arXiv:2612.02036`), `tqLLM`, `QTIP`, `StreamingLLM`, `vLLM`, `RadixArk DFlash2`, `S-Code` (`arXiv:2612.07455`), `Strata` (MIT), and `llama.cpp/ggml` (MIT). See [`NOTICE`](NOTICE) and [`PROVENANCE.md`](PROVENANCE.md).
+- Upstream prior art: `SealKV` (`arXiv:2612.02036`), `tqLLM`, `QTIP`, `StreamingLLM`, `vLLM`, `RadixArk DFlash2`, `S-Code` (`arXiv:2612.07455`), [CUDA upstream](NOTICE) (MIT), and `llama.cpp/ggml` (MIT). See [`NOTICE`](NOTICE) and [`PROVENANCE.md`](PROVENANCE.md).

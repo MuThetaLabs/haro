@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// mih1_hotpin_host.cpp - CPU-only MSVC /W4 /WX host unit test for RI-554 MIH1 per-expert Heat-LRU residency.
+// mih1_hotpin_host.cpp - CPU-only MSVC /W4 /WX host unit test for MIH1 per-expert Heat-LRU residency.
 #include "haro/core/mih1_hotpin.hpp"
 
 #include <cmath>
@@ -214,7 +214,7 @@ void test_live_zipf_heat_lru() {
 
 void test_p2j_unlock_profile_coda_and_prefill() {
     using namespace haro::core::mih1_hotpin;
-    // 1. HARO_RI554=1 allowed on MIH1 (for --tier 12gb / --tier 8gb), denied on non-MIH1 or explicit mode=0
+    // 1. the tier hotpin setting allowed on MIH1 (for --tier 12gb / --tier 8gb), denied on non-MIH1 or explicit mode=0
     CHECK(ri554_allows_mih1(true, -1));
     CHECK(ri554_allows_mih1(true, 1));
     CHECK(!ri554_allows_mih1(true, 0));
@@ -229,9 +229,9 @@ void test_p2j_unlock_profile_coda_and_prefill() {
     CHECK(coda_headroom_mib(false, 262144, true) == 0);
 
     // 3. Auto-discovery checks --pack dir AND its parent dir (forward slashes: portable on Windows + Linux POSIX!)
-    const auto cands = profile_candidate_paths({"D:/models/UD-IQ2_XXS/pack-trunk40"}, /*check_is_file=*/false);
+    const auto cands = profile_candidate_paths({"models/UD-IQ2_XXS/pack-trunk40"}, /*check_is_file=*/false);
     CHECK(cands.size() >= 4u);
-    const std::string want_parent = (std::filesystem::path("D:/models/UD-IQ2_XXS") / "expert-profile-40x256.bin").lexically_normal().string();
+    const std::string want_parent = (std::filesystem::path("models/UD-IQ2_XXS") / "expert-profile-40x256.bin").lexically_normal().string();
     CHECK(std::find(cands.begin(), cands.end(), want_parent) != cands.end());
 
     // 4. Prefill swap suppression + end-of-prefill batch flush preserves bijection
@@ -257,7 +257,7 @@ void test_p2j_unlock_profile_coda_and_prefill() {
     CHECK(swaps[0].promote_layer == 0u && swaps[0].promote_expert == 250u);
     CHECK(cache.slot_of(0u, 250u) == swaps[0].slot);
     CHECK(cache.verify_bijection());
-    // 5. RI-569/RI-569b DMA scratch-ring (48 slots ON / 32 slots OFF) + auto-per-tier STAGE_DECODE + 8/12 GiB cap
+    // 5. DMA scratch-ring (48 slots ON / 32 slots OFF) + auto-per-tier STAGE_DECODE + 8/12 GiB cap
     CHECK(Mih1DmaScratchRing::kDefaultSlots == 48u);
     CHECK(Mih1DmaScratchRing::kCompactSlots == 32u);
     CHECK(uint64_t(Mih1DmaScratchRing::kDefaultSlots) * kKv6ExpertBytes == 58982400ull);

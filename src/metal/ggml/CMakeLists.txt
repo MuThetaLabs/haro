@@ -284,8 +284,22 @@ option(GGML_ZENDNN                          "ggml: use ZenDNN"                  
 option(ZENDNN_ROOT                          "ggml: path to ZenDNN installation"               "")
 
 # extra artifacts
-option(GGML_BUILD_TESTS    "ggml: build tests"    ${GGML_STANDALONE})
-option(GGML_BUILD_EXAMPLES "ggml: build examples" ${GGML_STANDALONE})
+set(_GGML_BUILD_TESTS_DEFAULT ${GGML_STANDALONE})
+if (NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
+    set(_GGML_BUILD_TESTS_DEFAULT OFF)
+    if (GGML_BUILD_TESTS)
+        message(FATAL_ERROR "GGML_BUILD_TESTS=ON requires the complete tests source directories")
+    endif()
+endif()
+option(GGML_BUILD_TESTS    "ggml: build tests"    ${_GGML_BUILD_TESTS_DEFAULT})
+set(_GGML_BUILD_EXAMPLES_DEFAULT ${GGML_STANDALONE})
+if (NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/CMakeLists.txt")
+    set(_GGML_BUILD_EXAMPLES_DEFAULT OFF)
+    if (GGML_BUILD_EXAMPLES)
+        message(FATAL_ERROR "GGML_BUILD_EXAMPLES=ON requires the complete examples source directories")
+    endif()
+endif()
+option(GGML_BUILD_EXAMPLES "ggml: build examples" ${_GGML_BUILD_EXAMPLES_DEFAULT})
 
 #
 # dependencies

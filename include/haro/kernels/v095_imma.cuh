@@ -166,8 +166,8 @@ static __global__ void q8_tile(const X32* x, const W32* w, const signed char* co
 }
 // FC only. Q8_1 input is either producer-owned or quantized into the GEMM's existing scratch.
 inline bool project(const void* w, const void* xq, float* y, int m, int n, int k, void* stream,
-                    int ld=0, const uint16_t* x16=nullptr, int ldx=0, size_t capacity=0, bool bf16=false) {
-    if (!dense_on() || m<4 || n<=0 || (n&1) || k<=0 || k%32 || !w || !xq || !y || !tensor_device()) return false;
+                    int ld=0, const uint16_t* x16=nullptr, int ldx=0, size_t capacity=0, bool bf16=false, bool shared_input=false) {
+    if ((shared_input ? (!haro::v095::ri708().shared || x16!=nullptr) : !dense_on()) || m<4 || n<=0 || (n&1) || k<=0 || k%32 || !w || !xq || !y || !tensor_device()) return false;
     if (!ld) ld=n;
     if (!ldx) ldx=k;
     if (ld<n || ldx<k || m>65535*16 || n>=248320) return false;

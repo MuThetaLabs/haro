@@ -63,30 +63,53 @@ endif()
 set(UI_CPP "${CMAKE_CURRENT_BINARY_DIR}/ui.cpp")
 set(UI_H   "${CMAKE_CURRENT_BINARY_DIR}/ui.h")
 
-# Provision assets and generate ui.cpp/ui.h natively in CMake at build time.
-# The generated sources are compiled by the regular target toolchain; no
-# build-time host executable is needed (works in any cross-compile setup).
-# The script uses copy_if_different semantics, so the library below only
-# recompiles when the generated contents actually change.
-add_custom_target(llama-ui-assets ALL
-    BYPRODUCTS ${UI_CPP} ${UI_H}
-    COMMAND ${CMAKE_COMMAND}
-        "-DUI_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
-        "-DUI_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
-        "-DLLAMA_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
-        "-DLLAMA_BUILD_NUMBER=${LLAMA_BUILD_NUMBER}"
-        "-DHF_BUCKET=${LLAMA_UI_HF_BUCKET}"
-        "-DHF_VERSION=${HF_UI_VERSION}"
-        "-DHF_ENABLED=${LLAMA_USE_PREBUILT_UI}"
-        "-DBUILD_UI=${LLAMA_BUILD_UI}"
-        "-DLLAMA_UI_GZIP=${LLAMA_UI_GZIP}"
-        "-DLLAMA_UI_HUGGING_FACE=${LLAMA_UI_HUGGING_FACE}"
-        -P "${PROJECT_SOURCE_DIR}/scripts/ui-assets.cmake"
-    COMMENT "Provisioning UI assets"
-    VERBATIM
-)
+# This source distribution supports the server without a web bundle.
+# server-http.cpp always enumerates names, even when embedding is disabled.
+if (NOT LLAMA_BUILD_UI)
+    file(WRITE "${UI_H}" [=[
+#pragma once
+#include <string>
+#include <vector>
+struct llama_ui_asset { std::string name; };
+const std::vector<llama_ui_asset>& llama_ui_get_assets();
+]=])
+    file(WRITE "${UI_CPP}" [=[
+#include "ui.h"
+const std::vector<llama_ui_asset>& llama_ui_get_assets() {
+    static const std::vector<llama_ui_asset> assets{};
+    return assets;
+}
+]=])
+    add_custom_target(llama-ui-assets DEPENDS "${UI_CPP}" "${UI_H}")
+elseif (NOT EXISTS "${PROJECT_SOURCE_DIR}/scripts/ui-assets.cmake" OR
+        NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ui.h.in")
+    message(FATAL_ERROR "LLAMA_BUILD_UI=ON requires the full chat asset sources")
+else()
+    # Provision assets and generate ui.cpp/ui.h natively in CMake at build time.
+    # The generated sources are compiled by the regular target toolchain; no
+    # build-time host executable is needed (works in any cross-compile setup).
+    # The script uses copy_if_different semantics, so the library below only
+    # recompiles when the generated contents actually change.
+    add_custom_target(llama-ui-assets ALL
+        BYPRODUCTS ${UI_CPP} ${UI_H}
+        COMMAND ${CMAKE_COMMAND}
+            "-DUI_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+            "-DUI_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+            "-DLLAMA_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
+            "-DLLAMA_BUILD_NUMBER=${LLAMA_BUILD_NUMBER}"
+            "-DHF_BUCKET=${LLAMA_UI_HF_BUCKET}"
+            "-DHF_VERSION=${HF_UI_VERSION}"
+            "-DHF_ENABLED=${LLAMA_USE_PREBUILT_UI}"
+            "-DBUILD_UI=${LLAMA_BUILD_UI}"
+            "-DLLAMA_UI_GZIP=${LLAMA_UI_GZIP}"
+            "-DLLAMA_UI_HUGGING_FACE=${LLAMA_UI_HUGGING_FACE}"
+            -P "${PROJECT_SOURCE_DIR}/scripts/ui-assets.cmake"
+        COMMENT "Provisioning UI assets"
+        VERBATIM
+    )
 
-set_source_files_properties(${UI_CPP} ${UI_H} PROPERTIES GENERATED TRUE)
+    set_source_files_properties(${UI_CPP} ${UI_H} PROPERTIES GENERATED TRUE)
+endif()
 
 add_library(${TARGET} STATIC ${UI_CPP} ${UI_H})
 target_compile_features(${TARGET} PRIVATE cxx_std_17)

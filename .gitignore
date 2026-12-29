@@ -40,3 +40,7 @@ __pycache__/
 *.log
 .DS_Store
 Thumbs.db
+
+# Vendored KaTeX distribution listed in PROVENANCE.json
+!src/common/serve/web/vendor/katex/dist/
+!src/common/serve/web/vendor/katex/dist/**

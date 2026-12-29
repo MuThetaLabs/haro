@@ -1,3 +1,5 @@
+#include <map>
+#include <cstdio>
 #include "server-context.h"
 #include "haro-router-bias.h"
 #include <atomic>
@@ -313,6 +315,9 @@ struct server_slot {
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
+    uint64_t ri739_start = 0, ri739_hits = 0;
+    uint64_t ri739_queries = 0, ri739_replays = 0;
+    std::map<size_t, uint64_t> ri739_lengths;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
 
@@ -467,6 +472,8 @@ struct server_slot {
 
         // note: callback_on_reset() must have run before this, see release()
         stats = {};
+        ri739_queries = ri739_replays = 0;
+        ri739_lengths.clear();
         n_accepted_per_pos.clear();
 
         n_predict_max = -1;
@@ -822,6 +829,22 @@ struct server_slot {
         const int32_t n_draft_accepted    = stats.n_draft_accepted;
         const int32_t n_draft_verif_steps = stats.n_draft_verif_steps;
 
+#ifdef __APPLE__
+        if (ri739_queries && ggml_ri739_option("RI739_AUTO"))
+            std::fprintf(stderr, "RI739_VERIFY4 dispatches=%llu map_reuse=%llu generated=%llu\n",
+                (unsigned long long)(ggml_ri739_encoded(false,0)-ri739_start),
+                (unsigned long long)(ggml_ri739_encoded(true,0)-ri739_hits),(unsigned long long)stats.n_gen);
+#endif
+        if (ri739_queries && ggml_ri739_option("RI739_AUTO")) {
+            std::string hist;
+            for (const auto & h : ri739_lengths)
+                hist += std::to_string(h.first) + ":" + std::to_string(h.second) + ",";
+            std::string accepted;
+            for (auto v : n_accepted_per_pos) accepted += std::to_string(v) + ",";
+            std::fprintf(stderr, "RI739_CLOCK queries=%llu offers=%d callbacks=%d accepted=%d replays=%llu generated=%llu lengths=%s survived=%s\n",
+                (unsigned long long)ri739_queries, n_draft_total,n_draft_verif_steps,n_draft_accepted,
+                (unsigned long long)ri739_replays, (unsigned long long)stats.n_gen,hist.c_str(),accepted.c_str());
+        }
         if (n_draft_total > 0) {
             const float  draft_ratio  = (float) n_draft_accepted / n_draft_total;
             const double mean_acc_len = n_draft_verif_steps > 0 ? 1.0 + (double) n_draft_accepted / (double) n_draft_verif_steps : 1.0;
@@ -1251,6 +1274,13 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        if (params_base.ri753_auto && (params_base.n_parallel != 1 || !params_base.speculative.has_dft() ||
+                (params_base.no_mmproj && !params_base.mmproj.path.empty()) ||
+                !ggml_ri753_pressure("server",0,true))) {
+            SRV_ERR("%s", "RI753 unresolved M4 placement or invalid backend\n");
+            return false;
+        }
+        params_base.ri753_vision = params_base.ri753_vision_device = 0;
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -1308,11 +1338,28 @@ private:
             int64_t t_start = ggml_time_us();
             mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams);
             mmproj_usage_t_us = ggml_time_us() - t_start;
+            if (params_base.ri753_auto) {
+                for (const auto & entry : mmproj_usage.backend_mem_usage) {
+                    const auto dev = entry.first;
+                    const auto bytes = entry.second;
+                    if (bytes > UINT64_MAX - params_base.ri753_vision) return false;
+                    params_base.ri753_vision += bytes;
+                    if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU)
+                        params_base.ri753_vision_device += bytes;
+                }
+                if (!params_base.ri753_vision || (mparams.use_gpu && !params_base.ri753_vision_device)) {
+                    SRV_ERR("%s", "RI753 projector footprint unknown\n");
+                    return false;
+                }
+                std::fprintf(stderr, "RI753_PROJECTOR mode=%s total_B=%llu device_B=%llu\n",
+                    mparams.use_gpu ? "metal" : "cpu",(unsigned long long)params_base.ri753_vision,
+                    (unsigned long long)params_base.ri753_vision_device);
+            }
         }
 
         // optionally fit mmproj memory usage
         // on resume params_base already holds the margin from the first load
-        if (has_mmproj && params_base.fit_params && !is_resume) {
+        if (has_mmproj && !params_base.ri753_auto && params_base.fit_params && !is_resume) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
@@ -1375,6 +1422,10 @@ private:
         add_bos_token = llama_vocab_get_add_bos(vocab);
 
         if (has_spec) {
+            if (params_base.ri753_auto && (!params_base.ri753_draft ||
+                    params_base.ri753_vision > UINT64_MAX - params_base.ri753_draft ||
+                    !ggml_ri753_pressure("draft-init",params_base.ri753_vision+params_base.ri753_draft,true)))
+                return false;
             // spec_mtp doesn't use load a model internally, so we report 0.0 and 1.0 manually
             load_progress_callback(0.0f, &load_progress_spec);
             load_progress_spec.t_last_load_progress_ms = 0;  // reset so internal cbs aren't delayed
@@ -1400,6 +1451,19 @@ private:
                     return false;
                 }
 
+                if (params_base.ri753_auto) {
+                    const auto & spec = params_base.speculative.draft;
+                    const auto ud = spec.n_ubatch ? spec.n_ubatch : params_base.n_ubatch;
+                    std::fprintf(stderr, "RI753_EFFECTIVE ctx=%u draft_ctx=%u b=%u ub=%u ud=%u requested_ud=%d K=%s V=%s projector=%s\n",
+                        llama_n_ctx(ctx_tgt), llama_n_ctx(ctx_dft), llama_n_batch(ctx_tgt), llama_n_ubatch(ctx_tgt),
+                        llama_n_ubatch(ctx_dft), int(spec.n_ubatch), ggml_type_name(params_base.cache_type_k),
+                        ggml_type_name(params_base.cache_type_v), !has_mmproj ? "none" : mparams.use_gpu ? "metal" : "cpu");
+                    if (llama_n_ctx(ctx_dft) != llama_n_ctx(ctx_tgt) ||
+                            llama_n_batch(ctx_tgt) != uint32_t(params_base.n_batch) ||
+                            llama_n_ubatch(ctx_tgt) != uint32_t(params_base.n_ubatch) ||
+                            llama_n_ubatch(ctx_dft) != uint32_t(std::min<int>(params_base.n_batch,ud)) ||
+                            ggml_ri753_failed()) return false;
+                }
                 params_base.speculative.draft.ctx_tgt = ctx_tgt;
                 params_base.speculative.draft.ctx_dft = ctx_dft;
             }
@@ -1420,6 +1484,10 @@ private:
                 if (is_mixed || mmproj_usage.use_non_causal) {
                     const int n_max = is_mixed ? n_ubatch / 2 : n_ubatch;
                     if (mmproj_usage.image_max_tokens > n_max) {
+                        if (params_base.ri753_auto) {
+                            SRV_ERR("RI753 image_max_tokens=%d exceeds the priced image span=%d\n", int(mmproj_usage.image_max_tokens), n_max);
+                            return false;
+                        }
                         SRV_WRN("cap image_max_tokens (original=%d) to %d (n_ubatch = %d) because %s\n", mmproj_usage.image_max_tokens, n_max, n_ubatch,
                                 is_mixed ? "the model processes the prompt in one ubatch" : "model needs non-causal attention on image");
                         SRV_WRN("%s\n", "increase n_ubatch (-ub) to increase vision token budget");
@@ -1429,6 +1497,8 @@ private:
                 }
             }
 
+            if (params_base.ri753_auto && !ggml_ri753_pressure("projector-init",params_base.ri753_vision,true))
+                return false;
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
             if (mctx == nullptr) {
                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
@@ -3681,8 +3751,12 @@ private:
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
 
+                if (params_base.ri753_auto && (ggml_ri753_failed() ||
+                        (n_tokens > 1 && !ggml_ri753_pressure("append",0,false))))
+                    throw std::runtime_error("RI753 unsafe append, restart server");
                 batch.render(off, n_tokens);
                 bool ok = decode(n_batch, off);
+                if (ggml_ri753_failed()) throw std::runtime_error("RI753 rejected Metal result, restart server");
 #ifdef DEBUG_TIMINGS
                 llama_synchronize(ctx_tgt);
 #endif
@@ -3698,7 +3772,7 @@ private:
                     continue;
                 }
             } catch (const std::exception & e) {
-                SRV_ERR("decode() failed: %s\n", e.what());
+                SRV_ERR("decode() failed: %s (requested=%d rows=%d ub=%u)\n", e.what(), int(n_tokens), int(batch.view.size()), llama_n_ubatch(ctx_tgt));
                 abort_all_slots("decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
             }
@@ -3706,6 +3780,7 @@ private:
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
                 post_decode(n_tokens, off);
+                if (ggml_ri753_failed()) throw std::runtime_error("RI753 invalid draft/prefix, restart server");
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
                 abort_all_slots("post_decode() failed: " + std::string(e.what()));
@@ -3972,6 +4047,16 @@ private:
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
 
+#ifdef __APPLE__
+            if (!slot.ri739_queries && ggml_ri739_option("RI739_AUTO")) {
+                slot.ri739_start = ggml_ri739_encoded(false, 0);
+                slot.ri739_hits = ggml_ri739_encoded(true, 0);
+            }
+#endif
+            if (ggml_ri739_option("RI739_AUTO")) {
+                ++slot.ri739_queries;
+                ++slot.ri739_lengths[draft.size()];
+            }
             slot.stats.n_draft_tokens += draft.size();
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
@@ -5068,6 +5153,7 @@ private:
             if (slot.spec_is_replay && n_accepted > 0) {
                 n_accepted--;
             }
+            if (slot.spec_is_replay) ++slot.ri739_replays;
             slot.spec_is_replay = false;
 
             slot.stats.update_gen_last();
@@ -5080,6 +5166,8 @@ private:
             if (n_accepted_per_pos.empty()) {
                 n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
             }
+            if (ggml_ri739_option("RI739_AUTO") && n_accepted_per_pos.size() < n_accepted)
+                n_accepted_per_pos.resize(n_accepted, 0);
             for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
                 n_accepted_per_pos[i]++;
             }
@@ -5465,6 +5553,26 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     params,
                     meta->logit_bias_eog,
                     data);
+
+            if (res_type==TASK_RESPONSE_TYPE_ANTHROPIC) {
+                // HW_INVARIANT: use the actual slot context and the final tokenized input.
+                const int64_t ctx=meta->slot_n_ctx;
+                if (ctx <= 0 || uint64_t(task.n_tokens()) >= uint64_t(ctx))
+                    throw std::invalid_argument("no output space in admitted context");
+                const int64_t left = ctx - int64_t(task.n_tokens());
+                if (data.contains("max_tokens")) {
+                    const auto & v=data.at("max_tokens");
+                    if (!v.is_number_integer() || (v.is_number_unsigned() ? v.get<uint64_t>() == 0 :
+                            v.get<int64_t>() <= 0) || v.get<uint64_t>() > uint64_t(std::min<int64_t>(left, INT32_MAX)))
+                        throw std::invalid_argument("max_tokens must be positive and fit remaining context");
+                    task.params.n_predict=v.get<int32_t>();
+                } else {
+                    const int64_t budget=ctx>=262144 ? 131072 : ctx>=131072 ? 65536 : left;
+                    task.params.n_predict=static_cast<int32_t>(std::min(left,budget));
+                }
+                std::fprintf(stderr,"RI739_ANTHROPIC ctx=%lld prompt=%lld budget=%d explicit=%d\n",
+                    (long long)ctx,(long long)task.n_tokens(),int(task.params.n_predict),int(data.contains("max_tokens")));
+            }
 
             task.apply_chat_session(chat_session);
 
@@ -6494,6 +6602,9 @@ void server_routes::init_routes() {
             meta->chat_params,
             files,
             session);
+        // Preserve presence as well as the exact original value across OAI defaults.
+        if (body.contains("max_tokens")) body_parsed["max_tokens"]=body.at("max_tokens");
+        else body_parsed.erase("max_tokens");
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,

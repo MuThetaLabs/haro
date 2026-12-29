@@ -39,7 +39,7 @@ namespace haro::core {
 inline uint64_t gdn_state_s_u32(const ModelGeometry& g) {
     const uint64_t s_elems = (uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads * (uint64_t) g.ssm_state_size;
     const int fmt = haro_gdn_state_fmt();
-    if (fmt == 2) return (s_elems / 4) + (s_elems / 256);   // RI-351a Q8-128: exact 532,480 B/layer (15,974,400 B / 30L)
+    if (fmt == 2) return (s_elems / 4) + (s_elems / 256);   // Q8-128: exact 532,480 B/layer (15,974,400 B / 30L)
     if (fmt == 1) return s_elems / 2;
     return s_elems;
 }

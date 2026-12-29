@@ -604,7 +604,7 @@ void run_real_mode(const std::string& dir, bool all_layers) {
 
 int main(int argc, char** argv) {
     try {
-        std::string e2e_dir = R"(tests/fixtures/fitq2/vectors_v2/e2e_256x512)";
+        std::string e2e_dir = R"(vectors_v2/e2e_256x512)";
         std::string fitq2_dir;
         bool all_layers = false;
         for (int i = 1; i < argc; ++i) {

@@ -41,6 +41,7 @@
 #if defined(__APPLE__)
 #include <unistd.h>
 #include <mach/mach.h>
+#include <sys/sysctl.h>
 #include <TargetConditionals.h>
 #endif
 
@@ -1661,6 +1662,81 @@ static inline bool ggml_can_repeat_rows(const struct ggml_tensor * t0, const str
     GGML_ASSERT(((uintptr_t) (ptr))%GGML_MEM_ALIGN == 0)
 
 ////////////////////////////////////////////////////////////////////////////////
+
+#ifdef __APPLE__
+uint64_t ggml_ri739_encoded(bool reuse, uint64_t add) {
+    static uint64_t count[2];
+    return __atomic_fetch_add(&count[reuse ? 1 : 0], add, __ATOMIC_RELAXED);
+}
+
+// The first failed CB invalidates this single-pair server, including dependent prefix state.
+// Only a fresh process can clear this latch. The submitting thread owns its pass annotation.
+static _Thread_local struct ggml_ri753_scope ri753_scope = { "backend", -1, -1 };
+static uint64_t ri753_first_failure;
+struct ggml_ri753_scope ggml_ri753_scope_get(void) { return ri753_scope; }
+void ggml_ri753_scope_set(const char * pass, int64_t first, int64_t last) {
+    ri753_scope = (struct ggml_ri753_scope){ pass, first, last };
+}
+bool ggml_ri753_latch(uint64_t serial) {
+    uint64_t expected = 0;
+    return __atomic_compare_exchange_n(&ri753_first_failure, &expected, serial, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+bool ggml_ri753_failed(void) {
+    return __atomic_load_n(&ri753_first_failure, __ATOMIC_ACQUIRE) != 0;
+}
+
+static uint64_t ri753_min_headroom;
+void ggml_ri753_reserve(uint64_t min_headroom) {
+    __atomic_store_n(&ri753_min_headroom, min_headroom, __ATOMIC_RELEASE);
+}
+bool ggml_ri753_pressure(const char * phase, uint64_t required, bool report) {
+    if (!ggml_ri739_option("RI739_AUTO")) return true;
+    if (ggml_ri753_failed()) return false;
+    if (strcmp(phase,"paired") != 0 && strcmp(phase,"prequote") != 0) {
+        const uint64_t held = __atomic_load_n(&ri753_min_headroom, __ATOMIC_ACQUIRE);
+        if (required > UINT64_MAX-held) { ggml_ri753_latch(UINT64_MAX); return false; }
+        required += held;
+    }
+    static uint64_t starting_swapouts = UINT64_MAX;
+    vm_statistics64_data_t vm = {0};
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    const mach_port_t host = mach_host_self();
+    const kern_return_t kr = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &n);
+    mach_port_deallocate(mach_task_self(), host);
+    uint64_t ram = 0;
+    size_t len = sizeof(ram);
+    const long page = sysconf(_SC_PAGESIZE);
+    if (kr != KERN_SUCCESS || n < HOST_VM_INFO64_COUNT || page <= 0 ||
+            sysctlbyname("hw.memsize", &ram, &len, NULL, 0) || !ram) {
+        fprintf(stderr, "RI753_PRESSURE phase=%s unknown=1\n",phase);
+        ggml_ri753_latch(UINT64_MAX);
+        return false;
+    }
+    uint64_t unset = UINT64_MAX;
+    __atomic_compare_exchange_n(&starting_swapouts, &unset, (uint64_t)vm.swapouts, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    const uint64_t start = __atomic_load_n(&starting_swapouts, __ATOMIC_ACQUIRE);
+    // File-backed pages are reclaimable. Do not count the same unified backing twice.
+    const uint64_t pages = (uint64_t)vm.wire_count + vm.compressor_page_count + vm.internal_page_count;
+    const uint64_t available = pages > ram/(uint64_t)page ? 0 : ram - pages*(uint64_t)page;
+    const bool ok = available > 0 && required <= available && vm.swapouts == start;
+    if (!ok || report) {
+        task_vm_info_data_t t = {0};
+        mach_msg_type_number_t nt = TASK_VM_INFO_COUNT;
+        const bool known = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&t, &nt) == KERN_SUCCESS;
+        fprintf(stderr, "RI753_PRESSURE phase=%s host_B=%llu need_B=%llu rss_B=%llu footprint_B=%llu compressed_B=%llu swapouts=%llu start=%llu ok=%d\n",
+            phase, (unsigned long long)available, (unsigned long long)required, (unsigned long long)(known ? t.resident_size : 0),
+            (unsigned long long)(known ? t.phys_footprint : 0), (unsigned long long)(known ? t.compressed : 0),
+            (unsigned long long)vm.swapouts, (unsigned long long)start, (int)ok);
+    }
+    if (!ok) ggml_ri753_latch(UINT64_MAX);
+    return ok;
+}
+#endif
+static ggml_ri739_lookup_fn ri739_lookup;
+void ggml_ri739_install(ggml_ri739_lookup_fn lookup) { ri739_lookup = lookup; }
+const char * ggml_ri739_option(const char * key) {
+    return ri739_lookup ? ri739_lookup(key) : getenv(key);
+}
 
 struct ggml_context * ggml_init(struct ggml_init_params params) {
     static bool is_first_call = true;

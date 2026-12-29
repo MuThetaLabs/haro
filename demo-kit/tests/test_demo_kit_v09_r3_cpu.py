@@ -19,11 +19,10 @@ if str(HERE) not in sys.path:
 
 import freeze  # noqa: E402
 
-BRAND_LINT = Path(r"D:\experiments\scratch\brand_lint.py")
 GIT_BASH = Path(r"C:\Program Files\Git\bin\bash.exe")
 FORBIDDEN_PATTERNS = (
     ("v1_0_label", re.compile(r"\bv1\.0\b", re.I)),
-    ("vortex_d_branding", re.compile(r"vortex-?d", re.I)),
+    ("DFlash2_branding", re.compile(r"vortex-?d", re.I)),
     ("price_599", re.compile(r"\$\s?599\b")),
     ("realbench", re.compile(r"\brealbench\b", re.I)),
     ("suite_internal", re.compile(r"\bsuite\s+[abcl]\b", re.I)),
@@ -230,16 +229,11 @@ class TestDemoKitV09R3Cpu(unittest.TestCase):
             for label, rx in FORBIDDEN_PATTERNS:
                 self.assertIsNone(rx.search(txt), f"{rel} matched forbidden token {label}")
 
-    def test_brand_lint_repo_readme_pass(self) -> None:
-        res = subprocess.run(
-            [sys.executable, "-X", "utf8", str(BRAND_LINT), "--kind", "repo", str(HERE / "README.md")],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        self.assertEqual(res.returncode, 0, f"brand_lint failed:\n{res.stdout}\n{res.stderr}")
-        self.assertIn("total_errors=0", res.stdout)
+    def test_portable_readme(self) -> None:
+        text = (HERE / "README.md").read_text(encoding="utf-8")
+        for required in ("Haro Engine", "DFlash2", "max_tokens=131072"):
+            self.assertIn(required, text)
+        self.assertNotRegex(text, r"(?i)(?<![a-z])[a-z]:[\\/]|/(?:home|users)/[^/]+/")
 
     def test_dual_freeze_verify_ok(self) -> None:
         self.assertEqual(freeze.verify(), 0)

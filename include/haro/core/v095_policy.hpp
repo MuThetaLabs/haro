@@ -12,6 +12,42 @@
 #include <cstring>
 #include <vector>
 namespace haro::v095 {
+// immutable after CLI parsing. -1 inherits the original v095 policy.
+inline bool enabled(const char* key);
+struct Ri708Policy {
+    int phase=0, shared=0, q8=-1, approx=-1, wy=-1;
+    bool routed_trace=false;
+    bool kh_warp=false, conv_fuse=false;
+    int conv_mode=-1;   // inherited platform policy, unless explicitly selected
+    bool hmma723=false; // opt-in permits rounded Q and P in approximate prefill only
+    bool quad734=false, pipe734=false, sync734=false, tail734=false, rn734=false;
+    bool any734() const { return quad734 || pipe734 || sync734 || rn734 || tail734; }
+    bool qkvz728=false, di728=false, upmix742=false;
+    int ss740=-1; // -1 inherits the stock ScaleShift selection
+    int v3740=-1, splits740=0; // diagnostic overrides, inherit native routing when absent
+    int pair=0;
+    int64_t pair_chunk=0;
+    bool pair_plan=false;
+    bool tail_split=false;
+    bool v42_control=false;
+    bool pair_on() const { return pair==1; }
+    bool protected_prefill() const { return hmma723 || tail_split || v42_control || pair_plan || pair_on(); }
+    bool active() const { return qkvz728 || di728 || upmix742 || kh_warp || conv_fuse || conv_mode>=0 || routed_trace || phase || shared || q8==1 || wy==1 || protected_prefill(); }
+    bool requires_chunk_major() const { return active(); }
+};
+inline Ri708Policy& ri708() { static Ri708Policy opt; return opt; }
+struct Ri708Trace {
+    long long packs=0, consumers=0, bytes=0, avoided=0, declined=0;
+    long long direct=0, hc=0, ordered=0, control=0;
+    long long cublas=0, projected=0, mmq=0, cached=0, side=0, sliced=0, dequant=0, other=0;
+    void print() const {
+        std::fprintf(stderr,"RI708_DISPATCH packs=%lld consumers=%lld pack_bytes=%lld saved_pack_bytes=%lld "
+            "declined=%lld q8_direct=%lld hc_direct=%lld wy_ordered=%lld wy_control=%lld "
+            "cublas_fp16=%lld cublas_dense=%lld mmq=%lld cached=%lld side=%lld sliced=%lld dequant=%lld other=%lld\n",
+            packs,consumers,bytes,avoided,declined,direct,hc,ordered,control,cublas,projected,mmq,cached,side,sliced,dequant,other);
+    }
+};
+inline Ri708Trace& ri708_trace() { static thread_local Ri708Trace trace; return trace; }
 inline bool enabled(const char* key) {
     const char* x=std::getenv(key);
     return x && std::strcmp(x,"1")==0;
@@ -53,7 +89,7 @@ inline bool compact_on() {
 }
 inline bool q8_requested() {
     static const bool on=enabled("HARO_V095_Q8_IMMA");
-    return on;
+    return ri708().q8<0 ? on : ri708().q8!=0;
 }
 inline bool mih_requested() {
     static const bool on=enabled("HARO_V095_MIH_IMMA");
@@ -62,8 +98,8 @@ inline bool mih_requested() {
 // Only the separately opted-in arms may replace FP activations or change
 // summation order. Callers of these two gates bypass native fusion.
 inline bool q8_on() {
-    static const bool on=q8_requested() && enabled("HARO_V095_Q8_APPROX");
-    return on;
+    static const bool approx=enabled("HARO_V095_Q8_APPROX");
+    return q8_requested() && (ri708().approx<0 ? approx : ri708().approx!=0);
 }
 inline bool mih_on() {
     static const bool on=mih_requested() && enabled("HARO_V095_MIH_APPROX");

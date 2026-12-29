@@ -4,9 +4,13 @@
 #include "haro-splat-kv.hpp"
 
 #include <array>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <vector>
+
+// The common profiler resolves this C entry point with dlsym.
+extern "C" void haro_splat_kv_get_takt_stats(uint64_t * out_chunks, double * out_ms);
 
 //
 // llama_memory_hybrid_idx

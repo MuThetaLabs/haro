@@ -4403,7 +4403,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
 }
 
 // =================================================================================================
-// Vortex-D v0.6 Indexed Shortlist Shared Head (0 B extra weight copy; Q6_K=14 & Q8_0=8)
+// DFlash2 v0.6 Indexed Shortlist Shared Head (0 B extra weight copy; Q6_K=14 & Q8_0=8)
 // =================================================================================================
 namespace {
 

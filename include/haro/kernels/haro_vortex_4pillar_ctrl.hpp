@@ -1,5 +1,5 @@
 // haro_vortex_4pillar_ctrl.hpp - Portable C++17 Host Controller Header for haro-server
-// Phase 188 4-Pillar Vortex-D (RI-416: VE-188-A1, VE-188-A2, LOP3.LUT, MoE Union, RI-362 ZE/MZE).
+// Phase 188 DFlash2 verification (: VE-188-A1, VE-188-A2, LOP3.LUT, MoE Union, ZE/MZE).
 //
 // Zero external dependencies beyond C++17 stdlib. ALL feature flags default to 0 (OFF) so dropping
 // this header into haro-server preserves unmodified baseline behavior unless explicitly enabled.
@@ -248,7 +248,7 @@ inline void coalesce_moe_expert_union(
 }
 
 // ===========================================================================
-// 4. RI-362 ZE (mode=1) & MZE (mode=2) Fixed-PRNG-Tape Deterministic Coupling
+// 4. ZE (mode=1) & MZE (mode=2) Fixed-PRNG-Tape Deterministic Coupling
 // ===========================================================================
 
 class HaroZeMzeCoupler {

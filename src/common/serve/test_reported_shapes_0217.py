@@ -62,10 +62,10 @@ class ReportedShapes(unittest.TestCase):
             self.assertEqual(answer, "I will save the doc.")
 
     def test_4751_a_ptc_name_and_text_before_the_opener(self):
-        t = ("        <tool_call>\n          <function=tools.write>\n            <parameter=file_path>/home/a.py</parameter>\n"
+        t = ("        <tool_call>\n          <function=tools.write>\n            <parameter=file_path>/sample/a.py</parameter>\n"
              "            <parameter=content> x=1 </parameter>\n          </function>\n        </tool_call>")
         for calls, _ in self.each(t, [tool("tools.write", file_path=S, content=S)]):
-            self.assertEqual(calls, [("tools.write", {"file_path": "/home/a.py", "content": " x=1 "})])
+            self.assertEqual(calls, [("tools.write", {"file_path": "/sample/a.py", "content": " x=1 "})])
         t = "Ich habe die Kernfaeden identifiziert.<tool_call>\n<function=run_command>\n<parameter=command>\nls -la\n</parameter>\n</function>\n</tool_call>"
         for calls, answer in self.each(t, [tool("run_command", command=S)]):
             self.assertEqual(calls, [("run_command", {"command": "ls -la"})])

@@ -126,7 +126,7 @@ Plan::Plan(const Config& cfg):config_(cfg) {
     const auto& v=cfg.identity;
     for(auto x:{v.device,v.model,v.drafter,v.tokenizer,v.chat_template,v.head,v.context_policy,v.precision})
         require(valid(x),"missing immutable version");
-    require(v.kind==Drafter::aux_draft || v.kind==Drafter::dflash2,"drafter");
+    require(v.kind==Drafter::DFlash2_06 || v.kind==Drafter::dflash2,"drafter");
     require(cfg.placement==Placement::mapped || cfg.placement==Placement::device,"placement");
     require(cfg.mode==Mode::agent || cfg.mode==Mode::micro,"profile");
     const U64 c=tenants();

@@ -1303,7 +1303,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
         static bool logged = false;
         if (!logged) {
             logged = true;
-            std::fprintf(stderr, "haro qsa-attn: HARO_SCALESHIFT_Q4=1 active (RI-335 branch-free deferred-check ScaleShift, kv_mode=%d)\n", kv_mode);
+            std::fprintf(stderr, "haro qsa-attn: HARO_SCALESHIFT_Q4=1 active (branch-free deferred-check ScaleShift, kv_mode=%d)\n", kv_mode);
         }
         if (kv_mode == 6)
             attn_chunk_kernel<6, false, false, false, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,

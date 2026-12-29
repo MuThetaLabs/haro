@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Includes or derived from FITQ by Morrowmake (https://github.com/Morrowmake/fitq), Apache-2.0 / CC-BY-4.0.
 //
-// fitq2_host.cpp - CPU-only conformance test for FITQ 2.0 (RI-562 Phase 1).
+// fitq2_host.cpp - CPU-only conformance test for FITQ 2.0 (Phase 1).
 // Verifies:
 //   1. Normative v2 float-free weights_sha256 test vector
 //   2. vectors_v2/single/ (33/33 tensors + EXPECTED.json hashes + weights_sha256)
@@ -550,7 +550,7 @@ void test_manifest_only(const std::string& man_path) {
 
 int main(int argc, char** argv) {
     try {
-        std::string vec_dir = R"(tests/fixtures/fitq2/vectors_v2)";
+        std::string vec_dir = R"(vectors_v2)";
         std::string man_only;
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--vectors-dir") == 0 && i + 1 < argc) {
@@ -574,7 +574,7 @@ int main(int argc, char** argv) {
         if (!man_only.empty()) {
             test_manifest_only(man_only);
         } else {
-            const fs::path real_man = R"(tests/fixtures/fitq2/fitq_manifest.json)";
+            const fs::path real_man = R"(fitq_manifest.json)";
             if (fs::is_regular_file(real_man)) test_manifest_only(real_man.string());
         }
 

@@ -1,4 +1,4 @@
-// haro_bf16_ref_contract.hpp — RI-454 Drop-In C++17 Contract for `haro-server`
+// haro_bf16_ref_contract.hpp — Drop-In C++17 Contract for `haro-server`
 // Enables zero-PyTorch native BF16 teacher harvesting & Stage-2 public evaluation on Qwen4-35B-A3B.
 // Default-OFF: 0 B allocated and 0 behavioral change when flags are omitted.
 #pragma once

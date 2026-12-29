@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -923,6 +924,17 @@ void llama_context::sched_reserve() {
         }
     }
 
+    if (ggml_ri739_option("RI739_AUTO")) {
+        unsigned long long high_water = 0;
+        for (size_t k = 0; k < backend_ptrs.size(); ++k) {
+            const size_t bytes = backend_buf_exp_size[k];
+            if (bytes > UINT64_MAX-high_water) throw std::overflow_error("RI753 graph high water overflow");
+            high_water += bytes;
+        }
+        fprintf(stderr,"RI753_SCHED role=%s probe=%d graph_reserve_B=%llu outputs=%u batch=%u ub=%u\n",
+            cparams.ctx_other ? "draft" : "target",int(model.no_alloc()),high_water,cparams.n_outputs_max,
+            cparams.n_batch,cparams.n_ubatch);
+    }
     {
         const bool diff = n_nodes_pp != n_nodes_tg || n_splits_pp != n_splits_tg ||
                           n_inputs_pp != n_inputs_tg || n_input_tensors_pp != n_input_tensors_tg;
@@ -1544,6 +1556,7 @@ void llama_context::layer_inp_dev_alloc() {
 
     buf_layer_inp_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_inp_dev.get(), buft));
     if (!buf_layer_inp_dev) {
+        if (ggml_ri739_option("RI739_AUTO")) throw std::runtime_error("RI753 device taps unavailable");
         // e.g. a large n_batch that does not fit next to the model, keep the host copies
         LLAMA_LOG_WARN("%s: failed to allocate the layer input device buffer, using host copies\n", __func__);
         cparams.embeddings_layer_inp_dev = false;
@@ -1833,6 +1846,19 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+#ifdef __APPLE__
+    const auto previous = ggml_ri753_scope_get();
+    struct restore_pass {
+        ggml_ri753_scope saved;
+        ~restore_pass() { ggml_ri753_scope_set(saved.pass, saved.first, saved.last); }
+    } restore{previous};
+    const char * pass = cparams.ctx_other ? (ubatch.embd_row ? "draft.inject" : "draft.noise") :
+        (ubatch.embd ? "target.image" : ubatch.n_tokens == 1 ? "target.decode" :
+        ubatch.n_tokens <= cparams.n_outputs_max ? "target.verify" : "target.prefill");
+    ggml_ri753_scope_set(pass, ubatch.pos && ubatch.n_tokens ? ubatch.pos[0] : -1,
+            ubatch.pos && ubatch.n_tokens ? ubatch.pos[ubatch.n_tokens-1] : -1);
+    if (ggml_ri753_failed()) { ret = GGML_STATUS_FAILED; return nullptr; }
+#endif
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -2187,11 +2213,27 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    if (ggml_ri753_failed()) return -3;
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
     }
 
+#ifdef __APPLE__
+    // Keep copy/event CBs on the same logical pass outside process_ubatch as well.
+    const auto caller_scope = ggml_ri753_scope_get();
+    struct restore_decode_scope {
+        ggml_ri753_scope saved;
+        ~restore_decode_scope() { ggml_ri753_scope_set(saved.pass, saved.first, saved.last); }
+    } decode_scope{caller_scope};
+    if (!batch_inp.tokens.empty()) {
+        const auto & row = batch_inp.tokens.front();
+        const char * tag = cparams.ctx_other ? (row.embd_row >= 0 ? "draft.inject" : "draft.noise") :
+            (row.has_embd ? "target.image" : batch_inp.tokens.size() == 1 ? "target.decode" :
+            batch_inp.tokens.size() <= cparams.n_outputs_max ? "target.verify" : "target.prefill");
+        ggml_ri753_scope_set(tag,row.pos[0],batch_inp.tokens.back().pos[0]);
+    }
+#endif
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
@@ -2392,6 +2434,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             inject_src->synchronize();
         }
     }
+    if (ggml_ri753_failed()) return -3;
     if (layer_inp_dev && ev_layer_inp_read && ev_layer_inp_read_recorded) {
         // do not overwrite rows the reader has not consumed yet
         ggml_backend_event_wait(layer_inp_backend, ev_layer_inp_read.get());
@@ -2604,10 +2647,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
 
+    if (ggml_ri753_failed()) return -3;
     if (auto * hyb_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get())) {
         if (hyb_idx->splat_kv_needs_compress()) {
             synchronize();
+            if (!ggml_ri753_pressure("before-compact",0,false) || ggml_ri753_failed()) return -3;
+#ifdef __APPLE__
+            const auto previous = ggml_ri753_scope_get();
+            ggml_ri753_scope_set("target.compact",batch_inp.tokens.front().pos[0],batch_inp.tokens.back().pos[0]);
+#endif
             hyb_idx->splat_kv_compress_chunk();
+#ifdef __APPLE__
+            ggml_ri753_scope_set(previous.pass, previous.first, previous.last);
+#endif
+            if (!ggml_ri753_pressure("after-compact",0,false) || ggml_ri753_failed()) return -3;
         }
     }
 
@@ -2627,6 +2680,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
     if (inject_src) {
+        if (ggml_ri753_failed()) return -3;
         if (inject_backend) {
             ggml_backend_event_record(inject_src->ev_layer_inp_read.get(), inject_backend);
             inject_src->ev_layer_inp_read_recorded = true;
@@ -3220,6 +3274,7 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    if (ggml_ri753_failed()) return GGML_STATUS_FAILED;
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);

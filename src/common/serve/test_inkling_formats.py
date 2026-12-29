@@ -11,7 +11,7 @@ if str(ROOT) not in sys.path:
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
 
-import setup as haro_setup
+from haro_control import inkling_import as haro_setup
 from haro_tokenizer import Tokenizer
 
 

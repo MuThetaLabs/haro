@@ -285,7 +285,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = (int) tensor->type;
-        // RI-425 sm_89 rowwise FP8 e4m3 lm_head (strictly opt-in default-OFF).
+        // sm_89 rowwise FP8 e4m3 lm_head (strictly opt-in default-OFF).
         // Converts F16/BF16 (970.0 MiB) or Q8_0 (515.1 MiB) on device and immediately frees the source buffer.
         // Never inflates VRAM when the loaded head is already smaller (e.g. Q5_K = 333.4 MiB < 486.0 MiB FP8).
         fp8_stats_ = haro::kernels::Fp8LmHeadStats{};

@@ -138,6 +138,7 @@ public:
     /// The next run on this (first) stage only: chunks of `chunk` tokens (at most chunk()) instead of a plan, from
     /// its first token; `single`: the segment is one chunk (the stage helper may bind); `planned`: the chunks came
     /// from a --prefill-pipe plan (such a read takes no CPU share: its chunks overlap on the stages by design).
+    void ri692_logical(int64_t rows) { logical692_=rows; }
     void force_chunk(int64_t chunk, bool single, bool planned);
     /// One log line for a planned segment (the same as a whole read logs when its plan differs from chunk()).
     static void log_plan(int64_t n, int64_t chunk, int stages);
@@ -298,6 +299,7 @@ public:
     /// reads chunk c while this one reads chunk c + 1.  `on_chunk` belongs on the last stage.  Set before `init`.
     void set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next) {
         stage_lb_ = layer_begin; stage_le_ = layer_end; next_ = next;
+        if (next_) next_->set_hc_write_reuse(hc_write_reuse_);
     }
 
     /// LAYER SPLIT: `helper` is another stage's prompt path (another GPU).  A prompt of one chunk runs the stages one
@@ -321,6 +323,11 @@ public:
     /// (e.g., dedicated wide-verify `aimd_pf` where 40/40 layers use fused INT8-TC). Set before `init`.
     void set_skip_dequant_side(bool on) { skip_dequant_side_ = on; }
     /// QQ-03: MIH1 binary overlay runtime (default nullptr = unmodified GGUF path). Set before init().
+    // Set at startup before init or graph capture. Survives scratch relayout.
+    void set_hc_write_reuse(bool on) {
+        hc_write_reuse_ = on;
+        if (next_) next_->set_hc_write_reuse(on);
+    }
     void set_mih_runtime(const core::MihRuntime* mih);
     /// (merge-back): Override max T for exact grouped MIH MoE path (default 128, up to 1024 for wide verify).
     void set_mih_grouped_max_t(int64_t t) { mih_grouped_max_t_ = t; if (next_) next_->set_mih_grouped_max_t(t); }
@@ -407,6 +414,7 @@ private:
     int64_t tap_first_ = 0, tap_cap_ = 0;
     bool tap_block_input_ = false;
     float* tap_dev_ = nullptr;
+    bool hc_write_reuse_ = false;
     Prefill* next_ = nullptr;
     Prefill* helper_ = nullptr;         ///< set_stage_helper
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
@@ -414,6 +422,7 @@ private:
     int64_t kva_floor_ = 0;             ///< kva_floor()
     int64_t prompt_end_ = -1;           ///< set_prompt_end()
     bool pipe_chunked_ = false;         ///< a later stage: the chunks came from a --prefill-pipe plan (set likewise)
+    int64_t logical692_ = 0;
     int64_t force_chunk_ = 0;           ///< force_chunk, for the next run (0: none)
     bool force_single_ = false, force_planned_ = false;
     bool bind_stage_helper(int64_t T);  // binds the helper's buffers for a one-chunk prompt of T tokens

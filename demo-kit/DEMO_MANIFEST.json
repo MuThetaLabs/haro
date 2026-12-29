@@ -43,7 +43,7 @@
       "script": "start_demo_linux_sm86_250w.sh",
       "guard_module": "guard_linux.sh",
       "env_bin_override": "HARO_LINUX_BIN",
-      "default_bin_ref": "/home/mutheta/inference/build-haro-v13-r7f2-rc1-sm86/bin/haro-server",
+      "default_bin_ref": "build/cuda/bin/haro-server",
       "overlay": "kv6_ldlq (qwen4_mih42_kv6_ldlq_24gb_bf16.mih)",
       "power_cap_mw_exact": 250000,
       "temp_max_c": 83.0,

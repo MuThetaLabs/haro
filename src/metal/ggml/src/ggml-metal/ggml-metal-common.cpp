@@ -48,8 +48,8 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
 
     int64_t min_t = 32;
     if (op->src[0]->type == GGML_TYPE_MIH1_BASE) {
-        static int64_t mih1_min_t = []() {
-            const char * env = std::getenv("HARO_MIH1_GROUPED_MIN_T");
+        int64_t mih1_min_t = []() {
+            const char * env = ggml_ri739_option("HARO_MIH1_GROUPED_MIN_T");
             return env ? std::max<int64_t>(2, std::strtoll(env, nullptr, 10)) : 8;
         }();
         min_t = mih1_min_t;

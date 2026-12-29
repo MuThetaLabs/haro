@@ -1,5 +1,5 @@
 #pragma once
-// include/haro/core/cnd_split_moe.hpp - RI-586/RI-590 Compute-Near-Data Split-MoE CPU Co-Processor (p2p-v2).
+// include/haro/core/cnd_split_moe.hpp - Compute-Near-Data Split-MoE CPU Co-Processor (p2p-v2).
 //
 // Zero-copy, CUDA-Graph-safe, DDR5-bandwidth-bound Q4_0_32 x Q8_0 VPMADDUBSW host mirror evaluator
 // for cold host-resident MIH1 MoE expert groups (cnt <= cnd_max_ta) during partial-VRAM decode/verify.
@@ -90,6 +90,7 @@ inline const char* mirror_fmt_name(MirrorFmt f) noexcept {
 }
 
 struct CndConfig {
+    bool auto_threads_v2 = false;
     int cpu_threads = -1;      // -1 = auto per tier, 0 = disabled, >0 = explicit count
     int max_ta = -1;           // -1 = auto per tier, >=0 = max tokens per cold group claimed by CPU
     double mirror_gib = -1.0;  // -1 = auto (avail_ram - reserve_gib), >=0 = explicit cap in GiB
@@ -213,14 +214,44 @@ inline uint32_t cpu_load_acquire_u32(const volatile uint32_t* ptr) noexcept {
     return v;
 }
 
+inline unsigned worker_slots() noexcept {
+    // HW_INVARIANT: OS logical processors and process affinity. No guessed
+    // physical-core count. With an unknown topology do not oversubscribe.
+    unsigned n=std::thread::hardware_concurrency();
+#if defined(_WIN32)
+    DWORD_PTR allowed=0, system=0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &allowed, &system) && allowed) {
+        unsigned slots=0;
+        for (; allowed; allowed&=allowed-1) ++slots;
+        n=n ? (std::min)(n,slots) : slots;
+    }
+#endif
+    return n ? n : 1;
+}
+
 inline void pin_thread_pcore(int idx) noexcept {
 #if defined(_WIN32)
-    static constexpr int kPCores[6] = {2, 4, 6, 8, 10, 0};
-    const int core = kPCores[idx % 6];
-    (void) SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(1ull << core));
-    (void) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    // Keep the original small-pool placement when available. Then take
+    // each remaining allowed CPU once, never modulo a list of six.
+    DWORD_PTR allowed=0, system=0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &allowed, &system) && allowed) {
+        DWORD_PTR chosen=0;
+        for (unsigned core : {2u,4u,6u,8u,10u,0u}) {
+            const DWORD_PTR bit=DWORD_PTR(1)<<core;
+            if (!(allowed&bit)) continue;
+            allowed&=~bit;
+            if (!idx--) { chosen=bit; break; }
+        }
+        while (!chosen && allowed) {
+            const DWORD_PTR bit=allowed & (DWORD_PTR(0)-allowed);
+            allowed&=allowed-1;
+            if (!idx--) chosen=bit;
+        }
+        if (chosen) (void)SetThreadAffinityMask(GetCurrentThread(),chosen);
+    }
+    (void)SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);
 #else
-    (void) idx;
+    (void)idx;
 #endif
 }
 
@@ -882,7 +913,9 @@ public:
             return false;
         }
 
-        n_threads_ = std::min(std::max(n_threads, 1), 6);
+        if (unsigned(n_threads)>worker_slots() || size_t(n_threads)>scratch_.max_size() ||
+            size_t(n_threads-1)>helpers_.max_size()) return false; // HW_INVARIANT
+        n_threads_=n_threads;
         max_ta_ = max_ta;
         fmt_ = fmt;
         mirror_exp_bytes_ = (fmt_ == MirrorFmt::kQ8) ? kQ8ExpertBytes : kQ4ExpertBytes;
@@ -997,6 +1030,7 @@ public:
         done_count_.store(0, std::memory_order_relaxed);
         next_task_.store(0u, std::memory_order_relaxed);
 
+        try {
         scratch_.resize(static_cast<size_t>(n_threads_));
         for (auto& sc : scratch_) {
             sc.x_rot.assign(static_cast<size_t>(kMaxCndToks) * kMaxCndDim, 0.0f);
@@ -1018,6 +1052,15 @@ public:
         leader_ = std::thread([this]() { leader_loop(); });
         running_ = true;
         return true;
+        } catch (...) {
+            // A partially constructed helper set must not outlive its mailbox.
+            running_=true;
+            stop();
+            n_threads_=0;
+            scratch_.clear();
+            std::fprintf(stderr,"RI698 CND pool allocation or thread creation failed\n");
+            return false;
+        }
     }
 
     void stop() noexcept {

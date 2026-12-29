@@ -1,5 +1,5 @@
 #pragma once
-// haro_gpu_io_profiler.hpp - RI-432 Full GPU I/O Transaction Profiler (8 Hardware Hops).
+// haro_gpu_io_profiler.hpp - Full GPU I/O Transaction Profiler (8 Hardware Hops).
 //
 // Strictly DEFAULT-OFF drop-in C++17 header for haro-server:
 //   - CLI flag:     --haro-io-prof 0|1  (default 0 = OFF)

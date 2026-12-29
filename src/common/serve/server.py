@@ -6424,7 +6424,7 @@ class Service:
             "vortex_tree2_fallback_steps": 0,
             "vortex_tree2_budget_trims": 0,
             "vortex_tree2_max_nodes_seen": 0,
-            "vortex_drafter": "vortex-d",
+            "vortex_drafter": "DFlash2",
             "df2_fp8_24_enabled": (_cli_int("--haro-vortex-fp8-24", "HARO_VORTEX_FP8_24", 0) != 0) or (_cli_int("--haro-df2-fp8-24", "HARO_DF2_FP8_24", 0) != 0),
             "df2_fp8_24_active": False,
             "df2_fp8_24_layers": 0,
@@ -6891,13 +6891,13 @@ class Service:
             ("haro_asym_pool_enabled", "gauge", "0-ULP asymmetric slot KV pool enabled", int(r85["asym_pool_enabled"])),
             ("haro_asym_pool_vram_saved_mib", "gauge", "Asymmetric slot KV pool VRAM saved MiB", r85["asym_pool_vram_saved_mib"]),
             ("haro_mmproj_resident", "gauge", "Native Vision BF16 mmproj resident", int(r85["mmproj_resident"])),
-            ("haro_vortex_4pillar_enabled", "gauge", "4-Pillar Vortex-D (VE-188) enabled", int(r85["vortex_4pillar_enabled"])),
+            ("haro_vortex_4pillar_enabled", "gauge", "DFlash2 verification (VE-188) enabled", int(r85["vortex_4pillar_enabled"])),
             ("haro_vortex_entropy_b_avg", "gauge", "VE-188-A2 mean entropy-gated block length B(H)", r85["vortex_entropy_b_avg"]),
             ("haro_vortex_lop3_accept_len_avg", "gauge", "LOP3.LUT + VE-188-A1 mean prefix accept length", r85["vortex_lop3_accept_len_avg"]),
             ("haro_vortex_bonus_oob_guarded", "counter", "VE-188-A1 full-accept bonus-token OOB guards triggered", r85["vortex_bonus_oob_guarded"]),
             ("haro_vortex_moe_union_ratio", "gauge", "Hot-K MoE expert-union coalescing ratio (coalesced/raw)", r85["vortex_moe_union_ratio"]),
             ("haro_vortex_moe_reloads_saved", "counter", "Grouped-MoE single-load Gate+Up weight reloads eliminated", r85["vortex_moe_reloads_saved"]),
-            ("haro_vortex_ze_mze_mode", "gauge", "RI-362 fixed-PRNG-tape ZE/MZE mode (0=off,1=ZE,2=MZE)", r85["vortex_ze_mze_mode"]),
+            ("haro_vortex_ze_mze_mode", "gauge", "fixed-PRNG-tape ZE/MZE mode (0=off,1=ZE,2=MZE)", r85["vortex_ze_mze_mode"]),
         ]
         refused = "haro:conversation_cache_refused_total"
         return ("".join(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name} {value}\n" for name, kind, help_, value in rows) +
@@ -10847,7 +10847,7 @@ def lan_addresses() -> list[str]:
     first, ips = None, set()
     try:                                                # the address of the default route; sends nothing (UDP)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("10.255.255.255", 1))
+            s.connect(("192.0.2.1", 1))
             first = s.getsockname()[0]
     except OSError:
         pass
@@ -11524,10 +11524,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                          "the answer, the session handed over in RAM (also \"split_serve\" in the config: "
                          "{\"prefill_gpu\": 0, \"decode_gpu\": 1}; docs/SPLIT_SERVE.md)")
     ap.add_argument("--typing", choices=("off", "read"), default=None,
-                    help="Phase 60 (RI-248) prefill-while-typing policy (off default; read = debounced prefix & attachment prefill, "
+                    help="prefill-while-typing policy (off default; read = debounced prefix & attachment prefill, "
                          "private draft OFF; also $HARO_TYPING_MODE=read when --typing is not passed)")
     ap.add_argument("--typing-poll-ms", type=int, default=200,
-                    help="Phase 60 (RI-248) debounce poll threshold in ms (default: 200)")
+                    help="debounce poll threshold in ms (default: 200)")
     ap.add_argument("--haro-auto-c-defaults", type=int, choices=(0, 1), default=None,
                     help="Haro v13 r5 opt-in: auto-apply empirically proven C>1 / C==1 defaults (env HARO_AUTO_C_DEFAULTS, default 0)")
     ap.add_argument("--haro-adaptive-cap", type=int, default=None,

@@ -114,15 +114,18 @@ public:
     void set_res_extra_keep_conditional(bool on) { res_extra_keep_conditional_ = on; }
 
     /// Laptop r96 Sealed Part-B Pack (ALL strictly opt-in default-OFF for 512/512 parity):
-    /// RI-411 UMF v2 DMA + RI-413 L+1 Lookahead + RI-366b Shadow-LRU Expert Heat.
+    /// UMF v2 DMA + L+1 Lookahead + Shadow-LRU Expert Heat.
     struct HotPinConfig {
         bool enabled = false;             // Strictly opt-in default-OFF (--haro-expert-hotpin 0|1)
-        int mih1_hotpin_mode = -1;        // MIH1 partial-VRAM RI-554 Heat-LRU: -1=auto (ON), 0=off (A/B spillover), 1=on
+        int mih1_hotpin_mode = -1;        // MIH1 partial-VRAM Heat-LRU: -1=auto (ON), 0=off (A/B spillover), 1=on
         std::string profile_path;         // Optional override (--haro-hotpin-profile <path>)
         std::vector<std::string> auto_profile_dirs;  // Auto-discovery hints (--pack, --native, overlay dir)
         int64_t keep_free_mib = 0;        // 0 = auto (max(vram_keep_free, 1536 MiB) minus Lookahead)
         int64_t coda_reserve_mib = 0;     // Extra headroom reserved so CoDA keeps all 8,192 slots (144 MiB)
         int64_t tier_vram_cap_mib = 0;    // Optional simulated VRAM cap (8090 MiB for 8gb, 12032 MiB for 12gb)
+        uint64_t vision_floor_bytes = 0;  // minimum physical free space after expert placement, including pending allocations
+        uint64_t text_floor_bytes = 0;    // owned fixed Pro tile. Only constrains global hotpin.
+        uint64_t text_total_bytes = 0;    // physical snapshot, reject a device change
 
         void apply_env_fallback() {
             if (!enabled && umf_v2::env_flag_on("HARO_EXPERT_HOTPIN")) enabled = true;
@@ -165,7 +168,7 @@ public:
     void set_graph_cond_spec_config(const graph_cond_spec::GraphCondSpecConfig& c) { graph_cond_cfg_ = c; }
     void set_power_router_config(const power_router::PowerRouterConfig& c) { power_router_cfg_ = c; }
     void set_io_prof_config(const io_prof::IoProfConfig& c) { io_prof_cfg_ = c; }
-    /// Laptop r102 RI-445 40-Layer Hot-Path Waveguide 4-Hop Async Prefetch (strictly default-OFF):
+    /// 40-Layer Hot-Path Waveguide 4-Hop Async Prefetch (strictly default-OFF):
     struct WaveguideConfig {
         int hops = 0;                 // --haro-waveguide-hops 0..4 (0 = OFF, 0 B allocated)
         std::string table_path;       // --haro-waveguide-table <hwgv_v1_path>
@@ -193,7 +196,7 @@ public:
 
     void set_bvh_cull_config(const kernels::BvhCullConfig& c) { bvh_cull_cfg_ = c; }
     void set_waveguide_config(const WaveguideConfig& c) { wg_cfg_ = c; }
-    /// Laptop r103: RI-442 fused Residual+RMSNorm & real HMPJ v1 Mimir projection (strictly default-OFF).
+    /// Laptop r103: fused Residual+RMSNorm & real HMPJ v1 Mimir projection (strictly default-OFF).
     void set_fused_res_rmsnorm(bool enabled) { fused_res_rmsnorm_req_ = enabled; }
     void set_engram_proj_path(const std::string& p) { engram_proj_path_ = p; }
 
@@ -528,7 +531,7 @@ private:
     uint64_t hotpin_vram_bytes_ = 0u;
     uint8_t* hotpin_vram_slab_ = nullptr;
 
-    // RI-586/RI-590 Compute-Near-Data Split-MoE (auto-enabled for partial-VRAM MIH1; bypassed on all-VRAM).
+    // Compute-Near-Data Split-MoE (auto-enabled for partial-VRAM MIH1; bypassed on all-VRAM).
     cnd::CndConfig cnd_cfg_{};
     cnd::HaroCndMailbox* cnd_mailbox_host_ = nullptr;
     kernels::mih::CndMailboxPod* cnd_mailbox_dev_ = nullptr;
@@ -536,13 +539,13 @@ private:
     std::vector<cnd::CndLayerMeta> cnd_layers_meta_;
     cnd::CndCpuPool cnd_pool_{};
 
-    // Laptop r98 Sealed Pack (RI-421 L2 Pinning + RI-419 Threshold-Gated Unbound Context; strictly default-OFF)
+    // Laptop r98 Sealed Pack (L2 Pinning + Threshold-Gated Unbound Context; strictly default-OFF)
     l2_pin::L2PinConfig l2_pin_cfg_{};
     mutable l2_pin::L2PinWindowGuard l2_pin_{};
     unbound_ctx::UnboundCtxGateConfig unbound_cfg_{};
     mutable unbound_ctx::UnboundCtxGate unbound_gate_{};
 
-    // Laptop r99 Sealed Packs (RI-420/428 Engram+Bloom, RI-424 GraphCond, RI-431 PowerRouter, RI-432 IoProf; ALL default-OFF)
+    // Laptop r99 Sealed Packs (Engram+Bloom, GraphCond, PowerRouter, IoProf; ALL default-OFF)
     engram_bloom::EngramBloomConfig engram_bloom_cfg_{};
     mutable engram_bloom::EngramBloomGuard engram_bloom_{};
     graph_cond_spec::GraphCondSpecConfig graph_cond_cfg_{};
@@ -570,11 +573,11 @@ private:
     mutable int64_t last_pwr_ts_ns_ = 0;
     mutable double cached_nvml_w_ = 0.0;
     mutable int64_t last_nvml_poll_ns_ = 0;
-    // Laptop r101 RI-427 Hierarchical Macro-Block BVH LOP3.LUT 0x3A Cull (default-OFF)
+    // Hierarchical Macro-Block BVH LOP3.LUT 0x3A Cull (default-OFF)
     kernels::BvhCullConfig bvh_cull_cfg_{};
     mutable kernels::BvhCullState bvh_cull_state_{};
     mutable kernels::BvhCullStats bvh_cull_stats_{};
-    // Laptop r102 RI-445 40-Layer Hot-Path Waveguide 4-Hop Prefetch (strictly default-OFF)
+    // 40-Layer Hot-Path Waveguide 4-Hop Prefetch (strictly default-OFF)
     WaveguideConfig wg_cfg_{};
     mutable waveguide::Waveguide4HopPrefetcher waveguide_{};
     mutable FILE* wg_dump_fp_ = nullptr;
@@ -584,7 +587,7 @@ private:
     mutable uint32_t wg_ring_cursor_ = 0u;
     mutable uint64_t wg_demands_ = 0u;
     mutable uint64_t wg_skipped_ring_full_ = 0u;
-    // Laptop r103: RI-442 fused Residual+RMSNorm & real HMPJ v1 Mimir projection (strictly default-OFF)
+    // Laptop r103: fused Residual+RMSNorm & real HMPJ v1 Mimir projection (strictly default-OFF)
     bool fused_res_rmsnorm_req_ = false;
     std::string engram_proj_path_;
     bool engram_proj_loaded_ = false;

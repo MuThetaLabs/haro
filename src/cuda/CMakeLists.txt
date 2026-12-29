@@ -10,7 +10,7 @@
 # building for a pre-Ampere arch would produce a binary that runs and is wrong about its own performance, which is
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
-project(haro VERSION 0.1.72 LANGUAGES CXX)
+project(haro VERSION 1.2.0 LANGUAGES CXX)
 # Haro v1.0 layout: the engine headers live in <repo>/include, the engine in <repo>/src/cuda.
 set(HARO_CUDA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
 if(NOT DEFINED HARO_INCLUDE_DIR)
@@ -39,7 +39,7 @@ if(HARO_ENABLE_SYCL)
   add_subdirectory(sycl)
   return()
 endif()
-add_compile_definitions(HARO_VERSION="${PROJECT_VERSION}")
+add_compile_definitions(HARO_VERSION="${PROJECT_VERSION}-rc1")
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/haro_symbols.cmake)   # -DHARO_KEEP_SYMBOLS=ON: host debug information, same machine code (release scripts keep the symbol files)
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line

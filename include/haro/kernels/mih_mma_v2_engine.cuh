@@ -214,7 +214,7 @@ mih_mma_v2_grouped_prefill_kernel(const MihLayerDispatch disp,
     constexpr int kThreads = 128;
     constexpr int kMTiles = CTA_M / kMmaM;
     constexpr int kCodeBytes = TqtRate<KV>::bytes_per_block;
-    constexpr int kCodeStride = 12;
+    constexpr int kCodeStride = (KV==8?16:12);
     constexpr int kXStride = kBlk + 8;  // 136 halfs = 272 B = 68 words -> 0-way SMEM bank conflicts across all 8 group_ids!
 
     __shared__ __align__(16) uint16_t s_x[STAGES][CTA_M][kXStride];
@@ -430,7 +430,7 @@ mih_mma_v2_grouped_prefill_indexed_gu_kernel(const MihLayerDispatch disp,
     constexpr int kThreads = 128;
     constexpr int kMTiles = CTA_M / kMmaM;
     constexpr int kCodeBytes = TqtRate<KV>::bytes_per_block;
-    constexpr int kCodeStride = 12;
+    constexpr int kCodeStride = (KV==8?16:12);
     constexpr int kXStride = kBlk + 8;
 
     __shared__ __align__(16) uint16_t s_x[STAGES][CTA_M][kXStride];
@@ -1118,10 +1118,10 @@ mih_mma_v21_verify_down_kernel(const MihLayerDispatch disp,
 //   - Register-cached TQT kv=4 words (w_reg[8]) enabled on ALL CTA_M including 64 & 128.
 //   - Bit-exact K-block reduction order vs Mih-MMA v2 (0.00e+00 ULP diff).
 // ---------------------------------------------------------------------------
-template <int CTA_M, int CTA_N, int STAGES, bool HAS_SRC>
+template <int CTA_M, int CTA_N, int STAGES, bool HAS_SRC, int KV=6>
 constexpr size_t v3_grouped_smem_bytes() noexcept {
     constexpr size_t sx_b = static_cast<size_t>(STAGES) * static_cast<size_t>(CTA_M) * 128u * sizeof(uint16_t);
-    constexpr size_t sc_b = static_cast<size_t>(STAGES) * static_cast<size_t>(CTA_N) * 12u * sizeof(uint32_t);
+    constexpr size_t sc_b = static_cast<size_t>(STAGES) * static_cast<size_t>(CTA_N) * (KV==8?16u:12u) * sizeof(uint32_t);
     constexpr size_t ss_b = static_cast<size_t>(STAGES) * static_cast<size_t>(CTA_N) * sizeof(uint16_t);
     constexpr size_t base = ((sx_b + sc_b + ss_b + 15u) & ~size_t(15u));
     return HAS_SRC ? ((base + static_cast<size_t>(CTA_M) * sizeof(int32_t) + 15u) & ~size_t(15u)) : base;
@@ -1143,7 +1143,7 @@ mih_mma_v3_grouped_prefill_kernel(const MihLayerDispatch disp,
     static constexpr int kWarpMTiles = kWM / kMmaM;
     static constexpr int kWarpNTiles = kWN / kMmaN;
     static constexpr int kCodeBytes = TqtRate<KV>::bytes_per_block;
-    static constexpr int kCodeStride = 12;
+    static constexpr int kCodeStride = (KV==8?16:12);
     static constexpr size_t kSxBytes = static_cast<size_t>(STAGES) * static_cast<size_t>(CTA_M) * 128u * sizeof(uint16_t);
     static constexpr size_t kScBytes = static_cast<size_t>(STAGES) * static_cast<size_t>(CTA_N) * kCodeStride * sizeof(uint32_t);
 
@@ -1188,7 +1188,8 @@ mih_mma_v3_grouped_prefill_kernel(const MihLayerDispatch disp,
     const uint16_t* scales = reinterpret_cast<const uint16_t*>(exp_base + disp.base_scales_off[role]);
     const int n_blks = K >> 7;
 
-    extern __shared__ uint8_t smem_raw[];
+    extern __shared__ uint4 smem_raw_u4[];
+    uint8_t* smem_raw = reinterpret_cast<uint8_t*>(smem_raw_u4);
     uint16_t* s_x_base = reinterpret_cast<uint16_t*>(smem_raw);
     uint32_t* s_code_base = reinterpret_cast<uint32_t*>(smem_raw + kSxBytes);
     uint16_t* s_scale_base = reinterpret_cast<uint16_t*>(smem_raw + kSxBytes + kScBytes);
@@ -1400,7 +1401,7 @@ mih_mma_v3_grouped_prefill_indexed_gu_kernel(const MihLayerDispatch disp,
     static constexpr int kWarpMTiles = kWM / kMmaM;
     static constexpr int kWarpNTiles = kWN / kMmaN;
     static constexpr int kCodeBytes = TqtRate<KV>::bytes_per_block;
-    static constexpr int kCodeStride = 12;
+    static constexpr int kCodeStride = (KV==8?16:12);
     static constexpr size_t kSxBytes = static_cast<size_t>(STAGES) * static_cast<size_t>(CTA_M) * 128u * sizeof(uint16_t);
     static constexpr size_t kScBytes = static_cast<size_t>(STAGES) * static_cast<size_t>(CTA_N) * kCodeStride * sizeof(uint32_t);
     static constexpr size_t kSsBytes = static_cast<size_t>(STAGES) * static_cast<size_t>(CTA_N) * sizeof(uint16_t);
@@ -1432,7 +1433,8 @@ mih_mma_v3_grouped_prefill_indexed_gu_kernel(const MihLayerDispatch disp,
     const uint16_t* scales = reinterpret_cast<const uint16_t*>(exp_base + disp.base_scales_off[role]);
     const int n_blks = K >> 7;
 
-    extern __shared__ uint8_t smem_raw[];
+    extern __shared__ uint4 smem_raw_u4[];
+    uint8_t* smem_raw = reinterpret_cast<uint8_t*>(smem_raw_u4);
     uint16_t* s_x_base = reinterpret_cast<uint16_t*>(smem_raw);
     uint32_t* s_code_base = reinterpret_cast<uint32_t*>(smem_raw + kSxBytes);
     uint16_t* s_scale_base = reinterpret_cast<uint16_t*>(smem_raw + kSxBytes + kScBytes);

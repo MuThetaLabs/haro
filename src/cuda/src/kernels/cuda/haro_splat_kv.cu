@@ -9,6 +9,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstddef>
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+#include <math_constants.h>
+#endif
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -36,9 +40,10 @@
 #undef far
 #endif
 #endif
-#include "haro_coda.cuh"   // VM r106/r109 RI-358b CoDA + RI-380B L2::evict_first
-#include "haro_lop3_kv_scorer.cuh"   // VM r108..r111 RI-373 fused LOP3 KV page scorer
+#include "haro_coda.cuh"   // CoDA + L2::evict_first
+#include "haro_lop3_kv_scorer.cuh"   // VM r108..r111 fused LOP3 KV page scorer
 
+#include <type_traits>
 namespace haro::kernels {
 
 namespace {
@@ -1007,6 +1012,9 @@ __global__ void splat_attn_decode_merge_kernel(
 
 /// Grid: (T, n_kv), Block: (256 = 8 warps = 8 GQA heads)
 /// Each warp computes ONE GQA head for query `t` at position `p0 + t` with ZERO __syncthreads() in the attention loop!
+// One observation per launch on the selected device, read at DONE.
+__device__ unsigned ri692_pf_scans, ri692_pf_used, ri692_pf_older, ri692_pf_fault;
+template<bool AllK>
 __global__ void splat_attn_prefill_kernel(
     const float* __restrict__ q_f32,
     const uint16_t* __restrict__ hot_sink_k, const uint16_t* __restrict__ hot_sink_v,
@@ -1088,8 +1096,10 @@ __global__ void splat_attn_prefill_kernel(
     const uint64_t vec_b = haro_splat_vec_bytes(256, use_q4);
     const float zero8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
-    const int K = min(32, max(1, top_k_chunks));
-    const bool full_exact_query = (is_tail_chunk && (t >= T - 256)) || (n_chunks <= 0);
+    const int K = AllK ? max(2,top_k_chunks) : min(32,max(1,top_k_chunks));
+    // Use the original dense traversal (all salient, then all splats) to preserve FP order.
+    const bool full_exact_query = (is_tail_chunk && (t >= T - 256)) || (n_chunks <= 0) ||
+                                  (AllK && K>=n_chunks);
 
     // 1. Exact FP16 hot_sink
     const int64_t sink_lim = min(pos + 1, (int64_t) sink_len);
@@ -1114,7 +1124,7 @@ __global__ void splat_attn_prefill_kernel(
 
     // 3. Cold Splat-KV Store:
     //    - full_exact_query (tail 256 question tokens): 100% FULL EXACT scan over ALL cold salient + splat entries!
-    //    - interior prefill tokens: O(1) scan of newest min(n_chunks, 2) cold chunks (ZERO hole, O(1) up to 12M+!)
+    //    - interior prefill tokens: two newest cold chunks plus the screened winners
     if (n_chunks > 0) {
         const uint64_t sal_k_b = 256ull * sizeof(uint16_t);
         const uint8_t* sk_base = sal_k + (size_t) h_kv * (size_t) max_sal * (size_t) sal_k_b;
@@ -1139,15 +1149,87 @@ __global__ void splat_attn_prefill_kernel(
                 const float lw = __half2float(__ushort_as_half(plw_base[m]));
                 attend_8(k8, v8, var8, lw, use_mgf);
             }
+        } else if constexpr (AllK) {
+            // HW_INVARIANT: one warp retains a sorted 32-winner tile (one pair/lane).
+            // A lexicographic cursor permits any number of tiles without spilling a K array.
+            // All older centroids participate on every pass. Shuffle reduction order can
+            // differ across lanes, so broadcast the score from lane zero before voting.
+            const int recent=min(2,K), older=n_chunks-recent, take=K-recent;
+            auto visit = [&](int c) {
+                const int j0 = c * sal_per_chunk;
+                const int j1 = min(n_sal, j0 + sal_per_chunk);
+                for (int j = j0; j < j1; ++j) {
+                    float k8[8], v8[8];
+                    load_fp16_8(reinterpret_cast<const uint16_t*>(sk_base + (size_t) j * (size_t) sal_k_b), blk, sub, k8);
+                    load_splat_signed_8(sv_base + (size_t) j * (size_t) vec_b, blk, sub, use_q4, v8);
+                    attend_8(k8, v8, zero8, 0.0f, false);
+                }
+                const int m0 = c * splat_per_chunk;
+                const int m1 = min(n_splat, m0 + splat_per_chunk);
+                for (int m = m0; m < m1; ++m) {
+                    float k8[8], v8[8], var8[8];
+                    load_splat_signed_8(pk_base + (size_t) m * (size_t) vec_b, blk, sub, use_q4, k8);
+                    load_splat_signed_8(pv_base + (size_t) m * (size_t) vec_b, blk, sub, use_q4, v8);
+                    if (use_mgf) load_splat_var_8(pvar_base + (size_t) m * (size_t) vec_b, blk, sub, use_q4, var8);
+                    const float lw = __half2float(__ushort_as_half(plw_base[m]));
+                    attend_8(k8, v8, var8, lw, use_mgf);
+                }
+            };
+            float cursor=0.f;
+            int last=-1;
+            int selected=0;
+            while (selected<take) {
+                float score=0.f;
+                int id=-1;
+                for (int c=0;c<older;++c) {
+                    float ck[8];
+                    load_fp16_8(chunk_mu_k+((size_t)c*n_kv+h_kv)*256ull,blk,sub,ck);
+                    float dot=0.f;
+                    #pragma unroll
+                    for (int i=0;i<8;++i) dot=fmaf(q_reg[i],ck[i],dot);
+                    #pragma unroll
+                    for (int h=16;h;h>>=1) dot+=__shfl_xor_sync(0xffffffffu,dot,h);
+                    dot=__shfl_sync(0xffffffffu,dot,0);
+                    if (!isfinite(dot)) {
+                        if (!lane) atomicExch(&ri692_pf_fault,1u);
+                        dot=-__int_as_float(0x7f800000);
+                    }
+                    if (last>=0 && (dot>cursor || (dot==cursor && c<=last))) continue;
+                    // Stable ties: candidates arrive in increasing chunk order.
+                    const int rank=__popc(__ballot_sync(0xffffffffu,id>=0 && score>=dot));
+                    const int prev=__shfl_up_sync(0xffffffffu,id,1);
+                    const float prior=__shfl_up_sync(0xffffffffu,score,1);
+                    if (lane==rank) { id=c; score=dot; }
+                    else if (lane>rank) { id=prev; score=prior; }
+                }
+                const int width=min(32,take-selected);
+                last=__shfl_sync(0xffffffffu,id,width-1);
+                cursor=__shfl_sync(0xffffffffu,score,width-1);
+                for (int j=0;j<width;++j) {
+                    const int winner=__shfl_sync(0xffffffffu,id,j);
+                    if (winner<0 || winner>=older) {
+                        if (!lane) atomicExch(&ri692_pf_fault,2u);
+                        return;
+                    }
+                    visit(winner);
+                }
+                selected+=width;
+            }
+            for (int c=older;c<n_chunks;++c) visit(c);
+            if (!lane && !warp && !t && !h_kv) {
+                atomicAdd(&ri692_pf_scans,1u);
+                atomicMax(&ri692_pf_used,unsigned(selected+recent));
+                atomicMax(&ri692_pf_older,unsigned(older));
+            }
         } else {
-            // O(1) strided chunk_mu_k screening (<= 64 centroids scanned even at 12M!) + newest 2 chunks
+            // Compatibility replay only. Floor stride visits ceil(screen_lim/c_step)
+            // centroids (127 when screen_lim=127), not a 64-visit bound.
             const int K_use = min(4, min(n_chunks, K));
-            int top_chunks[8];
-            float top_scores[8];
+            int id0=-1,id1=-1;
+            float s0=-1e30f,s1=-1e30f;
             const int keep_recent_chunks = min(2, K_use);
             const int screen_lim = n_chunks - keep_recent_chunks;
             const int n_sel = K_use - keep_recent_chunks;
-            for (int k = 0; k < n_sel; ++k) { top_chunks[k] = -1; top_scores[k] = -1e30f; }
             const int c_step = max(1, screen_lim / 64);
             for (int c = 0; c < screen_lim; c += c_step) {
                 float ck8[8];
@@ -1158,17 +1240,13 @@ __global__ void splat_attn_prefill_kernel(
                 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
                 if (n_sel > 0) {
-                    int min_i = 0;
-                    float min_s = top_scores[0];
-                    for (int k = 1; k < n_sel; ++k) {
-                        if (top_scores[k] < min_s) { min_s = top_scores[k]; min_i = k; }
-                    }
-                    if (dot > min_s) { top_scores[min_i] = dot; top_chunks[min_i] = c; }
+                    if (n_sel==2 && s1<s0) {
+                        if (dot>s1) { s1=dot; id1=c; }
+                    } else if (dot>s0) { s0=dot; id0=c; }
                 }
             }
-            for (int r = 0; r < keep_recent_chunks; ++r) top_chunks[n_sel + r] = screen_lim + r;
             for (int k = 0; k < K_use; ++k) {
-                const int c = top_chunks[k];
+                const int c = k>=n_sel ? screen_lim+(k-n_sel) : (k ? id1 : id0);
                 if (c < 0 || c >= n_chunks) continue;
                 const int j0 = c * sal_per_chunk;
                 const int j1 = min(n_sal, j0 + sal_per_chunk);
@@ -1709,7 +1787,7 @@ __global__ void splat_sparse_attend_kernel(
         accum_logit_v(lg, v8);
     }
 
-    // C2. Exact FP16 hot_sink + hot_ring (split across 8 warps, respecting Vortex-D tree_meta!)
+    // C2. Exact FP16 hot_sink + hot_ring (split across 8 warps, respecting DFlash2 tree_meta!)
     const int32_t pos = step_dev[row * step_stride + kStepPos];
     const int32_t cold_end = d_counts[2];
     const auto span = haro::tree::SplatTile(tree_meta).span(row,pos);
@@ -1816,6 +1894,7 @@ struct PrGlobalStage {
     CascSrc* src_ptrs = nullptr;    // VM r75/r106: zero-copy VRAM + CoDA + zero-dup-fill page pointers
     int32_t* sel_shadow = nullptr;  // HARO_SPLAT_SELECT_SHADOW=1 - the old select kernel's output, same layout as sel_ids
     float* att_shadow = nullptr;    // HARO_SPLAT_ATTEND_SHADOW=1 - the old attend kernel's partials, same layout as att_scratch
+    int32_t* core_ids = nullptr;    // (--splat-copy-draft 1, else nullptr / 0 B): [kSplatPrMaxBatch, max_hkv, 36] pre-halo IDs
 };
 
 static constexpr int kSplatPrAttSplits = 8;
@@ -1825,6 +1904,8 @@ static constexpr int kSplatPrAttSplits = 8;
 static bool r7f_solo = false;
 static bool r7f_auto_coda = false;
 static int r7f_v3_request() {
+    const int forced=haro::v095::ri708().v3740;
+    if (forced>=0) return forced;
     static const int requested = [] {
         const char* v = std::getenv("HARO_SPLAT_ATTEND_V3");
         if (v && *v) return v[0]=='1' ? 1 : 0;
@@ -1851,6 +1932,8 @@ static int haro_splat_attend_inflight() {   // (A14a'): HARO_SPLAT_ATTEND_INFLIG
     return g;
 }
 static int haro_splat_attend_splits() {
+    const int forced=haro::v095::ri708().splits740;
+    if (forced!=0) return forced; // HW_INVARIANT: instantiated NS and allocated scratch
     static const int user_splits = [] {
         const char* v = std::getenv("HARO_SPLAT_ATTEND_SPLITS");
         return (v && *v) ? std::atoi(v) : 0;
@@ -1875,6 +1958,8 @@ static void ensure_pr_stage_into(PrGlobalStage& g_pr_stage, int n_head_kv) {
     const size_t tsel_n = (size_t) kSplatPrMaxBatch * (size_t) hkv * (size_t) (kSplatTreeMaxSelSuper + 1);
     const size_t att_sc_n = (size_t) kSplatPrMaxBatch * (size_t) hkv * 8ull * (size_t) kSplatPrAttSplitsMax * 258ull;   // up to 32 splits
     const size_t dup_n = (size_t) kSplatPrMaxBatch * (size_t) hkv * (size_t) kSplatPrMaxSelPages;
+    const size_t core_n = haro_splat_ri560_copy_draft_enabled()
+        ? (size_t) kSplatPrMaxBatch * (size_t) hkv * 36ull : 0ull;
     const size_t tot = align256(cand_n * sizeof(float)) +
                        align256(cand_n * sizeof(int32_t)) +
                        align256(sel_n * sizeof(int32_t)) +
@@ -1886,7 +1971,8 @@ static void ensure_pr_stage_into(PrGlobalStage& g_pr_stage, int n_head_kv) {
                        align256(dup_n * sizeof(int32_t)) +
                        align256(sel_n * sizeof(int32_t)) +   // sel_shadow
                        align256(att_sc_n * sizeof(float)) +
-                       align256(dup_n * sizeof(CascSrc)) + 256ull;   // att_shadow + src_ptrs
+                       align256(dup_n * sizeof(CascSrc)) +
+                       (core_n ? align256(core_n * sizeof(int32_t)) : 0ull) + 256ull;   // att_shadow + src_ptrs + optional core_ids
     cudaError_t ce = cudaMalloc(&g_pr_stage.base, tot);
     if (ce != cudaSuccess) {
         throw std::runtime_error(std::string("haro_splat_kv pr_stage cudaMalloc: ") + cudaGetErrorString(ce));
@@ -1913,6 +1999,7 @@ static void ensure_pr_stage_into(PrGlobalStage& g_pr_stage, int n_head_kv) {
     g_pr_stage.sel_shadow = static_cast<int32_t*>(take(sel_n * sizeof(int32_t)));
     g_pr_stage.att_shadow = static_cast<float*>(take(att_sc_n * sizeof(float)));
     g_pr_stage.src_ptrs = static_cast<CascSrc*>(take(dup_n * sizeof(CascSrc)));
+    g_pr_stage.core_ids = core_n ? static_cast<int32_t*>(take(core_n * sizeof(int32_t))) : nullptr;
 }
 static void ensure_pr_global_stage(int n_head_kv) { ensure_pr_stage_into(g_pr_stage, n_head_kv); }
 
@@ -2310,7 +2397,7 @@ __global__ void splat_pr_compress_pages_kernel(
         warp_pack_q4_0(k_hi, pr_max_k + idx_off);
     }
     if constexpr (UseV2) {
-        // RI-582 v2_i4: 2-iter power iteration principal axis u + clamped {r_para, r_perp} <= 6.0f.
+        // v2_i4: 2-iter power iteration principal axis u + clamped {r_para, r_perp} <= 6.0f.
         // Reuses s_knov_sq[256] and s_knov[64]; adds only s_u[256] (1 KiB smem), 0 spills.
         __shared__ float s_u[256];
         __shared__ int s_best_j;
@@ -3309,7 +3396,11 @@ __global__ void splat_pr_select_pages_kernel(
     const float* __restrict__ pr_surp_stats,
     int n_rows, int n_kv, int topk_pages, bool halo,
     int gdn_spill_pages, float gdn_spill_z, bool pr_fair_head,
-    int32_t* __restrict__ sel_ids)
+    int32_t* __restrict__ sel_ids,
+    int32_t* __restrict__ core_ids = nullptr,
+    int32_t core_owner = 0,
+    uint64_t core_gen = 0ull,
+    float certified_tail_eps = 0.0f)
 {
     const int row = (int) blockIdx.x;
     const int tid = (int) threadIdx.x;
@@ -3467,6 +3558,8 @@ __global__ void splat_pr_select_pages_kernel(
             }
         } else {
             // Legacy Global score-sorted query selection across all 16 heads
+            float ri612_s0 = 0.0f, ri612_mass = 0.0f;
+            bool ri612_has_s0 = false;
             for (int step = 0; step < pool_n && n_core < core_cap; ++step) {
                 float bv = -1e30f;
                 int bh = -1, bk = -1;
@@ -3480,12 +3573,28 @@ __global__ void splat_pr_select_pages_kernel(
                     }
                 }
                 if (bh < 0) break;
+                // opt-in (default 0.0f = exact unmodified path): early-stop at k in {16,32,48}
+                if (certified_tail_eps > 0.0f && ri612_has_s0 && (n_core == 16 || n_core == 32 || n_core == 48)) {
+                    const int n_rem = (n_pages > n_core) ? (n_pages - n_core) : 0;
+                    const float tail_ub = (n_rem > 0) ? (expf(bv - ri612_s0) * (float) n_rem) : 0.0f;
+                    if (ri612_mass > 0.0f && isfinite(tail_ub) && (tail_ub / ri612_mass) <= certified_tail_eps) break;
+                }
                 const int32_t pg = s_head_top[bh][bk];
                 s_head_top[bh][bk] = -1;
                 if (add_sel(pg)) {
+                    if (!ri612_has_s0) { ri612_s0 = bv; ri612_has_s0 = true; }
+                    if (certified_tail_eps > 0.0f) ri612_mass += expf(bv - ri612_s0);
                     s_core[n_core++] = pg;
                 }
             }
+        }
+        if (core_ids != nullptr && row == 0) {
+            const int nc = (n_core < 32) ? n_core : 32;
+            core_ids[0] = nc;
+            core_ids[1] = core_owner;
+            core_ids[2] = static_cast<int32_t>(core_gen & 0xffffffffull);
+            core_ids[3] = static_cast<int32_t>((core_gen >> 32) & 0xffffffffull);
+            for (int ci = 0; ci < nc; ++ci) core_ids[4 + ci] = s_core[ci];
         }
         // Expand boundary halo: +/-1 only when pr_fair_head (zero +/-2 distractor bloat!)
         if (halo) {
@@ -3545,7 +3654,11 @@ __global__ void __launch_bounds__(256) splat_pr_select_pages_v2_kernel(
     int n_rows, int n_kv, int topk_pages, bool halo,
     int gdn_spill_pages, float gdn_spill_z, bool pr_fair_head,
     int bitmap_words,
-    int32_t* __restrict__ sel_ids)
+    int32_t* __restrict__ sel_ids,
+    int32_t* __restrict__ core_ids = nullptr,
+    int32_t core_owner = 0,
+    uint64_t core_gen = 0ull,
+    float certified_tail_eps = 0.0f)
 {
     extern __shared__ uint32_t s_bits[];
     const int row = (int) blockIdx.x;
@@ -3728,16 +3841,35 @@ __global__ void __launch_bounds__(256) splat_pr_select_pages_v2_kernel(
             }
         }
         // global / Phase B margin greedy: the sorted pool, in order
+        float ri612_s0 = 0.0f, ri612_mass = 0.0f;
+        bool ri612_has_s0 = false;
         for (int i = 0; i < n_cand && n_core < core_cap; ++i) {
             const unsigned long long key = s_key[i];
             if (key == ~0ull) break;
             const int idx = (int) (uint32_t) (key & 0xffffffffull);
             const int gh = idx / kPerHeadMax;
             const int k = idx - gh * kPerHeadMax;
+            const float bv = s_head_val[gh][k];
+            // opt-in (default 0.0f = exact unmodified path): early-stop at k in {16,32,48}
+            if (certified_tail_eps > 0.0f && ri612_has_s0 && (n_core == 16 || n_core == 32 || n_core == 48)) {
+                const int n_rem = (n_pages > n_core) ? (n_pages - n_core) : 0;
+                const float tail_ub = (n_rem > 0) ? (expf(bv - ri612_s0) * (float) n_rem) : 0.0f;
+                if (ri612_mass > 0.0f && isfinite(tail_ub) && (tail_ub / ri612_mass) <= certified_tail_eps) break;
+            }
             const int32_t pg = s_head_top[gh][k];
             if (add_sel(pg)) {
+                if (!ri612_has_s0) { ri612_s0 = bv; ri612_has_s0 = true; }
+                if (certified_tail_eps > 0.0f) ri612_mass += expf(bv - ri612_s0);
                 s_core[n_core++] = pg;
             }
+        }
+        if (core_ids != nullptr && row == 0) {
+            const int nc = (n_core < 32) ? n_core : 32;
+            core_ids[0] = nc;
+            core_ids[1] = core_owner;
+            core_ids[2] = static_cast<int32_t>(core_gen & 0xffffffffull);
+            core_ids[3] = static_cast<int32_t>((core_gen >> 32) & 0xffffffffull);
+            for (int ci = 0; ci < nc; ++ci) core_ids[4 + ci] = s_core[ci];
         }
         // Expand boundary halo: +/-1 only when pr_fair_head (zero +/-2 distractor bloat!)
         if (halo) {
@@ -3806,13 +3938,30 @@ __global__ void splat_pr_select_compare_kernel(const int32_t* __restrict__ a, co
     }
 }
 
+// -L2: opt-in streaming L2::evict_first load helper for cold Host-RAM Splat-KV gather loops.
+// Reuses haro_coda::make_evict_first_policy() (PTX 7.4+ createpolicy.fractional.L2::evict_first.b64).
+static std::atomic<bool> g_ri419_splat_evict_first{false};
+
+__device__ __forceinline__ uint4 ri419_ld_global_evict_first_u4(const uint4* ptr, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm volatile("ld.global.L1::evict_first.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr), "l"(policy));
+    return v;
+#else
+    (void) policy;
+    return *ptr;
+#endif
+}
+
 __global__ void splat_pr_gather_pcie_kernel(
     const uint8_t* __restrict__ pr_host_k_dev,
     const uint8_t* __restrict__ pr_host_v_dev,
     const int32_t* __restrict__ sel_ids,
     int n_rows, int n_kv, int64_t pr_max_pages, bool use_q3,
     uint8_t* __restrict__ stage_k,
-    uint8_t* __restrict__ stage_v)
+    uint8_t* __restrict__ stage_v,
+    bool ri419_ef = false)
 {
     const int slot_i = (int) blockIdx.x;
     const int rh = (int) blockIdx.y;
@@ -3837,9 +3986,17 @@ __global__ void splat_pr_gather_pcie_kernel(
     uint4* dst_v = reinterpret_cast<uint4*>(
         stage_v + ((size_t) rh * (size_t) kSplatPrMaxSelPages + (size_t) slot_i) * page_b);
 
-    for (int i = tid; i < page_u4; i += 256) {
-        dst_k[i] = src_k[i];
-        dst_v[i] = src_v[i];
+    if (ri419_ef) {
+        const uint64_t ef_policy = haro_coda::make_evict_first_policy();
+        for (int i = tid; i < page_u4; i += 256) {
+            dst_k[i] = ri419_ld_global_evict_first_u4(src_k + i, ef_policy);
+            dst_v[i] = ri419_ld_global_evict_first_u4(src_v + i, ef_policy);
+        }
+    } else {
+        for (int i = tid; i < page_u4; i += 256) {
+            dst_k[i] = src_k[i];
+            dst_v[i] = src_v[i];
+        }
     }
 }
 
@@ -3857,7 +4014,8 @@ __global__ void splat_pr_gather_pcie_dedup_kernel(
     int n_rows, int n_kv, int64_t pr_max_pages, bool use_q3,
     uint8_t* __restrict__ stage_k,
     uint8_t* __restrict__ stage_v,
-    int32_t* __restrict__ dup_src)
+    int32_t* __restrict__ dup_src,
+    bool ri419_ef = false)
 {
     const int slot_i = (int) blockIdx.x;
     const int rh = (int) blockIdx.y;
@@ -3903,9 +4061,17 @@ __global__ void splat_pr_gather_pcie_dedup_kernel(
         stage_k + ((size_t) rh * (size_t) kSplatPrMaxSelPages + (size_t) slot_i) * page_b);
     uint4* dst_v = reinterpret_cast<uint4*>(
         stage_v + ((size_t) rh * (size_t) kSplatPrMaxSelPages + (size_t) slot_i) * page_b);
-    for (int i = tid; i < page_u4; i += 256) {
-        dst_k[i] = src_k[i];
-        dst_v[i] = src_v[i];
+    if (ri419_ef) {
+        const uint64_t ef_policy = haro_coda::make_evict_first_policy();
+        for (int i = tid; i < page_u4; i += 256) {
+            dst_k[i] = ri419_ld_global_evict_first_u4(src_k + i, ef_policy);
+            dst_v[i] = ri419_ld_global_evict_first_u4(src_v + i, ef_policy);
+        }
+    } else {
+        for (int i = tid; i < page_u4; i += 256) {
+            dst_k[i] = src_k[i];
+            dst_v[i] = src_v[i];
+        }
     }
 }
 
@@ -3938,7 +4104,7 @@ __global__ void splat_pr_gather_dup_fill_kernel(
 }
 
 // ============================================================================
-// RI-351a Cross-hot_cap Remap Copy + RI-352 Double-Buffered Splat Shadow Frame
+// Cross-hot_cap Remap Copy + Double-Buffered Splat Shadow Frame
 // ============================================================================
 inline constexpr int kSplatShadowCap = 64;
 
@@ -4139,7 +4305,8 @@ __global__ void splat_pr_gather_shadow_kernel(
     const int32_t* __restrict__ sel_ids,
     int n_rows, int n_kv, int64_t pr_max_pages, bool use_q3,
     uint8_t* __restrict__ stage_k,
-    uint8_t* __restrict__ stage_v)
+    uint8_t* __restrict__ stage_v,
+    bool ri419_ef = false)
 {
     const int slot_i = (int) blockIdx.x;
     const int rh = (int) blockIdx.y;
@@ -4197,9 +4364,17 @@ __global__ void splat_pr_gather_shadow_kernel(
     uint4* dst_v = reinterpret_cast<uint4*>(
         stage_v + ((size_t) rh * (size_t) kSplatPrMaxSelPages + (size_t) slot_i) * page_b);
 
-    for (int i = tid; i < page_u4; i += 256) {
-        dst_k[i] = src_k[i];
-        dst_v[i] = src_v[i];
+    if (ri419_ef && hit_slot < 0) {
+        const uint64_t ef_policy = haro_coda::make_evict_first_policy();
+        for (int i = tid; i < page_u4; i += 256) {
+            dst_k[i] = ri419_ld_global_evict_first_u4(src_k + i, ef_policy);
+            dst_v[i] = ri419_ld_global_evict_first_u4(src_v + i, ef_policy);
+        }
+    } else {
+        for (int i = tid; i < page_u4; i += 256) {
+            dst_k[i] = src_k[i];
+            dst_v[i] = src_v[i];
+        }
     }
 }
 
@@ -4217,7 +4392,8 @@ __global__ void splat_pr_gather_shadow_dedup_kernel(
     int n_rows, int n_kv, int64_t pr_max_pages, bool use_q3,
     uint8_t* __restrict__ stage_k,
     uint8_t* __restrict__ stage_v,
-    int32_t* __restrict__ dup_src)
+    int32_t* __restrict__ dup_src,
+    bool ri419_ef = false)
 {
     const int slot_i = (int) blockIdx.x;
     const int rh = (int) blockIdx.y;
@@ -4293,9 +4469,17 @@ __global__ void splat_pr_gather_shadow_dedup_kernel(
         stage_k + ((size_t) rh * (size_t) kSplatPrMaxSelPages + (size_t) slot_i) * page_b);
     uint4* dst_v = reinterpret_cast<uint4*>(
         stage_v + ((size_t) rh * (size_t) kSplatPrMaxSelPages + (size_t) slot_i) * page_b);
-    for (int i = tid; i < page_u4; i += 256) {
-        dst_k[i] = src_k[i];
-        dst_v[i] = src_v[i];
+    if (ri419_ef && hit_slot < 0) {
+        const uint64_t ef_policy = haro_coda::make_evict_first_policy();
+        for (int i = tid; i < page_u4; i += 256) {
+            dst_k[i] = ri419_ld_global_evict_first_u4(src_k + i, ef_policy);
+            dst_v[i] = ri419_ld_global_evict_first_u4(src_v + i, ef_policy);
+        }
+    } else {
+        for (int i = tid; i < page_u4; i += 256) {
+            dst_k[i] = src_k[i];
+            dst_v[i] = src_v[i];
+        }
     }
 }
 
@@ -4378,7 +4562,7 @@ __global__ void splat_pr_attend_exact_kernel(
         accum_kv(k8, v8, true);
     }
 
-    // 2. Exact FP16 hot_sink + hot_ring (respecting Vortex-D tree_meta!)
+    // 2. Exact FP16 hot_sink + hot_ring (respecting DFlash2 tree_meta!)
     const int32_t pos = step_dev[row * step_stride + kStepPos];
     const int32_t cold_end = d_counts[2];
     const auto span = tile.span(row, pos);
@@ -4534,7 +4718,7 @@ __global__ void splat_pr_attend_split_kernel(
         accum_kv(k8, v8, true);
     }
 
-    // 2. Exact FP16 hot_sink + hot_ring (split across kSplatPrAttSplits splits, respecting Vortex-D tree_meta!)
+    // 2. Exact FP16 hot_sink + hot_ring (split across kSplatPrAttSplits splits, respecting DFlash2 tree_meta!)
     const int32_t pos = step_dev[row * step_stride + kStepPos];
     const int32_t cold_end = d_counts[2];
     const auto span = tile.span(row, pos);
@@ -4645,9 +4829,18 @@ __device__ __forceinline__ void splat_f16_unpack(const SplatF16Lane& r, float ou
     out[6] = __low2float(h3);  out[7] = __high2float(h3);
 }
 
+// key >= sink. For the signed fast path prove start+delta fits.
+// Use the absolute key on longer displacements or near INT32_MAX.
+__device__ __forceinline__ int ri718_slot(int first,int delta,int sink,int cap,int start) {
+    if (cap<=0 || sink<0 || first<sink || delta<0) { asm volatile("trap;"); return 0; }
+    if (delta<cap && start<=INT32_MAX-delta)
+        return haro::continuation::ring_slot(start+delta,delta,cap);
+    const uint64_t key=uint64_t(first)+uint64_t(delta);
+    return int((key-uint64_t(sink))%uint64_t(cap));
+}
 // (A14a'): NS splits (8 =), GT routed tokens in flight a warp (8 =), GHT hot tokens (4 =); GT/GHT
 // change only when the loads are issued: the online update runs token by token in the same order (bit-exact)
-template <int NS, int GT = 8, int GHT = 4>
+template <int NS, int GT = 8, int GHT = 4, bool ColdPairs=false>
 __global__ void splat_pr_attend_split_v2_kernel(
     const float* __restrict__ q_f32,
     const uint16_t* __restrict__ hot_sink_k, const uint16_t* __restrict__ hot_sink_v,
@@ -4784,7 +4977,7 @@ __global__ void splat_pr_attend_split_v2_kernel(
     const int hot_lo = max(sink_len, cold_end);
     const int n_ring = max(0, eff_end - hot_lo + 1);
     const int n_hot_base = sink_lim + n_ring;
-    const int n_hot_tot = n_hot_base + span.extra;
+    const int n_hot_tot = (ColdPairs && row<(n_rows&~1)) ? 0 : n_hot_base + span.extra;
 
     const int h_per = (n_hot_tot + NS - 1) / NS;
     const int h_lo = split * h_per;
@@ -4895,6 +5088,7 @@ __global__ void splat_pr_attend_split_v2_kernel(
 // (HARO_SPLAT_ATTEND_SHADOW=1 compares them live against v2; haro-splat-kv-test --attend-selftest on random pages,
 // Q4 and Q3). The next group's raw words are fetched before the current group is computed (two stage buffers, one
 // barrier a group). All 256 threads stage; only warps < n_head / n_kv (8 on this model) compute.
+template<bool ColdPairs=false>
 __global__ void __launch_bounds__(256) splat_pr_attend_split_v3_kernel(
     const float* __restrict__ q_f32,
     const uint16_t* __restrict__ hot_sink_k, const uint16_t* __restrict__ hot_sink_v,
@@ -5053,7 +5247,7 @@ __global__ void __launch_bounds__(256) splat_pr_attend_split_v3_kernel(
     const int hot_lo = max(sink_len, cold_end);
     const int n_ring = max(0, eff_end - hot_lo + 1);
     const int n_hot_base = sink_lim + n_ring;
-    const int n_hot_tot = n_hot_base + span.extra;
+    const int n_hot_tot = (ColdPairs && row<(n_rows&~1)) ? 0 : n_hot_base + span.extra;
 
     const int h_per = (n_hot_tot + kSplatPrAttSplits - 1) / kSplatPrAttSplits;
     const int h_lo = split * h_per;
@@ -5176,11 +5370,13 @@ __global__ void splat_pr_attend_compare_kernel(const float* __restrict__ a, cons
     if (blockIdx.x == 0 && threadIdx.x == 0) atomicAdd(&g_att_shadow_words, (unsigned long long) n);
 }
 
-// (R77 RI-335): Opt-in branch-free deferred-check ScaleShift (HARO_SCALESHIFT_Q4=1, default OFF).
+// (R77 ): Opt-in branch-free deferred-check ScaleShift (HARO_SCALESHIFT_Q4=1, default OFF).
 // Removes inner-loop fmaxf + 2nd MUFU.EX2 + 21 FMULs/token on Q4_0 / Q3_0 routed cold pages using
 // sticky NaN-safe oor |= !(score_log2 >= -24 && score_log2 <= 48) checked ONCE after the routed loop,
 // with exact in-warp online softmax replay on any OOR needle or sum-bound fail!
 static inline bool haro_scaleshift_q4_on() {
+    const int forced=haro::v095::ri708().ss740;
+    if (forced>=0) return forced!=0;
     static const bool on = [] {
         const char* v = std::getenv("HARO_SCALESHIFT_Q4");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
@@ -5209,7 +5405,7 @@ __device__ __forceinline__ float splat_ss_ex2(float a) {
     return b;
 }
 
-template <int NS, int GT = 8, int GHT = 4>
+template <int NS, int GT = 8, int GHT = 4, bool ColdPairs=false>
 __global__ void __launch_bounds__(256) splat_pr_attend_split_v2_ss_kernel(
     const float* __restrict__ q_f32,
     const uint16_t* __restrict__ hot_sink_k, const uint16_t* __restrict__ hot_sink_v,
@@ -5283,7 +5479,7 @@ __global__ void __launch_bounds__(256) splat_pr_attend_split_v2_ss_kernel(
         update(dot, v8, is_cold);
     };
 
-    // 1. Routed exact Q4_0 / Q3_0 pages staged in VRAM: Branch-Free Deferred-Check RI-335 ScaleShift
+    // 1. Routed exact Q4_0 / Q3_0 pages staged in VRAM: Branch-Free Deferred-Check ScaleShift
     const int n_sel = sel_ids[(size_t) rh * (size_t) (kSplatPrMaxSelPages + 1)];
     const int n_routed_tok = n_sel * 64;
     const int r_per = (n_routed_tok + NS - 1) / NS;
@@ -5386,19 +5582,21 @@ __global__ void __launch_bounds__(256) splat_pr_attend_split_v2_ss_kernel(
     const int hot_lo = max(sink_len, cold_end);
     const int n_ring = max(0, eff_end - hot_lo + 1);
     const int n_hot_base = sink_lim + n_ring;
-    const int n_hot_tot = n_hot_base + span.extra;
+    // The paired producer adds all hot keys later. The singleton owns its full span.
+    // Retain the SS origin, cold replay and empty statistics above.
+    const int n_hot_tot = (ColdPairs && row < (n_rows & ~1)) ? 0 : n_hot_base + span.extra;
 
     const int h_per = (n_hot_tot + NS - 1) / NS;
     const int h_lo = split * h_per;
     const int h_hi = min(n_hot_tot, h_lo + h_per);
+    if (hot_cap<=0 || hot_lo<sink_len) { asm volatile("trap;"); return; }
     const int ring_start = (hot_lo - sink_len) % hot_cap;
     auto hot_ptrs = [&](int hi, const uint16_t*& kp, const uint16_t*& vp) {
         if (hi < sink_lim) {
             const size_t off = ((size_t) hi * (size_t) n_kv + (size_t) h_kv) * 256ull;
             kp = hot_sink_k + off; vp = hot_sink_v + off;
         } else if (hi < n_hot_base) {
-            const int offset = ring_start + (hi - sink_lim);
-            const int slot = offset < hot_cap ? offset : (offset - hot_cap);
+            const int slot = ri718_slot(hot_lo,hi-sink_lim,sink_len,hot_cap,ring_start);
             const size_t off = ((size_t) slot * (size_t) n_kv + (size_t) h_kv) * 256ull;
             kp = hot_ring_k + off; vp = hot_ring_v + off;
         } else {
@@ -5481,29 +5679,29 @@ __global__ void __launch_bounds__(256) splat_pr_attend_split_v2_ss_kernel(
 }
 
 // (A14a'): v2 at NS splits with the tokens-in-flight count chosen at run time (8 ='s kernel, 16: bit-exact too)
-template <int NS>
+template <int NS, bool ColdPairs=false>
 static void splat_pr_attend_v2_launch(int inflight, dim3 grid, cudaStream_t cs, const float* q, const uint16_t* snk,
                                       const uint16_t* snv, const uint16_t* rk, const uint16_t* rv, const uint8_t* sk,
                                       const uint8_t* sv, const int32_t* sel, const int32_t* cnt, const int32_t* step,
                                       int step_stride, haro::tree::SplatTile tm, int nb, int n_head, int n_kv, int sink_len,
-                                      int hot_cap, bool q3, bool cold_nope, float* out) {
-    if (haro_scaleshift_q4_on()) {
+                                      int hot_cap, bool q3, bool cold_nope, float* out, bool use_ss=haro_scaleshift_q4_on()) {
+    if (use_ss) {
         static bool logged = false;
         if (!logged) {
             logged = true;
-            std::fprintf(stderr, "haro splat-kv: HARO_SCALESHIFT_Q4=1 active (RI-335 branch-free deferred-check ScaleShift, NS=%d)\n", NS);
+            std::fprintf(stderr, "haro splat-kv: ScaleShift Q4 active (branch-free deferred-check ScaleShift, NS=%d)\n", NS);
         }
-        splat_pr_attend_split_v2_ss_kernel<NS, 4, 4><<<grid, 256u, 0, cs>>>(q, snk, snv, rk, rv, sk, sv, sel, cnt, step,
+        splat_pr_attend_split_v2_ss_kernel<NS, 4, 4, ColdPairs><<<grid, 256u, 0, cs>>>(q, snk, snv, rk, rv, sk, sv, sel, cnt, step,
                                                                             step_stride, tm, nb, n_head, n_kv, sink_len,
                                                                             hot_cap, q3, cold_nope, out);
         return;
     }
     if (inflight == 16)
-        splat_pr_attend_split_v2_kernel<NS, 16, 8><<<grid, 256u, 0, cs>>>(q, snk, snv, rk, rv, sk, sv, sel, cnt, step,
+        splat_pr_attend_split_v2_kernel<NS, 16, 8, ColdPairs><<<grid, 256u, 0, cs>>>(q, snk, snv, rk, rv, sk, sv, sel, cnt, step,
                                                                           step_stride, tm, nb, n_head, n_kv, sink_len,
                                                                           hot_cap, q3, cold_nope, out);
     else
-        splat_pr_attend_split_v2_kernel<NS, 8, 4><<<grid, 256u, 0, cs>>>(q, snk, snv, rk, rv, sk, sv, sel, cnt, step,
+        splat_pr_attend_split_v2_kernel<NS, 8, 4, ColdPairs><<<grid, 256u, 0, cs>>>(q, snk, snv, rk, rv, sk, sv, sel, cnt, step,
                                                                          step_stride, tm, nb, n_head, n_kv, sink_len,
                                                                          hot_cap, q3, cold_nope, out);
 }
@@ -6405,6 +6603,191 @@ __global__ void __launch_bounds__(128, 4) splat_pr_prefill_interior_v4_kernel(
     }
 }
 
+// Exactly two real adjacent rows, no tail padding. Each warp owns
+// four heads of one query. Only immutable half vectors cross warp boundaries.
+__global__ void __launch_bounds__(128, 4) splat_pr_prefill_interior_pair_kernel(
+    const float* __restrict__ q_f32,
+    const uint16_t* __restrict__ hot_sink_k, const uint16_t* __restrict__ hot_sink_v,
+    const uint16_t* __restrict__ hot_ring_k, const uint16_t* __restrict__ hot_ring_v,
+    const uint8_t* __restrict__ stage_k, const uint8_t* __restrict__ stage_v,
+    const int32_t* __restrict__ sel_ids,
+    const int32_t* __restrict__ d_counts,
+    int64_t p0, int64_t T,
+    int n_head, int n_kv,
+    int sink_len, int hot_cap, bool use_q3, bool cold_nope,
+    float* __restrict__ out_f32)
+{
+    __shared__ __align__(16) uint16_t slab[2][16][256];
+    constexpr int HPW=4, gqa=8; // HW_INVARIANT: Qwen 16:2, head width 256
+    const int tid=threadIdx.x, lane=tid&31, warp=tid>>5;
+    const int h_kv=blockIdx.y, g0=(warp&1)*HPW;
+    const int first=int(blockIdx.x)*2;
+    const int t=first+(warp>>1);
+    (void)T; (void)n_kv; // dispatch checks the entire interval before narrowing
+    const int blk = lane >> 2;
+    const int sub = lane & 3;
+    const int d0 = (blk << 5) + (sub << 2);
+    const int d1 = d0 + 16;
+    const float inv_sqrt_d = 1.0f / 16.0f;
+    const float cold_inv_sqrt = cold_nope ? (inv_sqrt_d * 1.41421356f) : inv_sqrt_d;
+    const bool nope_lane = cold_nope && blk < 4;   // v1's cold_q_mask is 0 on this lane
+
+    float q_reg[HPW][8], acc[HPW][8], m_state[HPW], l_state[HPW];
+    #pragma unroll
+    for (int h = 0; h < HPW; ++h) {
+        const int g = (g0 + h < gqa) ? (g0 + h) : g0;
+        const float* q_ptr = q_f32 + ((size_t) t * (size_t) n_head + (size_t) (h_kv * gqa + g)) * 256ull;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            q_reg[h][i] = q_ptr[d0 + i];
+            q_reg[h][i + 4] = q_ptr[d1 + i];
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[h][i] = 0.0f;
+        m_state[h] = -1e30f;
+        l_state[h] = 0.0f;
+    }
+
+    // one token for the warp's HPW heads: per head, v1's accum_kv
+    auto accum_kv = [&](const float k8[8], const float v8[8], const bool is_cold) {
+        float dot[HPW];
+        #pragma unroll
+        for (int h = 0; h < HPW; ++h) {
+            float d = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) d = fmaf(q_reg[h][i], k8[i], d);
+            // Check before a masked-out cold dot can become a valid-looking zero.
+            if (is_cold && nope_lane && (__float_as_uint(d)&0x7f800000u)==0x7f800000u) asm volatile("trap;");
+            dot[h] = (is_cold && nope_lane) ? 0.0f : d;
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            #pragma unroll
+            for (int h = 0; h < HPW; ++h) dot[h] += __shfl_xor_sync(0xffffffffu, dot[h], off);
+        }
+        #pragma unroll
+        for (int h = 0; h < HPW; ++h) {
+            const float lg = dot[h] * (is_cold ? cold_inv_sqrt : inv_sqrt_d);
+            const float m_new = fmaxf(m_state[h], lg);
+            const float alpha = __expf(m_state[h] - m_new);
+            const float beta = __expf(lg - m_new);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[h][i] = fmaf(acc[h][i], alpha, beta * v8[i]);
+            l_state[h] = fmaf(l_state[h], alpha, beta);
+            m_state[h] = m_new;
+        }
+    };
+
+    const int p=int(p0)+first;
+    const int frontier=d_counts[2];
+    auto consume_half = [&](const uint16_t* pk, const uint16_t* pv) {
+        float k8[8], v8[8];
+        haro_pf_cvt_fp16_8(*reinterpret_cast<const uint2*>(pk+d0),
+                           *reinterpret_cast<const uint2*>(pk+d1), k8);
+        haro_pf_cvt_fp16_8(*reinterpret_cast<const uint2*>(pv+d0),
+                           *reinterpret_cast<const uint2*>(pv+d1), v8);
+        accum_kv(k8,v8,false);
+    };
+    auto region = [&](bool sink) {
+        // Both endpoints depend only on the CTA, never on the warp's query.
+        const int lo0=sink ? 0 : max(max(frontier,sink_len),p-2048);
+        const int lo1=sink ? 0 : max(max(frontier,sink_len),p+1-2048);
+        const int hi0=sink ? min(sink_len,p+1) : p+1;
+        const int hi1=sink ? min(sink_len,p+2) : p+2;
+        const uint16_t* k=sink ? hot_sink_k : hot_ring_k;
+        const uint16_t* v=sink ? hot_sink_v : hot_ring_v;
+        auto edge = [&](int pos) {
+            int slot=sink ? pos : (pos-sink_len)%hot_cap;
+            const size_t off=(size_t(slot)*2+h_kv)*256;
+            consume_half(k+off,v+off);
+        };
+        if (lo1>=hi0) {
+            const int begin=warp<2 ? lo0 : lo1;
+            const int end=warp<2 ? hi0 : hi1;
+            for (int pos=begin;pos<end;++pos) edge(pos);
+        } else {
+            if (warp<2 && lo0<lo1) edge(lo0);
+            int slot=sink ? lo1 : (lo1-sink_len)%hot_cap;
+            for (int remaining=hi0-lo1;remaining>0;remaining-=16) {
+                const int live=min(16,remaining);
+                // Synchronous aligned stripes. A slab may straddle the ring seam.
+                #pragma unroll 1
+                for (int round=0;round<8;++round) {
+                    const int u=128*round+tid, plane=u>>9;
+                    const int row=(u&511)>>5, d=8*lane;
+                    if (row<live) {
+                        int ix=(!sink && row>=hot_cap-slot) ? row-(hot_cap-slot) : slot+row;
+                        const uint16_t* src=(plane ? v : k)+(size_t(ix)*2+h_kv)*256+d;
+                        *reinterpret_cast<uint4*>(&slab[plane][row][d])=
+                            *reinterpret_cast<const uint4*>(src);
+                    }
+                }
+                __syncthreads();
+                #pragma unroll 1
+                for (int row=0;row<live;++row) consume_half(slab[0][row],slab[1][row]);
+                __syncthreads();
+                if (remaining>16) slot=(!sink && 16>=hot_cap-slot) ? 16-(hot_cap-slot) : slot+16;
+            }
+            if (warp>=2 && hi0<hi1) edge(hi0);
+        }
+    };
+    region(true);
+    if (stage_k != nullptr && stage_v != nullptr && sel_ids != nullptr) {   // the staged spill pages (cold)
+        const int n_sp_tok = sel_ids[(size_t) h_kv * (size_t) (kSplatPrMaxSelPages + 1)] * 64;
+        const size_t page_b = use_q3 ? 7168ull : 9216ull;
+        const size_t vec_b = use_q3 ? 112ull : 144ull;
+        const uint8_t* sk = stage_k + (size_t) h_kv * (size_t) kSplatPrMaxSelPages * page_b;
+        const uint8_t* sv = stage_v + (size_t) h_kv * (size_t) kSplatPrMaxSelPages * page_b;
+        if (use_q3) {
+            for (int st_i = 0; st_i < n_sp_tok; ++st_i) {
+                float k8[8], v8[8];
+                load_splat_q3_8(sk + (size_t) st_i * vec_b, blk, sub, k8);
+                load_splat_q3_8(sv + (size_t) st_i * vec_b, blk, sub, v8);
+                accum_kv(k8, v8, true);
+            }
+        } else if (n_sp_tok > 0) {
+            const size_t ob = (size_t) blk * (size_t) kSplatQ4BlockBytes;
+            const size_t ow = ob + 2u + ((size_t) sub << 2);
+            const uint8_t* pk = sk;
+            const uint8_t* pv = sv;
+            uint16_t kd = *reinterpret_cast<const uint16_t*>(pk + ob);
+            uint16_t kw0 = *reinterpret_cast<const uint16_t*>(pk + ow), kw1 = *reinterpret_cast<const uint16_t*>(pk + ow + 2);
+            uint16_t vd = *reinterpret_cast<const uint16_t*>(pv + ob);
+            uint16_t vw0 = *reinterpret_cast<const uint16_t*>(pv + ow), vw1 = *reinterpret_cast<const uint16_t*>(pv + ow + 2);
+            for (int st_i = 0; st_i < n_sp_tok; ++st_i) {
+                float k8[8], v8[8];
+                haro_pf_cvt_q4_8(kd, kw0, kw1, k8);
+                haro_pf_cvt_q4_8(vd, vw0, vw1, v8);
+                if (st_i + 1 < n_sp_tok) {
+                    pk += vec_b; pv += vec_b;
+                    kd = *reinterpret_cast<const uint16_t*>(pk + ob);
+                    kw0 = *reinterpret_cast<const uint16_t*>(pk + ow); kw1 = *reinterpret_cast<const uint16_t*>(pk + ow + 2);
+                    vd = *reinterpret_cast<const uint16_t*>(pv + ob);
+                    vw0 = *reinterpret_cast<const uint16_t*>(pv + ow); vw1 = *reinterpret_cast<const uint16_t*>(pv + ow + 2);
+                }
+                accum_kv(k8, v8, true);
+            }
+        }
+    }
+    region(false);
+    #pragma unroll
+    for (int h = 0; h < HPW; ++h) {
+        if (g0 + h < gqa) {
+            if (!(l_state[h]>0.0f) || (__float_as_uint(l_state[h])&0x7f800000u)==0x7f800000u) asm volatile("trap;");
+            #pragma unroll
+            for (int i=0;i<8;++i)
+                if ((__float_as_uint(acc[h][i])&0x7f800000u)==0x7f800000u) asm volatile("trap;");
+            const float inv_l = (l_state[h] > 0.0f) ? (1.0f / l_state[h]) : 0.0f;
+            float* o_ptr = out_f32 + ((size_t) t * (size_t) n_head + (size_t) (h_kv * gqa + g0 + h)) * 256ull;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                o_ptr[d0 + i] = acc[h][i] * inv_l;
+                o_ptr[d1 + i] = acc[h][i + 4] * inv_l;
+            }
+        }
+    }
+}
+
 // (v5a, self-test variant 7; the switch's v5 is the transposed kernel below): v4 with one warp a (query, KV
 // head) instead of two. v4 gave a warp HPW = 4 of the 8 GQA heads, so every
 // token's K and V words were still fetched and converted twice per query; here one warp carries all HPW = 8 heads (eight
@@ -6882,13 +7265,1343 @@ static int haro_splat_pf_interior_version() {
     return ver;
 }
 
+struct Ri716Limits {
+    int dev=-1, blocks=0, x=0, y=0;
+    bool usable=false;
+};
+static const Ri716Limits& ri716_limits() {
+    static thread_local Ri716Limits cached;
+    int dev=-1;
+    if (cudaGetDevice(&dev)!=cudaSuccess) throw std::runtime_error("RI716 device");
+    if (cached.dev!=dev) {
+        cudaFuncAttributes a{};
+        cudaDeviceProp p{};
+        int blocks=0;
+        if (cudaGetDeviceProperties(&p,dev)!=cudaSuccess ||
+            cudaFuncGetAttributes(&a,splat_pr_prefill_interior_pair_kernel)!=cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,
+                splat_pr_prefill_interior_pair_kernel,128,0)!=cudaSuccess)
+            throw std::runtime_error("RI716 resource query");
+        const bool ok=p.warpSize==32 && p.maxThreadsPerBlock>=128 && a.maxThreadsPerBlock>=128 &&
+            a.sharedSizeBytes==16384 && p.sharedMemPerBlock>=16384 &&
+            a.localSizeBytes==0 && a.numRegs>0 && a.numRegs<=128 && blocks>=4;
+        cached={dev,blocks,p.maxGridSize[0],p.maxGridSize[1],ok};
+        std::fprintf(stderr,"RI716_RESOURCES dev=%d sm=%d%d sms=%d regs=%d shared=%zu local=%zu "
+            "blocks=%d usable=%d\n",dev,p.major,p.minor,p.multiProcessorCount,a.numRegs,
+            size_t(a.sharedSizeBytes),size_t(a.localSizeBytes),blocks,int(ok));
+    }
+    return cached;
+}
+static bool ri716_span(const void* ptr,uint64_t count,size_t pitch) {
+    return ptr && pitch && count<=(UINTPTR_MAX-reinterpret_cast<uintptr_t>(ptr))/pitch;
+}
+// Native CUDA only. HW_INVARIANT: PTX m16n8k16, two 8-head GQA
+// groups of dimension 256. One CTA consumes one group's two adjacent rows.
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+struct alignas(16) R723Tile {
+    uint32_t q[16][132];          // pairs of binary16, 264 halves per row
+    uint32_t panel[4][1056];     // warp-private: K[8][264] or V[16][72]
+    float score[16][32];
+    uint32_t prob[16][20];
+    float hi[16], den[16], alpha[16];
+};
+static_assert(alignof(R723Tile)==16 && sizeof(R723Tile)==28864 &&
+    offsetof(R723Tile,panel)==8448 && offsetof(R723Tile,score)==25344 &&
+    offsetof(R723Tile,prob)==27392 && offsetof(R723Tile,hi)==28672 &&
+    offsetof(R723Tile,den)==28736 && offsetof(R723Tile,alpha)==28800);
+static_assert(kSplatPrMaxSelPages==128 && kSplatPrPfSpillMaxPages<=kSplatPrMaxSelPages);
+
+__device__ __forceinline__ void r723_mma(float4& d, unsigned a, unsigned b,
+        unsigned c, unsigned e, unsigned x, unsigned y) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                 : "+f"(d.x),"+f"(d.y),"+f"(d.z),"+f"(d.w)
+                 : "r"(a),"r"(b),"r"(c),"r"(e),"r"(x),"r"(y));
+#elif defined(__CUDA_ARCH__)
+    asm volatile("trap;");
+#endif
+}
+
+__device__ __forceinline__ uint32_t r723_pair(float a,float b) {
+    return __half_as_ushort(__float2half_rn(a)) |
+           (uint32_t(__half_as_ushort(__float2half_rn(b)))<<16);
+}
+__device__ __forceinline__ float r723_range(float x, unsigned& bad) {
+    if ((__float_as_uint(x)&0x7fffffffu)>0x477fe000u) { bad|=2u; return 0.f; }
+    return x;
+}
+__device__ __forceinline__ uint32_t r723_half_bad(uint32_t x) {
+    return ((x&0x7c007c00u)+0x04000400u)&0x80008000u;
+}
+__device__ __forceinline__ uint4 r723_vec(const uint16_t* ptr,unsigned& bad) {
+    const uint4 a=*reinterpret_cast<const uint4*>(ptr);
+    if (r723_half_bad(a.x)|r723_half_bad(a.y)|r723_half_bad(a.z)|r723_half_bad(a.w)) {
+        bad|=4u; return make_uint4(0,0,0,0);
+    }
+    return a;
+}
+__device__ __forceinline__ int r723_bank(int r,int n) {
+    return n ^ (8*(r&3)+((r>>2)&1));
+}
+__device__ __forceinline__ uint32_t r723_v(const uint32_t* v,int i,int j) {
+    // Each register contains a single output column at two adjacent keys.
+    const unsigned shift=(j&1)*16;
+    return ((v[i*36+j/2]>>shift)&65535u) | ((v[(i+1)*36+j/2]>>shift)<<16);
+}
+template<bool RN>
+__device__ __forceinline__ uint32_t r734_pack(float x,float y) {
+    if constexpr (RN) {
+        const __half2_raw h=__floats2half2_rn(x,y);
+        return unsigned(h.x) | (unsigned(h.y)<<16);
+    }
+    return r723_pair(x,y);
+}
+template<bool Q3,bool RN=false>
+__device__ __forceinline__ void r723_decode(const uint8_t* bytes,int block,
+                                            uint32_t* dst,unsigned& bad) {
+    // Address only the physical 14 or 18 bytes. No unaligned word load.
+    const uint16_t* v=reinterpret_cast<const uint16_t*>(bytes)+block*(Q3?7:9);
+    const float d=__half2float(__ushort_as_half(v[0]));
+    if constexpr (Q3) {
+        const unsigned a=v[1]|(unsigned(v[2])<<16), b=v[3]|(unsigned(v[4])<<16),
+                       c=v[5]|(unsigned(v[6])<<16);
+        #pragma unroll 4
+        for (int i=0;i<32;i+=2) {
+            const unsigned x=((a>>i)&1u)|(((b>>i)&1u)<<1)|(((c>>i)&1u)<<2);
+            const unsigned y=((a>>(i+1))&1u)|(((b>>(i+1))&1u)<<1)|(((c>>(i+1))&1u)<<2);
+            const float lo=r723_range((float(x)-3.5f)*d,bad);
+            const float hi=r723_range((float(y)-3.5f)*d,bad);
+            dst[i/2]=r734_pack<RN>(lo,hi);
+        }
+    } else {
+        #pragma unroll 2
+        for (int i=0;i<8;++i) {
+            const int x=v[i+1];
+            const float a=r723_range(float((x&15)-8)*d,bad);
+            const float b=r723_range(float(((x>>8)&15)-8)*d,bad);
+            const float c=r723_range(float(((x>>4)&15)-8)*d,bad);
+            const float e=r723_range(float((x>>12)-8)*d,bad);
+            dst[i]=r734_pack<RN>(a,b); dst[8+i]=r734_pack<RN>(c,e);
+        }
+    }
+}
+
+__device__ __forceinline__ int r723_slot(int start,int i,int cap) {
+    // The checked union fits one revolution. Avoid signed overflow.
+    return i>=cap-start ? i-(cap-start) : start+i;
+}
+template<bool Q3>
+__global__ void __launch_bounds__(128,4) ri723_flash_splat(
+        const float* __restrict__ q,const uint16_t* sk,const uint16_t* sv,
+        const uint16_t* rk,const uint16_t* rv,const uint8_t* ck,const uint8_t* cv,
+        const int32_t* ids,const int32_t* counts,int p0,int sink,int cap,
+        int sealed,int budget,bool nope,float* __restrict__ out,
+        unsigned* fault) {
+    __shared__ R723Tile s;
+    const int tid=int(threadIdx.x), w=tid>>5, lane=tid&31, g=lane>>2, v=lane&3;
+    const int first=int(blockIdx.x)*2, h=int(blockIdx.y), p=p0+first;
+    const int32_t* const sel=ids ? ids+h*(kSplatPrMaxSelPages+1) : nullptr;
+    const int count=sel ? sel[0] : 0;
+    const int pages=counts[0];
+    const bool valid=pages>=0 && int64_t(pages)*64+sink==sealed && counts[2]==sealed &&
+                     count>=0 && count<=budget && count<=kSplatPrPfSpillMaxPages;
+    unsigned bad=valid?0u:1u;
+    const int cold=valid ? count*64 : 0;
+    #pragma unroll
+    for (int i=tid;i<16*64;i+=128) {
+        const int r=i>>6, j=i&63;
+        const size_t ix=(size_t(first+(r>>3))*16+8*h+(r&7))*64+j;
+        const float4 a=reinterpret_cast<const float4*>(q)[ix];
+        const float x=r723_range(a.x,bad), y=r723_range(a.y,bad);
+        const float z=r723_range(a.z,bad), t=r723_range(a.w,bad);
+        s.q[r][2*j]=r723_pair(x,y); s.q[r][2*j+1]=r723_pair(z,t);
+    }
+    if (tid<16) { s.hi[tid]=-CUDART_INF_F; s.den[tid]=0.f; }
+    float4 o[8];                  // 32 FP32 outputs per thread
+    #pragma unroll
+    for (int j=0;j<8;++j) o[j]=make_float4(0,0,0,0);
+    __syncthreads();
+
+    const int lo=max(sealed,p-2048);
+    const int slot0=lo>=sink ? (lo-sink)%cap : 0;
+    const int sinks=min(sink,p+2), hot=max(0,p+2-lo);
+    constexpr int vb=Q3 ? 112 : 144;
+    const size_t base=size_t(h)*kSplatPrMaxSelPages*64u*vb;
+    uint32_t* const buf=s.panel[w];
+    // Separate N32 walks. Uniform CTA trip counts, even on a fault.
+    #pragma unroll 1
+    for (int region=0;region<3;++region) {
+        const bool spill=region==1, ring=region==2;
+        const int len=spill ? cold : (ring ? hot : sinks);
+        #pragma unroll 1
+        for (int tile=0;tile<len;tile+=min(32,len-tile)) {
+            int key=ring ? lo+tile : tile;
+            bool extent=true;
+            if (spill) {
+                const int ordinal=tile>>6;
+                const int id=sel[ordinal+1];
+                extent=id>=0 && id<pages && (!ordinal || sel[ordinal]<id) &&
+                       int64_t(sink)+(int64_t(id)+1)*64<=p0;
+                if (extent) key=sink+id*64+(tile&63);
+                else bad|=1u;
+            }
+            const int live=extent ? min(32,len-tile) : 0;
+            if (spill && extent) {
+                #pragma unroll
+                for (int i=lane;i<64;i+=32) {
+                    const int j=w*8+(i>>3);
+                    r723_decode<Q3>(ck+base+size_t(tile+j)*vb,i&7,buf+(i>>3)*132+(i&7)*16,bad);
+                }
+            } else {
+                #pragma unroll 2
+                for (int i=0;i<8;++i) {
+                    const int j=8*w+i;
+                    uint4 x=make_uint4(0,0,0,0);
+                    if (j<live) {
+                        const int at=ring ? r723_slot(slot0,tile+j,cap) : tile+j;
+                        x=r723_vec((ring?rk:sk)+(size_t(at)*2+h)*256+lane*8,bad);
+                    }
+                    *reinterpret_cast<uint4*>(buf+132*i+4*lane)=x;
+                }
+            }
+            __syncwarp();
+            float4 dot=make_float4(0,0,0,0);
+            #pragma unroll 1
+            for (int u=0;u<128;u+=8) {
+                const int j=u+v;
+                const bool masked=spill && nope && u<64;
+                const unsigned x=masked ? 0u : buf[g*132+j];
+                const unsigned y=masked ? 0u : buf[g*132+j+4];
+                r723_mma(dot,s.q[g][j],s.q[g+8][j],s.q[g][j+4],s.q[g+8][j+4],x,y);
+            }
+            const float scale=(spill && nope ? 1.41421356f : 1.f)*0.0625f;
+            #pragma unroll
+            for (int a=0;a<2;++a) {
+                #pragma unroll
+                for (int b=0;b<2;++b) {
+                    const int r=g+8*a, n=8*w+2*v+b;
+                    // Compare against the available span before forming an absolute key.
+                    const bool keep=n<live && n<=p+a-key && (ring ? n>=max(sealed,p+a-2048)-key :
+                                    (spill ? key>=sink && n<sealed-key : n<sink-key));
+                    const float z=(a ? (b?dot.w:dot.z) : (b?dot.y:dot.x))*scale;
+                    if (!isfinite(z)) bad|=8u;
+                    s.score[r][r723_bank(r,n)]=keep && isfinite(z) ? z : -CUDART_INF_F;
+                }
+            }
+            __syncthreads();  // 1. Also retires the preceding PV's P and alpha reads.
+            #pragma unroll 1
+            for (int r=w;r<16;r+=4) {
+                const float z=s.score[r][r723_bank(r,lane)];
+                float mx=z;
+                #pragma unroll
+                for (int b=16;b;b>>=1) mx=fmaxf(mx,__shfl_xor_sync(0xffffffffu,mx,b));
+                const bool any=mx!=-CUDART_INF_F;
+                const float old=__shfl_sync(0xffffffffu,lane==0?s.hi[r]:0.f,0);
+                const float now=fmaxf(old,mx);
+                const float alpha=!any ? 1.f : (old==-CUDART_INF_F ? 0.f : expf(old-now));
+                float b=z==-CUDART_INF_F ? 0.f : expf(z-now);
+                float sum=b;
+                #pragma unroll
+                for (int i=16;i;i>>=1) sum+=__shfl_xor_sync(0xffffffffu,sum,i);
+                const float other=__shfl_xor_sync(0xffffffffu,b,1);
+                if (!(lane&1)) s.prob[r][lane>>1]=r723_pair(b*16384.f,other*16384.f);
+                if (!lane) {
+                    s.den[r]=fmaf(s.den[r],alpha,sum);
+                    s.hi[r]=now; s.alpha[r]=alpha;
+                }
+            }
+            __syncthreads();  // 2. Ready to consume unrounded denominator / rounded P.
+            const float a0=s.alpha[g],a1=s.alpha[g+8];
+            #pragma unroll
+            for (int j=0;j<8;++j) {
+                o[j].x*=a0; o[j].y*=a0; o[j].z*=a1; o[j].w*=a1;
+            }
+            #pragma unroll 1
+            for (int x=0;x<2;++x) {
+                __syncwarp();
+                if (spill && extent) {
+                    const int j=16*x+(lane>>1);
+                    r723_decode<Q3>(cv+base+size_t(tile+j)*vb,2*w+(lane&1),
+                                    buf+(lane>>1)*36+(lane&1)*16,bad);
+                } else {
+                    #pragma unroll
+                    for (int i=0;i<4;++i) {
+                        const int row=(lane>>3)+4*i, j=16*x+row;
+                        uint4 value=make_uint4(0,0,0,0);
+                        if (j<live) {
+                            const int at=ring ? r723_slot(slot0,tile+j,cap) : tile+j;
+                            value=r723_vec((ring?rv:sv)+(size_t(at)*2+h)*256+64*w+8*(lane&7),bad);
+                        }
+                        *reinterpret_cast<uint4*>(buf+36*row+4*(lane&7))=value;
+                    }
+                }
+                __syncwarp();
+                const int i=8*x+v;
+                const unsigned a=s.prob[g][i], b=s.prob[g+8][i],
+                               c=s.prob[g][i+4], e=s.prob[g+8][i+4];
+                #pragma unroll
+                for (int j=0;j<8;++j) {
+                    const int col=8*j+g;
+                    r723_mma(o[j],a,b,c,e,r723_v(buf,2*v,col),r723_v(buf,2*v+8,col));
+                }
+            }
+            __syncwarp();
+        }
+    }
+    #pragma unroll
+    for (int a=0;a<2;++a) {
+        const float l=s.den[g+8*a];
+        const bool finite=l>0.f && isfinite(l);
+        if (!finite) bad|=16u;
+        #pragma unroll
+        for (int j=0;j<8;++j) {
+            const size_t d=(size_t(first+a)*16+8*h+g)*256+64*w+8*j+2*v;
+            const float x=finite ? __fdiv_rn((a?o[j].z:o[j].x)*(1.f/16384.f),l) : 0.f;
+            const float y=finite ? __fdiv_rn((a?o[j].w:o[j].y)*(1.f/16384.f),l) : 0.f;
+            if (!isfinite(x) || !isfinite(y)) bad|=16u;
+            *reinterpret_cast<float2*>(out+d)=make_float2(isfinite(x)?x:0.f,isfinite(y)?y:0.f);
+        }
+    }
+    if (bad) atomicOr(fault,bad);   // device only, sticky until the request fence
+}
+struct R723Limit { int device=-1,grid=0,arch=0; bool ok=false; };
+template<bool Q3> static const R723Limit& r723_limit() {
+    static thread_local R723Limit last;
+    int dev=-1;
+    if (cudaGetDevice(&dev)!=cudaSuccess) throw std::runtime_error("RI723 device");
+    if (last.device==dev) return last;
+    cudaDeviceProp hw{};
+    if (cudaGetDeviceProperties(&hw,dev)!=cudaSuccess) throw std::runtime_error("RI723 device properties");
+    const int sm=10*hw.major+hw.minor;
+    cudaFuncAttributes a{};
+    int blocks=0;
+    // Only the two requested validation targets. Check the loaded image as
+    // well as the device: an older fatbin fallback cannot execute this PTX.
+    if ((sm==86 || sm==89) && (cudaFuncGetAttributes(&a,ri723_flash_splat<Q3>)!=cudaSuccess ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,ri723_flash_splat<Q3>,128,0)!=cudaSuccess))
+        throw std::runtime_error("RI723 image or occupancy");
+    last={dev,hw.maxGridSize[0],sm,(sm==86 || sm==89) && hw.warpSize==32 &&
+        hw.maxThreadsPerBlock>=128 && hw.maxGridSize[1]>=2 && a.maxThreadsPerBlock>=128 &&
+        a.binaryVersion>=80 && a.numRegs>0 && a.numRegs<=128 &&
+        a.localSizeBytes==0 && a.sharedSizeBytes==sizeof(R723Tile) &&
+        hw.sharedMemPerBlock>=sizeof(R723Tile) && blocks>=3};
+    std::fprintf(stderr,"RI723_RESOURCE regs=%d smem=%zu local=%zu blocks_per_sm=%d sm=%d decoder=Q%d usable=%d image=%d\n",
+        a.numRegs,size_t(a.sharedSizeBytes),size_t(a.localSizeBytes),blocks,sm,Q3?3:4,int(last.ok),a.binaryVersion);
+    return last;
+}
+
+// Only K and V alias, and only across retired generations.
+struct alignas(16) R734Rows {
+    uint32_t q[16][132];
+    float score[16][32];
+    uint32_t prob[16][20];
+    float hi[16],den[16],alpha[16];
+};
+struct alignas(16) R734Quad { R734Rows rows[2]; uint32_t panel[34][132]; };
+struct alignas(16) R734Pipe { R734Rows rows; uint32_t panel[4][1152]; };
+static_assert(sizeof(R734Rows)==11968 && sizeof(R734Quad)==41888 && sizeof(R734Pipe)==30400);
+
+__device__ __forceinline__ uint32_t r734_v(const uint32_t (*v)[132],int i,int j) {
+    const int sh=(j&1)*16;
+    return ((v[i][j/2]>>sh)&65535u)|((v[i+1][j/2]>>sh)<<16);
+}
+
+// Each of the eight warps owns the same parts of the union for K and V.
+// Words outside the union are zero, including masked lanes of the shorter group.
+template<bool Q3,bool RN>
+__device__ __forceinline__ void r734_union(uint32_t panel[][132],const uint16_t* hot,
+        const uint8_t* stage,size_t base,int slot0,int cap,int tile,int h,int width,
+        bool ring,bool spill,unsigned& bad) {
+    const int t=int(threadIdx.x);
+    if (spill && width) {
+        // Every live spill ordinal contains 32 whole keys. The halo is zero.
+        r723_decode<Q3,RN>(stage+base+size_t(tile+(t>>3))*(Q3?112:144),t&7,
+                           panel[t>>3]+16*(t&7),bad);
+    } else {
+        #pragma unroll 1
+        for (int j=t>>5;j<34;j+=8) {
+            uint4 a=make_uint4(0,0,0,0);
+            if (j<width) {
+                const int at=ring ? r723_slot(slot0,tile+j,cap) : tile+j;
+                a=r723_vec(hot+(size_t(at)*2+h)*256+8*(t&31),bad);
+            }
+            *reinterpret_cast<uint4*>(panel[j]+4*(t&31))=a;
+        }
+    }
+}
+
+template<bool Q3,bool RN>
+__global__ void __launch_bounds__(256,2) ri734_quad(
+        const float* __restrict__ q,const uint16_t* sk,const uint16_t* sv,
+        const uint16_t* rk,const uint16_t* rv,const uint8_t* ck,const uint8_t* cv,
+        const int32_t* ids,const int32_t* counts,int p0,int sink,int cap,
+        int sealed,int budget,bool nope,float* __restrict__ out,
+        unsigned* fault) {
+    __shared__ R734Quad sm;
+    const int group=int(threadIdx.x)>>7;
+    R734Rows& s=sm.rows[group];
+    const int tid=int(threadIdx.x)&127, w=tid>>5, lane=tid&31, g=lane>>2, v=lane&3;
+    const int first=int(blockIdx.x)*4+group*2, h=int(blockIdx.y), p=p0+first;
+    const int32_t* const sel=ids ? ids+h*(kSplatPrMaxSelPages+1) : nullptr;
+    const int count=sel ? sel[0] : 0;
+    const int pages=counts[0];
+    const bool valid=pages>=0 && int64_t(pages)*64+sink==sealed && counts[2]==sealed &&
+                     count>=0 && count<=budget && count<=kSplatPrPfSpillMaxPages;
+    unsigned bad=valid?0u:1u;
+    const int cold=valid ? count*64 : 0;
+    #pragma unroll
+    for (int i=tid;i<16*64;i+=128) {
+        const int r=i>>6, j=i&63;
+        const size_t ix=(size_t(first+(r>>3))*16+8*h+(r&7))*64+j;
+        const float4 a=reinterpret_cast<const float4*>(q)[ix];
+        const float x=r723_range(a.x,bad), y=r723_range(a.y,bad);
+        const float z=r723_range(a.z,bad), t=r723_range(a.w,bad);
+        s.q[r][2*j]=r734_pack<RN>(x,y); s.q[r][2*j+1]=r734_pack<RN>(z,t);
+    }
+    if (tid<16) { s.hi[tid]=-CUDART_INF_F; s.den[tid]=0.f; }
+    float4 o[8];                  // 32 FP32 outputs per thread
+    #pragma unroll
+    for (int j=0;j<8;++j) o[j]=make_float4(0,0,0,0);
+    __syncthreads();
+
+
+    const int pair0=p-group*2;
+    const int low=max(sealed,pair0-2048);
+    const int upper=max(sealed,pair0+2-2048);
+    const int slot0=(low-sink)%cap;
+    const size_t base=size_t(h)*kSplatPrMaxSelPages*64u*(Q3?112:144);
+    #pragma unroll 1
+    for (int region=0;region<3;++region) {
+        const bool spill=region==1,ring=region==2;
+        const int delta=ring ? upper-low : 0;
+        const int lo=group?upper:low;
+        const int len=spill?cold:(ring?max(0,p+2-lo):min(sink,p+2));
+        const int outer=spill?cold:(ring?max(0,pair0+4-upper):min(sink,pair0+4));
+        #pragma unroll 1
+        for (int tile=0;tile<outer;tile+=min(32,outer-tile)) {
+            int key=ring ? lo+tile : tile;
+            bool extent=true;
+            if (spill) {
+                const int ordinal=tile>>6;
+                const int id=sel[ordinal+1];
+                extent=id>=0 && id<pages && (!ordinal || sel[ordinal]<id) &&
+                       int64_t(sink)+(int64_t(id)+1)*64<=p0;
+                if (extent) key=sink+id*64+(tile&63);
+                else bad|=1u;
+            }
+            const int live=extent ? max(0,min(32,len-tile)) : 0;
+            const int width=extent ? delta+min(32,outer-tile) : 0;
+            r734_union<Q3,RN>(sm.panel,ring?rk:sk,ck,base,slot0,cap,tile,h,width,ring,spill,bad);
+            __syncthreads(); // K ready
+            const uint32_t* buf=sm.panel[group*delta+8*w+g];
+            if (live) {
+                float4 dot=make_float4(0,0,0,0);
+                #pragma unroll 1
+                for (int u=0;u<128;u+=8) {
+                    const int j=u+v;
+                    const bool masked=spill && nope && u<64;
+                    const unsigned x=masked ? 0u : buf[j];
+                    const unsigned y=masked ? 0u : buf[j+4];
+                    r723_mma(dot,s.q[g][j],s.q[g+8][j],s.q[g][j+4],s.q[g+8][j+4],x,y);
+                }
+                const float scale=(spill && nope ? 1.41421356f : 1.f)*0.0625f;
+                #pragma unroll
+                for (int a=0;a<2;++a) {
+                    #pragma unroll
+                    for (int b=0;b<2;++b) {
+                        const int r=g+8*a, n=8*w+2*v+b;
+                        // Compare against the available span before forming an absolute key.
+                        const bool keep=n<live && n<=p+a-key && (ring ? n>=max(sealed,p+a-2048)-key :
+                                        (spill ? key>=sink && n<sealed-key : n<sink-key));
+                        const float z=(a ? (b?dot.w:dot.z) : (b?dot.y:dot.x))*scale;
+                        if (!isfinite(z)) bad|=8u;
+                        s.score[r][r723_bank(r,n)]=keep && isfinite(z) ? z : -CUDART_INF_F;
+                    }
+                }
+            }
+            __syncthreads(); // scores ready, all K reads complete
+            r734_union<Q3,RN>(sm.panel,ring?rv:sv,cv,base,slot0,cap,tile,h,width,ring,spill,bad);
+            if (live) {
+                #pragma unroll 1
+                for (int r=w;r<16;r+=4) {
+                    const float z=s.score[r][r723_bank(r,lane)];
+                    float mx=z;
+                    #pragma unroll
+                    for (int b=16;b;b>>=1) mx=fmaxf(mx,__shfl_xor_sync(0xffffffffu,mx,b));
+                    const bool any=mx!=-CUDART_INF_F;
+                    const float old=__shfl_sync(0xffffffffu,lane==0?s.hi[r]:0.f,0);
+                    const float now=fmaxf(old,mx);
+                    const float alpha=!any ? 1.f : (old==-CUDART_INF_F ? 0.f : expf(old-now));
+                    float b=z==-CUDART_INF_F ? 0.f : expf(z-now);
+                    float sum=b;
+                    #pragma unroll
+                    for (int i=16;i;i>>=1) sum+=__shfl_xor_sync(0xffffffffu,sum,i);
+                    const float other=__shfl_xor_sync(0xffffffffu,b,1);
+                    if (!(lane&1)) s.prob[r][lane>>1]=r734_pack<RN>(b*16384.f,other*16384.f);
+                    if (!lane) {
+                        s.den[r]=fmaf(s.den[r],alpha,sum);
+                        s.hi[r]=now; s.alpha[r]=alpha;
+                    }
+                }
+            }
+            __syncthreads(); // V, P and alpha ready
+            if (live) {
+                const float a0=s.alpha[g],a1=s.alpha[g+8];
+                #pragma unroll
+                for (int j=0;j<8;++j) {
+                    o[j].x*=a0; o[j].y*=a0; o[j].z*=a1; o[j].w*=a1;
+                }
+                #pragma unroll 1
+                for (int x=0;x<2;++x) {
+                    const auto* vb0=sm.panel+group*delta+16*x;
+                    const int i=8*x+v;
+                    const unsigned a=s.prob[g][i], b=s.prob[g+8][i],
+                                   c=s.prob[g][i+4], e=s.prob[g+8][i+4];
+                    #pragma unroll
+                    for (int j=0;j<8;++j) {
+                        const int col=64*w+8*j+g;
+                        r723_mma(o[j],a,b,c,e,r734_v(vb0,2*v,col),r734_v(vb0,2*v+8,col));
+                    }
+                }
+            }
+            __syncthreads(); // retire V before reuse, including idle groups
+        }
+    }
+    #pragma unroll
+    for (int a=0;a<2;++a) {
+        const float l=s.den[g+8*a];
+        const bool finite=l>0.f && isfinite(l);
+        if (!finite) bad|=16u;
+        #pragma unroll
+        for (int j=0;j<8;++j) {
+            const size_t d=(size_t(first+a)*16+8*h+g)*256+64*w+8*j+2*v;
+            const float x=finite ? __fdiv_rn((a?o[j].z:o[j].x)*(1.f/16384.f),l) : 0.f;
+            const float y=finite ? __fdiv_rn((a?o[j].w:o[j].y)*(1.f/16384.f),l) : 0.f;
+            if (!isfinite(x) || !isfinite(y)) bad|=16u;
+            *reinterpret_cast<float2*>(out+d)=make_float2(isfinite(x)?x:0.f,isfinite(y)?y:0.f);
+        }
+    }
+    if (bad) atomicOr(fault,bad);   // device only, sticky until the request fence
+}
+
+template<bool Async>
+__device__ __forceinline__ void r734_issue(uint32_t* dst,const uint16_t* src,int lane,
+        bool ring,int slot0,int cap,int tile,int h,int w,int live,int x) {
+    #pragma unroll
+    for (int i=0;i<4;++i) {
+        const int row=(lane>>3)+4*i,j=x*16+row;
+        auto* p=reinterpret_cast<uint4*>(dst+36*row+4*(lane&7));
+        if (j<live) {
+            const int at=ring ? r723_slot(slot0,tile+j,cap) : tile+j;
+            const uint16_t* a=src+(size_t(at)*2+h)*256+64*w+8*(lane&7);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__>=800
+            if constexpr (Async) {
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                    :: "r"(unsigned(__cvta_generic_to_shared(p))), "l"(a) : "memory");
+            } else
+#endif
+            *p=*reinterpret_cast<const uint4*>(a);
+        } else *p=make_uint4(0,0,0,0);
+    }
+    __syncwarp();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__>=800
+    if constexpr (Async) asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+}
+template<bool Async>
+__device__ __forceinline__ void r734_wait(uint32_t* src,int lane,int x,unsigned& bad) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__>=800
+    if constexpr (Async) {
+        if (!x) asm volatile("cp.async.wait_group 1;" ::: "memory");
+        else asm volatile("cp.async.wait_group 0;" ::: "memory");
+    }
+#endif
+    __syncwarp();
+    #pragma unroll
+    for (int i=0;i<4;++i) {
+        auto* v=reinterpret_cast<uint4*>(src+36*((lane>>3)+4*i)+4*(lane&7));
+        const uint4 a=*v;
+        if (r723_half_bad(a.x)|r723_half_bad(a.y)|r723_half_bad(a.z)|r723_half_bad(a.w)) {
+            *v=make_uint4(0,0,0,0);
+            bad|=4u;
+        }
+    }
+    __syncwarp();
+}
+
+template<bool Q3,bool RN,bool Async>
+__global__ void __launch_bounds__(128,4) ri734_vpipe(
+        const float* __restrict__ q,const uint16_t* sk,const uint16_t* sv,
+        const uint16_t* rk,const uint16_t* rv,const uint8_t* ck,const uint8_t* cv,
+        const int32_t* ids,const int32_t* counts,int p0,int sink,int cap,
+        int sealed,int budget,bool nope,float* __restrict__ out,
+        unsigned* fault) {
+    __shared__ R734Pipe sm;
+    R734Rows& s=sm.rows;
+    const int tid=int(threadIdx.x), w=tid>>5, lane=tid&31, g=lane>>2, v=lane&3;
+    const int first=int(blockIdx.x)*2, h=int(blockIdx.y), p=p0+first;
+    const int32_t* const sel=ids ? ids+h*(kSplatPrMaxSelPages+1) : nullptr;
+    const int count=sel ? sel[0] : 0;
+    const int pages=counts[0];
+    const bool valid=pages>=0 && int64_t(pages)*64+sink==sealed && counts[2]==sealed &&
+                     count>=0 && count<=budget && count<=kSplatPrPfSpillMaxPages;
+    unsigned bad=valid?0u:1u;
+    const int cold=valid ? count*64 : 0;
+    #pragma unroll
+    for (int i=tid;i<16*64;i+=128) {
+        const int r=i>>6, j=i&63;
+        const size_t ix=(size_t(first+(r>>3))*16+8*h+(r&7))*64+j;
+        const float4 a=reinterpret_cast<const float4*>(q)[ix];
+        const float x=r723_range(a.x,bad), y=r723_range(a.y,bad);
+        const float z=r723_range(a.z,bad), t=r723_range(a.w,bad);
+        s.q[r][2*j]=r734_pack<RN>(x,y); s.q[r][2*j+1]=r734_pack<RN>(z,t);
+    }
+    if (tid<16) { s.hi[tid]=-CUDART_INF_F; s.den[tid]=0.f; }
+    float4 o[8];                  // 32 FP32 outputs per thread
+    #pragma unroll
+    for (int j=0;j<8;++j) o[j]=make_float4(0,0,0,0);
+    __syncthreads();
+
+    const int lo=max(sealed,p-2048);
+    const int slot0=lo>=sink ? (lo-sink)%cap : 0;
+    const int sinks=min(sink,p+2), hot=max(0,p+2-lo);
+    constexpr int vb=Q3 ? 112 : 144;
+    const size_t base=size_t(h)*kSplatPrMaxSelPages*64u*vb;
+    uint32_t* const buf=sm.panel[w];
+    // Separate N32 walks. Uniform CTA trip counts, even on a fault.
+    #pragma unroll 1
+    for (int region=0;region<3;++region) {
+        const bool spill=region==1, ring=region==2;
+        const int len=spill ? cold : (ring ? hot : sinks);
+        #pragma unroll 1
+        for (int tile=0;tile<len;tile+=min(32,len-tile)) {
+            int key=ring ? lo+tile : tile;
+            bool extent=true;
+            if (spill) {
+                const int ordinal=tile>>6;
+                const int id=sel[ordinal+1];
+                extent=id>=0 && id<pages && (!ordinal || sel[ordinal]<id) &&
+                       int64_t(sink)+(int64_t(id)+1)*64<=p0;
+                if (extent) key=sink+id*64+(tile&63);
+                else bad|=1u;
+            }
+            const int live=extent ? min(32,len-tile) : 0;
+            if (spill && extent) {
+                #pragma unroll
+                for (int i=lane;i<64;i+=32) {
+                    const int j=w*8+(i>>3);
+                    r723_decode<Q3,RN>(ck+base+size_t(tile+j)*vb,i&7,buf+(i>>3)*132+(i&7)*16,bad);
+                }
+            } else {
+                #pragma unroll 2
+                for (int i=0;i<8;++i) {
+                    const int j=8*w+i;
+                    uint4 x=make_uint4(0,0,0,0);
+                    if (j<live) {
+                        const int at=ring ? r723_slot(slot0,tile+j,cap) : tile+j;
+                        x=r723_vec((ring?rk:sk)+(size_t(at)*2+h)*256+lane*8,bad);
+                    }
+                    *reinterpret_cast<uint4*>(buf+132*i+4*lane)=x;
+                }
+            }
+            __syncwarp();
+            float4 dot=make_float4(0,0,0,0);
+            #pragma unroll 1
+            for (int u=0;u<128;u+=8) {
+                const int j=u+v;
+                const bool masked=spill && nope && u<64;
+                const unsigned x=masked ? 0u : buf[g*132+j];
+                const unsigned y=masked ? 0u : buf[g*132+j+4];
+                r723_mma(dot,s.q[g][j],s.q[g+8][j],s.q[g][j+4],s.q[g+8][j+4],x,y);
+            }
+            const float scale=(spill && nope ? 1.41421356f : 1.f)*0.0625f;
+            #pragma unroll
+            for (int a=0;a<2;++a) {
+                #pragma unroll
+                for (int b=0;b<2;++b) {
+                    const int r=g+8*a, n=8*w+2*v+b;
+                    // Compare against the available span before forming an absolute key.
+                    const bool keep=n<live && n<=p+a-key && (ring ? n>=max(sealed,p+a-2048)-key :
+                                    (spill ? key>=sink && n<sealed-key : n<sink-key));
+                    const float z=(a ? (b?dot.w:dot.z) : (b?dot.y:dot.x))*scale;
+                    if (!isfinite(z)) bad|=8u;
+                    s.score[r][r723_bank(r,n)]=keep && isfinite(z) ? z : -CUDART_INF_F;
+                }
+            }
+            __syncthreads();  // 1. Also retires the preceding PV's P and alpha reads.
+
+            if (!spill) {
+                r734_issue<Async>(buf,ring?rv:sv,lane,ring,slot0,cap,tile,h,w,live,0);
+                r734_issue<Async>(buf+576,ring?rv:sv,lane,ring,slot0,cap,tile,h,w,live,1);
+            }
+            #pragma unroll 1
+            for (int r=w;r<16;r+=4) {
+                const float z=s.score[r][r723_bank(r,lane)];
+                float mx=z;
+                #pragma unroll
+                for (int b=16;b;b>>=1) mx=fmaxf(mx,__shfl_xor_sync(0xffffffffu,mx,b));
+                const bool any=mx!=-CUDART_INF_F;
+                const float old=__shfl_sync(0xffffffffu,lane==0?s.hi[r]:0.f,0);
+                const float now=fmaxf(old,mx);
+                const float alpha=!any ? 1.f : (old==-CUDART_INF_F ? 0.f : expf(old-now));
+                float b=z==-CUDART_INF_F ? 0.f : expf(z-now);
+                float sum=b;
+                #pragma unroll
+                for (int i=16;i;i>>=1) sum+=__shfl_xor_sync(0xffffffffu,sum,i);
+                const float other=__shfl_xor_sync(0xffffffffu,b,1);
+                if (!(lane&1)) s.prob[r][lane>>1]=r734_pack<RN>(b*16384.f,other*16384.f);
+                if (!lane) {
+                    s.den[r]=fmaf(s.den[r],alpha,sum);
+                    s.hi[r]=now; s.alpha[r]=alpha;
+                }
+            }
+            __syncthreads();  // 2. Ready to consume unrounded denominator / rounded P.
+            const float a0=s.alpha[g],a1=s.alpha[g+8];
+            #pragma unroll
+            for (int j=0;j<8;++j) {
+                o[j].x*=a0; o[j].y*=a0; o[j].z*=a1; o[j].w*=a1;
+            }
+            #pragma unroll 1
+            for (int x=0;x<2;++x) {
+                __syncwarp();
+                uint32_t* slice=buf+576*x;
+                if (!spill) r734_wait<Async>(slice,lane,x,bad);
+                else if (extent) {
+                    const int j=16*x+(lane>>1);
+                    r723_decode<Q3,RN>(cv+base+size_t(tile+j)*vb,2*w+(lane&1),
+                                    slice+(lane>>1)*36+(lane&1)*16,bad);
+                } else {
+                    #pragma unroll
+                    for (int i=0;i<4;++i)
+                        *reinterpret_cast<uint4*>(slice+36*((lane>>3)+4*i)+4*(lane&7))=make_uint4(0,0,0,0);
+                }
+                __syncwarp();
+                const int i=8*x+v;
+                const unsigned a=s.prob[g][i], b=s.prob[g+8][i],
+                               c=s.prob[g][i+4], e=s.prob[g+8][i+4];
+                #pragma unroll
+                for (int j=0;j<8;++j) {
+                    const int col=8*j+g;
+                    r723_mma(o[j],a,b,c,e,r723_v(slice,2*v,col),r723_v(slice,2*v+8,col));
+                }
+            }
+            __syncwarp();
+        }
+    }
+    #pragma unroll
+    for (int a=0;a<2;++a) {
+        const float l=s.den[g+8*a];
+        const bool finite=l>0.f && isfinite(l);
+        if (!finite) bad|=16u;
+        #pragma unroll
+        for (int j=0;j<8;++j) {
+            const size_t d=(size_t(first+a)*16+8*h+g)*256+64*w+8*j+2*v;
+            const float x=finite ? __fdiv_rn((a?o[j].z:o[j].x)*(1.f/16384.f),l) : 0.f;
+            const float y=finite ? __fdiv_rn((a?o[j].w:o[j].y)*(1.f/16384.f),l) : 0.f;
+            if (!isfinite(x) || !isfinite(y)) bad|=16u;
+            *reinterpret_cast<float2*>(out+d)=make_float2(isfinite(x)?x:0.f,isfinite(y)?y:0.f);
+        }
+    }
+    if (bad) atomicOr(fault,bad);   // device only, sticky until the request fence
+}
+template<bool Q3,bool RN=true>
+__global__ void __launch_bounds__(128,4) ri734_rn(
+        const float* __restrict__ q,const uint16_t* sk,const uint16_t* sv,
+        const uint16_t* rk,const uint16_t* rv,const uint8_t* ck,const uint8_t* cv,
+        const int32_t* ids,const int32_t* counts,int p0,int sink,int cap,
+        int sealed,int budget,bool nope,float* __restrict__ out,
+        unsigned* fault) {
+    __shared__ R723Tile s;
+    const int tid=int(threadIdx.x), w=tid>>5, lane=tid&31, g=lane>>2, v=lane&3;
+    const int first=int(blockIdx.x)*2, h=int(blockIdx.y), p=p0+first;
+    const int32_t* const sel=ids ? ids+h*(kSplatPrMaxSelPages+1) : nullptr;
+    const int count=sel ? sel[0] : 0;
+    const int pages=counts[0];
+    const bool valid=pages>=0 && int64_t(pages)*64+sink==sealed && counts[2]==sealed &&
+                     count>=0 && count<=budget && count<=kSplatPrPfSpillMaxPages;
+    unsigned bad=valid?0u:1u;
+    const int cold=valid ? count*64 : 0;
+    #pragma unroll
+    for (int i=tid;i<16*64;i+=128) {
+        const int r=i>>6, j=i&63;
+        const size_t ix=(size_t(first+(r>>3))*16+8*h+(r&7))*64+j;
+        const float4 a=reinterpret_cast<const float4*>(q)[ix];
+        const float x=r723_range(a.x,bad), y=r723_range(a.y,bad);
+        const float z=r723_range(a.z,bad), t=r723_range(a.w,bad);
+        s.q[r][2*j]=r734_pack<RN>(x,y); s.q[r][2*j+1]=r734_pack<RN>(z,t);
+    }
+    if (tid<16) { s.hi[tid]=-CUDART_INF_F; s.den[tid]=0.f; }
+    float4 o[8];                  // 32 FP32 outputs per thread
+    #pragma unroll
+    for (int j=0;j<8;++j) o[j]=make_float4(0,0,0,0);
+    __syncthreads();
+
+    const int lo=max(sealed,p-2048);
+    const int slot0=lo>=sink ? (lo-sink)%cap : 0;
+    const int sinks=min(sink,p+2), hot=max(0,p+2-lo);
+    constexpr int vb=Q3 ? 112 : 144;
+    const size_t base=size_t(h)*kSplatPrMaxSelPages*64u*vb;
+    uint32_t* const buf=s.panel[w];
+    // Separate N32 walks. Uniform CTA trip counts, even on a fault.
+    #pragma unroll 1
+    for (int region=0;region<3;++region) {
+        const bool spill=region==1, ring=region==2;
+        const int len=spill ? cold : (ring ? hot : sinks);
+        #pragma unroll 1
+        for (int tile=0;tile<len;tile+=min(32,len-tile)) {
+            int key=ring ? lo+tile : tile;
+            bool extent=true;
+            if (spill) {
+                const int ordinal=tile>>6;
+                const int id=sel[ordinal+1];
+                extent=id>=0 && id<pages && (!ordinal || sel[ordinal]<id) &&
+                       int64_t(sink)+(int64_t(id)+1)*64<=p0;
+                if (extent) key=sink+id*64+(tile&63);
+                else bad|=1u;
+            }
+            const int live=extent ? min(32,len-tile) : 0;
+            if (spill && extent) {
+                #pragma unroll
+                for (int i=lane;i<64;i+=32) {
+                    const int j=w*8+(i>>3);
+                    r723_decode<Q3,RN>(ck+base+size_t(tile+j)*vb,i&7,buf+(i>>3)*132+(i&7)*16,bad);
+                }
+            } else {
+                #pragma unroll 2
+                for (int i=0;i<8;++i) {
+                    const int j=8*w+i;
+                    uint4 x=make_uint4(0,0,0,0);
+                    if (j<live) {
+                        const int at=ring ? r723_slot(slot0,tile+j,cap) : tile+j;
+                        x=r723_vec((ring?rk:sk)+(size_t(at)*2+h)*256+lane*8,bad);
+                    }
+                    *reinterpret_cast<uint4*>(buf+132*i+4*lane)=x;
+                }
+            }
+            __syncwarp();
+            float4 dot=make_float4(0,0,0,0);
+            #pragma unroll 1
+            for (int u=0;u<128;u+=8) {
+                const int j=u+v;
+                const bool masked=spill && nope && u<64;
+                const unsigned x=masked ? 0u : buf[g*132+j];
+                const unsigned y=masked ? 0u : buf[g*132+j+4];
+                r723_mma(dot,s.q[g][j],s.q[g+8][j],s.q[g][j+4],s.q[g+8][j+4],x,y);
+            }
+            const float scale=(spill && nope ? 1.41421356f : 1.f)*0.0625f;
+            #pragma unroll
+            for (int a=0;a<2;++a) {
+                #pragma unroll
+                for (int b=0;b<2;++b) {
+                    const int r=g+8*a, n=8*w+2*v+b;
+                    // Compare against the available span before forming an absolute key.
+                    const bool keep=n<live && n<=p+a-key && (ring ? n>=max(sealed,p+a-2048)-key :
+                                    (spill ? key>=sink && n<sealed-key : n<sink-key));
+                    const float z=(a ? (b?dot.w:dot.z) : (b?dot.y:dot.x))*scale;
+                    if (!isfinite(z)) bad|=8u;
+                    s.score[r][r723_bank(r,n)]=keep && isfinite(z) ? z : -CUDART_INF_F;
+                }
+            }
+            __syncthreads();  // 1. Also retires the preceding PV's P and alpha reads.
+            #pragma unroll 1
+            for (int r=w;r<16;r+=4) {
+                const float z=s.score[r][r723_bank(r,lane)];
+                float mx=z;
+                #pragma unroll
+                for (int b=16;b;b>>=1) mx=fmaxf(mx,__shfl_xor_sync(0xffffffffu,mx,b));
+                const bool any=mx!=-CUDART_INF_F;
+                const float old=__shfl_sync(0xffffffffu,lane==0?s.hi[r]:0.f,0);
+                const float now=fmaxf(old,mx);
+                const float alpha=!any ? 1.f : (old==-CUDART_INF_F ? 0.f : expf(old-now));
+                float b=z==-CUDART_INF_F ? 0.f : expf(z-now);
+                float sum=b;
+                #pragma unroll
+                for (int i=16;i;i>>=1) sum+=__shfl_xor_sync(0xffffffffu,sum,i);
+                const float other=__shfl_xor_sync(0xffffffffu,b,1);
+                if (!(lane&1)) s.prob[r][lane>>1]=r734_pack<RN>(b*16384.f,other*16384.f);
+                if (!lane) {
+                    s.den[r]=fmaf(s.den[r],alpha,sum);
+                    s.hi[r]=now; s.alpha[r]=alpha;
+                }
+            }
+            __syncthreads();  // 2. Ready to consume unrounded denominator / rounded P.
+            const float a0=s.alpha[g],a1=s.alpha[g+8];
+            #pragma unroll
+            for (int j=0;j<8;++j) {
+                o[j].x*=a0; o[j].y*=a0; o[j].z*=a1; o[j].w*=a1;
+            }
+            #pragma unroll 1
+            for (int x=0;x<2;++x) {
+                __syncwarp();
+                if (spill && extent) {
+                    const int j=16*x+(lane>>1);
+                    r723_decode<Q3,RN>(cv+base+size_t(tile+j)*vb,2*w+(lane&1),
+                                    buf+(lane>>1)*36+(lane&1)*16,bad);
+                } else {
+                    #pragma unroll
+                    for (int i=0;i<4;++i) {
+                        const int row=(lane>>3)+4*i, j=16*x+row;
+                        uint4 value=make_uint4(0,0,0,0);
+                        if (j<live) {
+                            const int at=ring ? r723_slot(slot0,tile+j,cap) : tile+j;
+                            value=r723_vec((ring?rv:sv)+(size_t(at)*2+h)*256+64*w+8*(lane&7),bad);
+                        }
+                        *reinterpret_cast<uint4*>(buf+36*row+4*(lane&7))=value;
+                    }
+                }
+                __syncwarp();
+                const int i=8*x+v;
+                const unsigned a=s.prob[g][i], b=s.prob[g+8][i],
+                               c=s.prob[g][i+4], e=s.prob[g+8][i+4];
+                #pragma unroll
+                for (int j=0;j<8;++j) {
+                    const int col=8*j+g;
+                    r723_mma(o[j],a,b,c,e,r723_v(buf,2*v,col),r723_v(buf,2*v+8,col));
+                }
+            }
+            __syncwarp();
+        }
+    }
+    #pragma unroll
+    for (int a=0;a<2;++a) {
+        const float l=s.den[g+8*a];
+        const bool finite=l>0.f && isfinite(l);
+        if (!finite) bad|=16u;
+        #pragma unroll
+        for (int j=0;j<8;++j) {
+            const size_t d=(size_t(first+a)*16+8*h+g)*256+64*w+8*j+2*v;
+            const float x=finite ? __fdiv_rn((a?o[j].z:o[j].x)*(1.f/16384.f),l) : 0.f;
+            const float y=finite ? __fdiv_rn((a?o[j].w:o[j].y)*(1.f/16384.f),l) : 0.f;
+            if (!isfinite(x) || !isfinite(y)) bad|=16u;
+            *reinterpret_cast<float2*>(out+d)=make_float2(isfinite(x)?x:0.f,isfinite(y)?y:0.f);
+        }
+    }
+    if (bad) atomicOr(fault,bad);   // device only, sticky until the request fence
+}
+
+struct R734Span { int a,b; };
+__device__ __forceinline__ R734Span r734_span(int h,int split,int ns) {
+    const int pitch=h/ns+(h%ns!=0);
+    const int64_t lo=int64_t(split)*pitch,hi=lo+pitch;
+    return {lo<h?int(lo):h,hi<h?int(hi):h};
+}
+__device__ __forceinline__ uint4 r734_hot(const uint16_t* sk,const uint16_t* rk,
+        int k,int h,int d,int sink,int cold,int cap,int start,unsigned& bad) {
+    const bool anchor=k<sink;
+    const int idx=anchor ? k : ri718_slot(cold,k-sink,sink,cap,start);
+    return r723_vec((anchor?sk:rk)+(size_t(idx)*2+h)*256+d,bad);
+}
+template<bool RN>
+__global__ void __launch_bounds__(128,4) ri734_tail(
+        const float* __restrict__ q,const uint16_t* sk,const uint16_t* sv,
+        const uint16_t* rk,const uint16_t* rv,const int32_t* counts,
+        const int32_t* steps,int stride,int sink,int cap,float* scratch,unsigned* fault) {
+    __shared__ R723Tile s;
+    const int tid=int(threadIdx.x), w=tid>>5, lane=tid&31, g=lane>>2, v=lane&3;
+    const int first=int(blockIdx.x)*2, h=int(blockIdx.y);
+    const int split=int(blockIdx.z),ns=int(gridDim.z);
+    const int p0=steps[size_t(first)*stride+kStepPos];
+    const int p1=steps[size_t(first+1)*stride+kStepPos];
+    const int cold=max(sink,counts[2]);
+    // All invalid-shape exits are block uniform. HW_INVARIANT: step positions
+    // are int32 and the resident circular range must fit one revolution.
+    if (p0<0 || p0>=INT32_MAX-1 || p1!=p0+1 || counts[2]<0 || cap<=0 ||
+        p1+1-cold>cap || counts[0]<0 || int64_t(counts[0])*64+sink!=cold) {
+        if (!tid) atomicOr(fault,32u);
+        return;
+    }
+    const int h0=min(sink,p0+1)+max(0,p0+1-cold);
+    const int h1=min(sink,p1+1)+max(0,p1+1-cold);
+    const R734Span a0s=r734_span(h0,split,ns),a1s=r734_span(h1,split,ns);
+    const int start=(cold-sink)%cap;
+    unsigned bad=0;
+    #pragma unroll
+    for (int i=tid;i<16*64;i+=128) {
+        const int r=i>>6, j=i&63;
+        const size_t ix=(size_t(first+(r>>3))*16+8*h+(r&7))*64+j;
+        const float4 a=reinterpret_cast<const float4*>(q)[ix];
+        const float x=r723_range(a.x,bad), y=r723_range(a.y,bad);
+        const float z=r723_range(a.z,bad), t=r723_range(a.w,bad);
+        s.q[r][2*j]=r734_pack<RN>(x,y); s.q[r][2*j+1]=r734_pack<RN>(z,t);
+    }
+    if (tid<16) { s.hi[tid]=-CUDART_INF_F; s.den[tid]=0.f; }
+    float4 o[8];                  // 32 FP32 outputs per thread
+    #pragma unroll
+    for (int j=0;j<8;++j) o[j]=make_float4(0,0,0,0);
+    __syncthreads();
+    uint32_t* const buf=s.panel[w];
+    const int end=max(a0s.b,a1s.b);
+    #pragma unroll 1
+    for (int key=min(a0s.a,a1s.a); key<end; key+=min(32,end-key)) {
+        const int live=min(32,end-key);
+        #pragma unroll 2
+        for (int i=0;i<8;++i) {
+            const int j=8*w+i;
+            uint4 x=make_uint4(0,0,0,0);
+            if (j<live) {
+                const int t=key+j;
+                if ((t>=a0s.a && t<a0s.b) || (t>=a1s.a && t<a1s.b))
+                    x=r734_hot(sk,rk,t,h,lane*8,sink,cold,cap,start,bad);
+            }
+            *reinterpret_cast<uint4*>(buf+132*i+4*lane)=x;
+        }
+            __syncwarp();
+            float4 dot=make_float4(0,0,0,0);
+            #pragma unroll 1
+            for (int u=0;u<128;u+=8) {
+                const int j=u+v;
+                const bool masked=false;
+                const unsigned x=masked ? 0u : buf[g*132+j];
+                const unsigned y=masked ? 0u : buf[g*132+j+4];
+                r723_mma(dot,s.q[g][j],s.q[g+8][j],s.q[g][j+4],s.q[g+8][j+4],x,y);
+            }
+            const float scale=0.0625f;
+            #pragma unroll
+            for (int a=0;a<2;++a) {
+                #pragma unroll
+                for (int b=0;b<2;++b) {
+                    const int r=g+8*a, n=8*w+2*v+b;
+                    const R734Span span=a?a1s:a0s;
+                    const bool keep=n<live && n>=span.a-key && n<span.b-key;
+                    const float z=(a ? (b?dot.w:dot.z) : (b?dot.y:dot.x))*scale;
+                    if (!isfinite(z)) bad|=8u;
+                    s.score[r][r723_bank(r,n)]=keep && isfinite(z) ? z : -CUDART_INF_F;
+                }
+            }
+            __syncthreads();  // 1. Also retires the preceding PV's P and alpha reads.
+            #pragma unroll 1
+            for (int r=w;r<16;r+=4) {
+                const float z=s.score[r][r723_bank(r,lane)];
+                float mx=z;
+                #pragma unroll
+                for (int b=16;b;b>>=1) mx=fmaxf(mx,__shfl_xor_sync(0xffffffffu,mx,b));
+                const bool any=mx!=-CUDART_INF_F;
+                const float old=__shfl_sync(0xffffffffu,lane==0?s.hi[r]:0.f,0);
+                const float now=fmaxf(old,mx);
+                const float alpha=!any ? 1.f : (old==-CUDART_INF_F ? 0.f : expf(old-now));
+                float b=z==-CUDART_INF_F ? 0.f : expf(z-now);
+                float sum=b;
+                #pragma unroll
+                for (int i=16;i;i>>=1) sum+=__shfl_xor_sync(0xffffffffu,sum,i);
+                const float other=__shfl_xor_sync(0xffffffffu,b,1);
+                if (!(lane&1)) s.prob[r][lane>>1]=r734_pack<RN>(b*16384.f,other*16384.f);
+                if (!lane) {
+                    s.den[r]=fmaf(s.den[r],alpha,sum);
+                    s.hi[r]=now; s.alpha[r]=alpha;
+                }
+            }
+            __syncthreads();  // 2. Ready to consume unrounded denominator / rounded P.
+            const float a0=s.alpha[g],a1=s.alpha[g+8];
+            #pragma unroll
+            for (int j=0;j<8;++j) {
+                o[j].x*=a0; o[j].y*=a0; o[j].z*=a1; o[j].w*=a1;
+            }
+            #pragma unroll 1
+            for (int x=0;x<2;++x) {
+                __syncwarp();
+                #pragma unroll
+                for (int i=0;i<4;++i) {
+                    const int row=(lane>>3)+4*i,j=16*x+row;
+                    uint4 value=make_uint4(0,0,0,0);
+                    if (j<live) {
+                        const int t=key+j;
+                        if ((t>=a0s.a && t<a0s.b) || (t>=a1s.a && t<a1s.b))
+                            value=r734_hot(sv,rv,t,h,64*w+8*(lane&7),sink,cold,cap,start,bad);
+                    }
+                    *reinterpret_cast<uint4*>(buf+36*row+4*(lane&7))=value;
+                }
+                __syncwarp();
+                const int i=8*x+v;
+                const unsigned a=s.prob[g][i], b=s.prob[g+8][i],
+                               c=s.prob[g][i+4], e=s.prob[g+8][i+4];
+                #pragma unroll
+                for (int j=0;j<8;++j) {
+                    const int col=8*j+g;
+                    r723_mma(o[j],a,b,c,e,r723_v(buf,2*v,col),r723_v(buf,2*v+8,col));
+                }
+            }
+            __syncwarp();
+    }
+    __syncthreads(); // alpha readers retired, reuse alpha and den for merge weights
+    if (tid<16) {
+        float* head=scratch+((size_t(first+(tid>>3))*16+8*h+(tid&7))*ns)*258u;
+        float* ml=head+(ns==32 ? ns*256+2*split : split*258+256);
+        const float mc=ml[0],lc=ml[1],mh=s.hi[tid],lh=s.den[tid];
+        const bool c=lc>0.f,b=lh>0.f;
+        if (!isfinite(lc) || lc<0.f || (c && !isfinite(mc)) ||
+            !isfinite(lh) || lh<0.f || (b && !isfinite(mh))) bad|=64u;
+        const float m=c ? (b?fmaxf(mc,mh):mc) : (b?mh:-1.e30f);
+        const float wc=c ? expf(mc-m) : 0.f, wh=b ? expf(mh-m) : 0.f;
+        s.alpha[tid]=wc; s.den[tid]=wh;
+        ml[0]=m; ml[1]=fmaf(wc,lc,wh*lh);
+        if (!isfinite(ml[1])) bad|=64u;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int a=0;a<2;++a) {
+        float* dst=scratch+(size_t(first+a)*16+8*h+g)*ns*258u+split*(ns==32?256:258);
+        const float wc=s.alpha[g+8*a],wh=s.den[g+8*a];
+        #pragma unroll
+        for (int j=0;j<8;++j) {
+            const int d=64*w+8*j+2*v;
+            const float x=fmaf(wc,dst[d],wh*((a?o[j].z:o[j].x)*(1.f/16384.f)));
+            const float y=fmaf(wc,dst[d+1],wh*((a?o[j].w:o[j].y)*(1.f/16384.f)));
+            if (!isfinite(x) || !isfinite(y)) bad|=64u;
+            dst[d]=x; dst[d+1]=y;
+        }
+    }
+    if (bad) atomicOr(fault,bad);
+}
+
+template<int Key,class Kernel>
+static bool r734_limit(Kernel kernel,const char* mode,int decoder,bool rn,int nt,int bytes) {
+    static thread_local int device=-1;
+    static thread_local bool ok=false;
+    int d=-1;
+    if (cudaGetDevice(&d)!=cudaSuccess) throw std::runtime_error("RI734 current device");
+    if (device==d) return ok;
+    cudaDeviceProp hw{}; cudaFuncAttributes a{}; int blocks=0;
+    if (cudaGetDeviceProperties(&hw,d)!=cudaSuccess ||
+        cudaFuncGetAttributes(&a,kernel)!=cudaSuccess ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,kernel,nt,0)!=cudaSuccess)
+        throw std::runtime_error("RI734 image");
+    const int arch=hw.major*10+hw.minor;
+    device=d;
+    ok=(arch==86 || arch==89) && hw.warpSize==32 && hw.maxGridSize[2]>=32 &&
+       a.maxThreadsPerBlock>=nt && a.binaryVersion>=80 && a.numRegs>0 && a.numRegs<=128 &&
+       !a.localSizeBytes && a.sharedSizeBytes==size_t(bytes) && blocks>=(nt==256?2:3);
+    std::fprintf(stderr,"RI734_RESOURCE mode=%s regs=%d smem=%zu local=%zu blocks_per_sm=%d sm=%d decoder=%d rn=%d usable=%d\n",
+        mode,a.numRegs,size_t(a.sharedSizeBytes),size_t(a.localSizeBytes),blocks,arch,decoder,int(rn),int(ok));
+    return ok;
+}
+
+template<bool Q3,bool RN>
+static void r734_interior(int even,cudaStream_t cs,const float* q,const uint16_t* sk,const uint16_t* sv,
+        const uint16_t* rk,const uint16_t* rv,const uint8_t* ck,const uint8_t* cv,
+        const int32_t* ids,const int32_t* counts,int p0,int sink,int cap,int sealed,int budget,
+        bool nope,float* out,Ri716Meter& meter) {
+    const auto& cfg=haro::v095::ri708();
+    const int quad=cfg.quad734 ? even/4*4 : 0;
+    constexpr int k=2*int(Q3)+int(RN);
+    // HW_INVARIANT: 256 threads for a four-query CTA, 128 for a two-query CTA.
+    if (quad) {
+        if (!r734_limit<k>(ri734_quad<Q3,RN>,"4q",Q3?3:4,RN,256,sizeof(R734Quad)))
+            throw std::runtime_error("RI734 4q resource gate");
+        ri734_quad<Q3,RN><<<dim3(quad/4,2),256,0,cs>>>(q,sk,sv,rk,rv,ck,cv,ids,counts,p0,sink,
+            cap,sealed,budget,nope,out,meter.fault723);
+        splat_check("RI734 quad");
+        ++meter.quad734;
+        if (RN) ++meter.rn734;
+    }
+    if (even==quad) return;
+    const size_t skip=size_t(quad)*4096;
+    const dim3 grid((even-quad)/2,2);
+    // A residual pair uses v1, with the same sealed pages and absolute origin.
+    if (cfg.pipe734 || cfg.sync734) {
+        if (cfg.pipe734) {
+            if (!r734_limit<4+k>(ri734_vpipe<Q3,RN,true>,"vpipe",Q3?3:4,RN,128,sizeof(R734Pipe)))
+                throw std::runtime_error("RI734 pipe resource gate");
+            ri734_vpipe<Q3,RN,true><<<grid,128,0,cs>>>(q,sk,sv,rk,rv,ck,cv,ids,counts,p0,sink,
+                cap,sealed,budget,nope,out,meter.fault723);
+            ++meter.pipe734;
+        } else {
+            if (!r734_limit<8+k>(ri734_vpipe<Q3,RN,false>,"vsync",Q3?3:4,RN,128,sizeof(R734Pipe)))
+                throw std::runtime_error("RI734 sync resource gate");
+            ri734_vpipe<Q3,RN,false><<<grid,128,0,cs>>>(q,sk,sv,rk,rv,ck,cv,ids,counts,p0,sink,
+                cap,sealed,budget,nope,out,meter.fault723);
+            ++meter.sync734;
+        }
+        if (RN) ++meter.rn734;
+    } else if (RN && !cfg.quad734) {
+        if (!r734_limit<12+k>(ri734_rn<Q3,true>,"rn",Q3?3:4,true,128,sizeof(R723Tile)))
+            throw std::runtime_error("RI734 pack resource gate");
+        ri734_rn<Q3,true><<<grid,128,0,cs>>>(q,sk,sv,rk,rv,ck,cv,ids,counts,p0,sink,
+            cap,sealed,budget,nope,out,meter.fault723);
+        ++meter.rn734;
+    } else {
+        ri723_flash_splat<Q3><<<grid,128,0,cs>>>(q+skip,sk,sv,rk,rv,ck,cv,ids,counts,p0+quad,sink,
+            cap,sealed,budget,nope,out+skip,meter.fault723);
+    }
+}
+
+#endif
+
+static bool r723_aligned(const void* p,unsigned mask=15) {
+    return p && !(reinterpret_cast<uintptr_t>(p)&mask);
+}
+static void r723_trace(Ri716Meter* meter,const int32_t* ids,int64_t p0,int64_t rows,
+                       bool q3,cudaStream_t cs) {
+    if (!meter || !meter->trace723) return;
+    if (ids && (!ri716_span(ids,2*(kSplatPrMaxSelPages+1),sizeof(int32_t)) || (uintptr_t(ids)&3u)))
+        throw std::runtime_error("RI723 invalid trace input");
+    const size_t idx=meter->log723.size();
+    if (idx>=meter->room723) throw std::runtime_error("RI723 trace extent");
+    meter->log723.push_back({meter->layer723,p0,meter->append723,rows,q3});
+    if (ids && cudaMemcpyAsync(meter->trace723+Ri716Meter::ticket734*idx,ids,
+                 sizeof(int32_t)*Ri716Meter::ticket734,cudaMemcpyDeviceToDevice,cs)!=cudaSuccess)
+        throw std::runtime_error("RI723 page telemetry");
+}
+
+static int64_t ri718_tail_rows(int64_t T,bool fair,bool all) {
+    // Compatibility cut of the tar28 selector. This does not limit the
+    // prefill width, page count or hot-ring allocation.
+    return all ? T : std::min<int64_t>(T,fair ? 1024 : 256);
+}
 static void splat_pr_prefill_interior_launch(dim3 grid, cudaStream_t cs,
     const float* q_f32, const uint16_t* sink_k, const uint16_t* sink_v, const uint16_t* ring_k, const uint16_t* ring_v,
     const uint8_t* stage_k, const uint8_t* stage_v, const int32_t* sel_ids, const int32_t* d_counts,
     int64_t p0, int64_t T, int n_head, int n_kv, int sink_len, int hot_cap, bool use_q3, bool cold_nope, float* out_f32,
     int which /* 0: the switch; 1:'s kernel; 2: v2; 3: v3; 4: v4; 5: v4 with 2 heads a warp (self-test bench); 6: v5;
-                 7: v5a, 8 heads a warp (self-test bench) */) {
+ 7: v5a, 8 heads a warp; 8: paired v4 */,
+    Ri716Meter* meter=nullptr, int64_t sealed=-1,bool final_head=false,int stage_cap=0) {
     int ver = which <= 0 ? haro_splat_pf_interior_version() : which;
+    if (T==0) return;
+    const auto& policy=haro::v095::ri708();
+    const bool requested=which==8 || (which==0 && policy.pair_on());
+    // v4/2 means the existing HPW=2 (launcher ID 5), not the
+    // two-query shared-memory kernel. Only --qsa-pair-interior 1 selects that.
+    const bool old_v42=policy.v42_control || (policy.tail_split && !policy.quad734);
+    if (which==0 && !requested && old_v42 &&
+        n_kv==2 && n_head==16) ver=5;
+    if (meter) {
+        meter->version=ver;
+        meter->min_ring=std::min(meter->min_ring,hot_cap);
+        meter->interior_rows+=T;
+    }
+    // Paired diagnostic runs record the actual counts. This copy precedes
+    // the timed kernel and the tail's reuse of the stage on this stream.
+    if (which==0 && meter && meter->trace723 && n_kv==2 && n_head==16)
+        r723_trace(meter,sel_ids,p0,T,use_q3,cs);
+    if (which==0 && policy.hmma723) {
+        const char* reason="backend";
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+        const bool spill=sel_ids!=nullptr;
+        if (p0<0 || T<1 || p0>INT32_MAX || T>INT32_MAX-p0 || sink_len<0 || hot_cap<=0 ||
+            sealed<sink_len || sealed>INT32_MAX || (sealed>sink_len && sealed>p0) ||
+            (sealed-sink_len)%64 || p0+T-sealed>hot_cap ||
+            !ri716_span(d_counts,3,4) || (uintptr_t(d_counts)&3u) || !q_f32 || !out_f32 ||
+            !ring_k || !ring_v || (sink_len && (!sink_k || !sink_v)) ||
+            (stage_k!=nullptr)!=spill || (stage_v!=nullptr)!=spill ||
+            (spill && (stage_cap<1 || stage_cap>kSplatPrPfSpillMaxPages ||
+                       !ri716_span(sel_ids,2*(kSplatPrMaxSelPages+1),4) || (uintptr_t(sel_ids)&3u) ||
+                       !ri716_span(stage_k,2*kSplatPrMaxSelPages,use_q3?7168u:9216u) ||
+                       !ri716_span(stage_v,2*kSplatPrMaxSelPages,use_q3?7168u:9216u))) ||
+            grid.x!=uint64_t(T) || grid.y!=unsigned(n_kv) || grid.z!=1)
+            throw std::runtime_error("RI723 invalid interior or stage");
+        const auto& lim=use_q3 ? r723_limit<true>() : r723_limit<false>();
+        if (ver!=4) reason="selector";
+        else if (n_head!=16 || n_kv!=2) reason="shape";
+        else if (T<2) reason="odd_only";
+        else if (!lim.ok) reason="resources";
+        else if (!meter || !meter->fault723) reason="no_private_status";
+        else if (T>lim.grid || !ri716_span(q_f32,T,16384) || !ri716_span(out_f32,T,16384) ||
+                 !ri716_span(ring_k,hot_cap,1024) || !ri716_span(ring_v,hot_cap,1024) ||
+                 (sink_len && (!ri716_span(sink_k,sink_len,1024) || !ri716_span(sink_v,sink_len,1024))))
+            throw std::runtime_error("RI723 span or grid");
+        else if (!r723_aligned(q_f32) || !r723_aligned(out_f32) ||
+                 !r723_aligned(ring_k) || !r723_aligned(ring_v) ||
+                 (sink_len && (!r723_aligned(sink_k) || !r723_aligned(sink_v))) ||
+                 (spill && (!r723_aligned(stage_k) || !r723_aligned(stage_v)))) reason="alignment";
+        else {
+            const int64_t even=T-T%2;
+            ++meter->calls723; meter->rows723+=even; meter->odd723+=T-even;
+            if (use_q3) ++meter->q3calls723;
+            meter->begin(final_head ? Ri716Meter::Final : Ri716Meter::Interior);
+            const auto run734=[&](auto q3,auto rn) {
+                r734_interior<decltype(q3)::value,decltype(rn)::value>(int(even),cs,q_f32,sink_k,sink_v,ring_k,ring_v,
+                    stage_k,stage_v,sel_ids,d_counts,int(p0),sink_len,hot_cap,int(sealed),
+                    stage_cap,cold_nope,out_f32,*meter);
+            };
+            if (use_q3) {
+                if (policy.rn734) run734(std::true_type{},std::true_type{});
+                else run734(std::true_type{},std::false_type{});
+            } else {
+                if (policy.rn734) run734(std::false_type{},std::true_type{});
+                else run734(std::false_type{},std::false_type{});
+            }
+            splat_check("RI723 HMMA");
+            if (T!=even) {
+                meter->begin(final_head ? Ri716Meter::FinalOdd : Ri716Meter::Odd);
+                const size_t off=size_t(even)*4096u;
+                splat_pr_prefill_interior_v4_kernel<4><<<dim3(1,2,1),64,0,cs>>>(
+                    q_f32+off,sink_k,sink_v,ring_k,ring_v,stage_k,stage_v,sel_ids,d_counts,
+                    p0+even,1,n_head,n_kv,sink_len,hot_cap,use_q3,cold_nope,out_f32+off);
+                splat_check("RI723 odd v4");
+            }
+            return;
+        }
+#endif
+        if (meter) {
+            if (T==1) ++meter->odd723;
+            else meter->declined723+=T;
+        }
+        std::fprintf(stderr,"RI723_FALLBACK reason=%s rows=%lld version=%d\n",reason,(long long)T,ver);
+        // Only a singleton is a valid scalar remainder once the slot is live.
+        if (T!=1) throw std::runtime_error("tar30: refused HMMA after append");
+    }
+    if (which==8 || (requested && ver==4)) {
+        const auto& lim=ri716_limits();
+        const bool spill=sel_ids!=nullptr;
+        if (p0<0 || T<0 || p0>INT32_MAX || T>INT32_MAX-p0 || hot_cap<=0 ||
+            sink_len<0 || sink_len>256 || !d_counts || !q_f32 || !out_f32 ||
+            !ring_k || !ring_v || (sink_len && (!sink_k || !sink_v)) ||
+            (stage_k!=nullptr)!=spill || (stage_v!=nullptr)!=spill ||
+            grid.x!=uint64_t(T) || grid.y!=unsigned(n_kv) || grid.z!=1 ||
+            T>lim.x || n_kv>lim.y)
+            throw std::runtime_error("RI716 invalid extent or spill descriptor");
+        const auto aligned=[](const void* x) { return !(reinterpret_cast<uintptr_t>(x)&15u); };
+        const bool shape=n_head==16 && n_kv==2;
+        if (shape && ((sink_len && (!ri716_span(sink_k,sink_len,1024) || !ri716_span(sink_v,sink_len,1024))) ||
+                      (spill && (!ri716_span(stage_k,2*kSplatPrMaxSelPages,use_q3?7168u:9216u) ||
+                                 !ri716_span(stage_v,2*kSplatPrMaxSelPages,use_q3?7168u:9216u) ||
+                                 !ri716_span(sel_ids,2*(kSplatPrMaxSelPages+1),4))) ||
+                      !ri716_span(q_f32,T,16384) || !ri716_span(out_f32,T,16384) ||
+                      !ri716_span(ring_k,hot_cap,1024) || !ri716_span(ring_v,hot_cap,1024)))
+            throw std::overflow_error("RI716 span");
+        if (lim.usable && shape && aligned(ring_k) && aligned(ring_v) &&
+            (!sink_len || (aligned(sink_k) && aligned(sink_v))) && aligned(q_f32) && aligned(out_f32) &&
+            (!spill || (aligned(stage_k) && aligned(stage_v) && !(uintptr_t(sel_ids)&3u)))) {
+            const int64_t even=T-T%2;
+            if (meter && sealed<sink_len) throw std::runtime_error("RI716 missing frontier");
+            if (meter) {
+                meter->pairs+=even/2;
+                meter->odd_rows+=T-even;
+                meter->v4_fallbacks+=T-even;
+                if (final_head) { meter->final_pairs+=even/2; meter->final_odd+=T-even; }
+                // Slabs count CTAs (both KV heads), pairs count logical row pairs.
+                // Same intersections as the kernel. No device counters or atomics.
+                for (int64_t i=0;i<even;i+=2) {
+                    const int64_t end=p0+i+1;
+                    const int64_t a=std::min<int64_t>(sink_len,end);
+                    const int64_t b=std::min<int64_t>(2048,std::max<int64_t>(0,end-sealed));
+                    meter->shared_slabs+=2*((a+15)/16+(b+15)/16);
+                    meter->slot_reads+=2*(a+b);
+                }
+            }
+            if (even) {
+                if (meter) meter->begin(final_head ? Ri716Meter::Final : Ri716Meter::Interior);
+                splat_pr_prefill_interior_pair_kernel<<<dim3(unsigned(even/2),2,1),128,0,cs>>>(
+                    q_f32,sink_k,sink_v,ring_k,ring_v,stage_k,stage_v,sel_ids,d_counts,
+                    p0,even,n_head,n_kv,sink_len,hot_cap,use_q3,cold_nope,out_f32);
+                splat_check("RI716 even");
+            }
+            if (T!=even) {
+                if (meter) meter->begin(final_head ? Ri716Meter::FinalOdd : Ri716Meter::Odd);
+                const size_t off=size_t(even)*4096u;
+                splat_pr_prefill_interior_v4_kernel<4><<<dim3(1,2,1),64,0,cs>>>(
+                    q_f32+off,sink_k,sink_v,ring_k,ring_v,stage_k,stage_v,sel_ids,d_counts,
+                    p0+even,1,n_head,n_kv,sink_len,hot_cap,use_q3,cold_nope,out_f32+off);
+                splat_check("RI716 odd v4");
+            }
+            return;
+        }
+        if (which==8) throw std::runtime_error("RI716 selftest requires pair kernel");
+    }
+    if (meter) {
+        if (requested) meter->v4_fallbacks+=T;
+        meter->begin(final_head ? Ri716Meter::Final : Ri716Meter::Interior);
+    }
     const int gqa = n_kv > 0 ? n_head / n_kv : 0;
     if (ver == 6) {   // v5: v4's 4 heads a warp, tokens reduced in groups of 8 through shared memory
         if (gqa >= 1 && gqa <= 16) {
@@ -6941,6 +8654,14 @@ static void splat_pr_prefill_interior_launch(dim3 grid, cudaStream_t cs,
 // ============================================================================
 // Public C++ API Implementation
 // ============================================================================
+
+bool haro_splat_ri560_copy_draft_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("HARO_SPLAT_COPY_DRAFT");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
 
 // (F6): HARO_SPLAT_VRAM_AFTER_OVERLAY (default 1; it acts only with HARO_SPLAT_PAGES_VRAM=1). placed each layer
 // state's exact pages when the state was created, before the MIH overlay loaded, against a 4,096 MiB reserve: at 4M
@@ -7272,6 +8993,39 @@ bool init_locked(Global& G) {
     G.host_floor_mib = (hf != nullptr && hf[0] != '\0') ? std::max<int64_t>(1024, (int64_t) std::atoll(hf)) : 4096;
     const char* sc = std::getenv("HARO_SPLAT_COW_HOST_SLAB_CHUNKS");
     if (sc != nullptr && sc[0] != '\0') G.host_slab_chunks = std::max(1, std::min(64, std::atoi(sc)));
+    // Probe partial cuMemMap of a 2-chunk host slab (offset 0 and offset a.G).
+    // Linux sm_86 CUDA 13.0.1 and Windows WDDM CUDA 13.2 can succeed on 1-chunk probes yet
+    // return CUresult 801 (CUDA_ERROR_NOT_SUPPORTED) on partial cuMemMap of multi-chunk host handles.
+    if (G.host_slab_chunks > 1) {
+        CUmemGenericAllocationHandle h_slab2 = 0;
+        const CUresult rc_c2 = a.create(&h_slab2, (size_t) (2 * a.G), &ph, 0);
+        if (rc_c2 == CUDA_SUCCESS) {
+            bool partial_ok = true;
+            CUresult last_map_rc = CUDA_SUCCESS;
+            for (int si = 0; si < 2; ++si) {
+                const CUresult rc_m2 = a.map(G.scratch, (size_t) a.G, (size_t) ((uint64_t) si * a.G), h_slab2, 0);
+                const bool acc2 = (rc_m2 == CUDA_SUCCESS) && access_locked(G, G.scratch, true);
+                if (rc_m2 == CUDA_SUCCESS) (void) a.unmap(G.scratch, (size_t) a.G);
+                if (rc_m2 != CUDA_SUCCESS || !acc2) {
+                    partial_ok = false;
+                    last_map_rc = rc_m2;
+                    break;
+                }
+            }
+            (void) a.release(h_slab2);
+            if (!partial_ok) {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "haro splat-cow: multi-chunk host slab partial map unsupported (map_rc=%d); clamping host_slab_chunks %d -> 1\n",
+                             (int) last_map_rc, G.host_slab_chunks);
+                G.host_slab_chunks = 1;
+            }
+        } else {
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "haro splat-cow: 2-chunk host slab probe create failed (rc=%d); clamping host_slab_chunks %d -> 1\n",
+                         (int) rc_c2, G.host_slab_chunks);
+            G.host_slab_chunks = 1;
+        }
+    }
     G.on = true;
     std::fprintf(stderr, "haro splat-cow: page stores in CUDA virtual memory, %llu MiB chunks shared copy-on-write across "
                          "sessions; new chunks in VRAM above a %lld MiB reserve, else in host RAM above a %lld MiB "
@@ -7564,6 +9318,9 @@ bool haro_splat_kv_v2_enabled() { return g_splat_v2_enabled.load(std::memory_ord
 static std::atomic<int> g_splat_topk_pages_override{0};
 void haro_splat_kv_set_topk_pages_override(int n) { g_splat_topk_pages_override.store(n, std::memory_order_release); }
 int  haro_splat_kv_topk_pages_override() { return g_splat_topk_pages_override.load(std::memory_order_acquire); }
+static std::atomic<float> g_splat_certified_tail_eps_override{0.0f};
+void  haro_splat_kv_set_certified_tail_eps_override(float eps) { g_splat_certified_tail_eps_override.store(eps, std::memory_order_release); }
+float haro_splat_kv_certified_tail_eps_override() { return g_splat_certified_tail_eps_override.load(std::memory_order_acquire); }
 
 bool haro_splat_kv_cow_on() {
     haro_cow::Global& G = haro_cow::gl();
@@ -8032,12 +9789,30 @@ uint64_t haro_splat_kv_state_init(int64_t max_cells, const QsaShapes& s, const H
         st.hot_ring_surp = static_cast<float*>(take((uint64_t) cfg.hot_cap * sizeof(float)));
     }
 
+    if (haro_splat_ri572_shadow_probe_enabled()) {
+        const size_t sel_n = static_cast<size_t>(kSplatPrMaxBatch) * static_cast<size_t>(hkv) *
+                             static_cast<size_t>(kSplatPrMaxSelPages + 1);
+        if (cudaMalloc(&st.pr_shadow_prev_sel, sel_n * sizeof(int32_t)) != cudaSuccess ||
+            cudaMalloc(&st.pr_shadow_cnt, 4u * sizeof(unsigned long long)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (st.pr_shadow_prev_sel) { cudaFree(st.pr_shadow_prev_sel); st.pr_shadow_prev_sel = nullptr; }
+            if (st.pr_shadow_cnt) { cudaFree(st.pr_shadow_cnt); st.pr_shadow_cnt = nullptr; }
+        }
+    }
     haro_splat_kv_takt_dma_reset();
     haro_splat_kv_reset_cuda(st, nullptr);
     return off;
 }
 
 void haro_splat_kv_state_destroy(HaroSplatKvState& st) {
+    if (st.pr_shadow_prev_sel != nullptr) {
+        cudaFree(st.pr_shadow_prev_sel);
+        st.pr_shadow_prev_sel = nullptr;
+    }
+    if (st.pr_shadow_cnt != nullptr) {
+        cudaFree(st.pr_shadow_cnt);
+        st.pr_shadow_cnt = nullptr;
+    }
     if (st.pr_shadow != nullptr) {
         splat_shadow_destroy(static_cast<HaroSplatShadowState*>(st.pr_shadow));
         st.pr_shadow = nullptr;
@@ -8183,12 +9958,70 @@ void haro_splat_kv_reset_cuda(HaroSplatKvState& st, void* stream) {
         auto* sh = static_cast<HaroSplatShadowState*>(st.pr_shadow);
         cudaMemsetAsync(sh->d_cnt, 0, static_cast<size_t>(2 * sh->n_kv) * sizeof(int32_t), (cudaStream_t) stream);
     }
+    if (st.pr_shadow_prev_sel != nullptr) {
+        const size_t sel_n = static_cast<size_t>(kSplatPrMaxBatch) * static_cast<size_t>(st.n_head_kv) *
+                             static_cast<size_t>(kSplatPrMaxSelPages + 1);
+        cudaMemsetAsync(st.pr_shadow_prev_sel, 0, sel_n * sizeof(int32_t), (cudaStream_t) stream);
+    }
+    if (st.pr_shadow_cnt != nullptr) {
+        cudaMemsetAsync(st.pr_shadow_cnt, 0, 4u * sizeof(unsigned long long), (cudaStream_t) stream);
+    }
     splat_check("reset");
 }
 
+//, one inference process per arm. A device/stream change cannot
+// inherit ownership of the global stage or of a prefetched ticket. The
+// issuing stream orders both readers before reuse (including odd v4).
+static void ri716_owner(cudaStream_t cs) {
+    int d=-1;
+    if (cudaGetDevice(&d)!=cudaSuccess) throw std::runtime_error("RI716 current device");
+    struct Owner { int id; cudaStream_t stream; };
+    static const Owner owner{d,cs};
+    if (d!=owner.id || cs!=owner.stream) throw std::runtime_error("RI716 nonexclusive prefill stream");
+}
+
+// One stream-ordered validation before ANY backing dereference. A bad
+// ticket/count cannot be consumed. A trap invalidates the private run,
+// including asynchronous errors observed at the completion fence.
+__global__ void ri716_check_frontier_kernel(const int32_t* cnt,int s,int c,int64_t limit,
+        const int32_t* ids,int budget,int64_t p0) {
+    const int pages=cnt[0];
+    bool bad=pages<0 || pages>limit || cnt[2]!=c || int64_t(s)+int64_t(pages)*64!=c;
+    if (ids) {
+        const int32_t* list=ids+size_t(blockIdx.x)*(kSplatPrMaxSelPages+1);
+        const int n=list[0];
+        bad=bad || n<0 || n>budget || n>kSplatPrPfSpillMaxPages;
+        for (int j=1;!bad && j<=n;++j) {
+            const int id=list[j];
+            bad=id<0 || id>=pages || (j>1 && list[j-1]>=id) ||
+                int64_t(s)+(int64_t(id)+1)*64>p0;
+        }
+    }
+    if (bad) asm volatile("trap;");
+}
+static void ri716_check(const HaroSplatKvState& st,cudaStream_t cs,int64_t p0,
+                         const int32_t* ids=nullptr,int budget=0) {
+    if (!st.d_counts || st.host_cold_end<st.cfg.sink_len || st.host_cold_end>INT32_MAX ||
+        (budget && (!ids || !st.pr_host_k_dev || !st.pr_host_v_dev ||
+                    budget<1 || budget>kSplatPrPfSpillMaxPages)))
+        throw std::runtime_error("RI716 invalid frontier or selector");
+    const unsigned blocks=ids ? unsigned(st.n_head_kv) : 1u;
+    ri716_check_frontier_kernel<<<blocks,1,0,cs>>>(
+        st.d_counts,st.cfg.sink_len,int(st.host_cold_end),st.pr_max_pages,ids,budget,p0);
+    splat_check("RI716 frontier");
+}
 void haro_splat_kv_append_batch_cuda(const HaroSplatKvState& st, const float* k_f32, const float* v_f32,
                                      int64_t p0, int64_t T, void* stream, const float* gdn_delta_sq) {
     if (!st.enabled || T <= 0) return;
+    if (!st.cfg.page_router_host && !ri716_fits(st,st.host_cold_end,p0,T,T))
+        throw std::runtime_error("tar29 Splat append exceeds physical plan");
+    if (st.cfg.page_router_host) {
+        if (haro::v095::ri708().protected_prefill()) ri716_owner((cudaStream_t)stream);
+        if (!ri716_fits(st,st.host_cold_end,p0,T,T) || !k_f32 || !v_f32 ||
+            !st.hot_ring_k || !st.hot_ring_v || (st.cfg.sink_len && (!st.hot_sink_k || !st.hot_sink_v)))
+            throw std::runtime_error("RI716 full append would invalidate live KV");
+        ri716_check(st,(cudaStream_t)stream,p0);
+    }
     const dim3 grid((unsigned) T, (unsigned) st.n_head_kv, 1u);
     splat_append_batch_kernel<<<grid, (unsigned) st.head_dim, 0, (cudaStream_t) stream>>>(
         st.hot_sink_k, st.hot_sink_v, st.hot_ring_k, st.hot_ring_v, st.hot_ring_surp,
@@ -8432,6 +10265,7 @@ int haro_splat_kv_compress_ready_cuda(HaroSplatKvState& st, int64_t seq_len, voi
             }
         }
         st.host_cold_end += (int64_t) n_ready * kSplatRouterPageTok;
+        if (haro::v095::ri708().protected_prefill()) ri716_check(st,cs,seq_len);
         return n_ready;
     }
     int compressed = 0;
@@ -8619,6 +10453,20 @@ bool haro_splat_kv_ckpt_restore(HaroSplatKvState& st, int64_t tokens, const uint
 
 bool haro_splat_kv_copy_state_cuda(const HaroSplatKvState& src, HaroSplatKvState& dst, int64_t upto, void* stream) {
     if (!src.enabled || !dst.enabled) return false;
+    // (Gate #141): reject geometry/mode mismatch or self-alias before mutating dst.
+    if (src.n_head_kv != dst.n_head_kv || src.head_dim != dst.head_dim ||
+        src.cfg.page_router_host != dst.cfg.page_router_host || src.cfg.sink_len != dst.cfg.sink_len) {
+        return false;
+    }
+    if (&src == &dst) return true;
+    // Reject truncated owners before mutating even the destination ticket.
+    if (src.cfg.page_router_host) {
+        const int64_t c=src.host_cold_end;
+        if (upto<0 || upto>src.max_cells || upto>dst.max_cells || c<src.cfg.sink_len ||
+            (c>upto && c!=src.cfg.sink_len) || (c-src.cfg.sink_len)%64 ||
+            (c-src.cfg.sink_len)/64>dst.pr_max_pages || upto-c>src.cfg.hot_cap ||
+            upto-c>dst.cfg.hot_cap) return false;
+    }
     dst.page_generation = next_page_generation();
     dst.cow_origin=0;
     dst.cow_until=0;
@@ -8738,6 +10586,82 @@ bool haro_splat_kv_copy_state_cuda(const HaroSplatKvState& src, HaroSplatKvState
                 if (!d2d(dst.pr_tree_surp, src.pr_tree_surp, static_cast<size_t>((uint64_t) ns * sizeof(float)))) {
                     (void) cudaGetLastError();
                     return false;
+                }
+            }
+        }
+        // (Gate #138): copy all 8 enabled LOP3.LUT page-scorer fields before fence/certify
+        // so copy_to_slot/copy_from_slot never leaves stale routing signatures or sticky ages.
+        {
+            const bool src_lop3 = (src.pr_lop3_leaf_sig != nullptr);
+            const bool dst_lop3 = (dst.pr_lop3_leaf_sig != nullptr);
+            if (src_lop3 != dst_lop3) return false;
+            if (src_lop3) {
+                if (src.pr_lop3_super_or == nullptr || dst.pr_lop3_super_or == nullptr ||
+                    src.pr_lop3_super_and == nullptr || dst.pr_lop3_super_and == nullptr ||
+                    src.pr_lop3_super_sig == nullptr || dst.pr_lop3_super_sig == nullptr ||
+                    src.pr_max_super64 <= 0 || dst.pr_max_super64 <= 0) {
+                    return false;
+                }
+                const bool src_2b = (src.pr_lop3_leaf_mag != nullptr) || (src.pr_lop3_super_or_m != nullptr);
+                const bool dst_2b = (dst.pr_lop3_leaf_mag != nullptr) || (dst.pr_lop3_super_or_m != nullptr);
+                if (src_2b != dst_2b) return false;
+                if (src_2b && (src.pr_lop3_leaf_mag == nullptr || dst.pr_lop3_leaf_mag == nullptr ||
+                               src.pr_lop3_super_or_m == nullptr || dst.pr_lop3_super_or_m == nullptr)) {
+                    return false;
+                }
+                const bool src_ss = (src.pr_lop3_super_surp != nullptr);
+                const bool dst_ss = (dst.pr_lop3_super_surp != nullptr);
+                if (src_ss != dst_ss) return false;
+                const bool src_st = (src.pr_lop3_sticky_super_age != nullptr);
+                const bool dst_st = (dst.pr_lop3_sticky_super_age != nullptr);
+                if (src_st != dst_st) return false;
+                // fail closed instead of silently truncating live cold LOP3 pages/super64 groups
+                // before cudaStreamSynchronize(cs) and the CoW early return.
+                const int64_t live_cold_toks = std::max<int64_t>(0, std::min<int64_t>(upto, src.host_cold_end) - src.cfg.sink_len);
+                const int64_t need_pages = (live_cold_toks + kSplatRouterPageTok - 1) / kSplatRouterPageTok;
+                if (need_pages > src.pr_max_pages || need_pages > dst.pr_max_pages) return false;
+                const int64_t need_s64 = (need_pages > 0)
+                    ? ((need_pages + haro_lop3_kv::kSuper64Group - 1) / haro_lop3_kv::kSuper64Group)
+                    : 0;
+                if (need_s64 > src.pr_max_super64 || need_s64 > dst.pr_max_super64) return false;
+                if (dst.pr_lop3_leaf_sig == src.pr_lop3_leaf_sig) return false;
+                const int64_t ns64 = std::min<int64_t>(
+                    std::min<int64_t>(src.pr_max_super64, dst.pr_max_super64),
+                    std::max<int64_t>(1, (np + haro_lop3_kv::kSuper64Group - 1) / haro_lop3_kv::kSuper64Group));
+                const size_t leaf_b = static_cast<size_t>((uint64_t) np * 32ull);
+                const size_t sup_b = static_cast<size_t>((uint64_t) ns64 * 32ull);
+                for (uint64_t h = 0; h < hkv; ++h) {
+                    const size_t s_lo = static_cast<size_t>(h * (uint64_t) src.pr_max_pages * 8ull);
+                    const size_t d_lo = static_cast<size_t>(h * (uint64_t) dst.pr_max_pages * 8ull);
+                    const size_t s_so = static_cast<size_t>(h * (uint64_t) src.pr_max_super64 * 8ull);
+                    const size_t d_so = static_cast<size_t>(h * (uint64_t) dst.pr_max_super64 * 8ull);
+                    if (!d2d(dst.pr_lop3_leaf_sig + d_lo, src.pr_lop3_leaf_sig + s_lo, leaf_b) ||
+                        !d2d(dst.pr_lop3_super_or + d_so, src.pr_lop3_super_or + s_so, sup_b) ||
+                        !d2d(dst.pr_lop3_super_and + d_so, src.pr_lop3_super_and + s_so, sup_b) ||
+                        !d2d(dst.pr_lop3_super_sig + d_so, src.pr_lop3_super_sig + s_so, sup_b)) {
+                        (void) cudaGetLastError();
+                        return false;
+                    }
+                    if (src_2b) {
+                        if (!d2d(dst.pr_lop3_leaf_mag + d_lo, src.pr_lop3_leaf_mag + s_lo, leaf_b) ||
+                            !d2d(dst.pr_lop3_super_or_m + d_so, src.pr_lop3_super_or_m + s_so, sup_b)) {
+                            (void) cudaGetLastError();
+                            return false;
+                        }
+                    }
+                }
+                if (src_ss) {
+                    if (!d2d(dst.pr_lop3_super_surp, src.pr_lop3_super_surp, static_cast<size_t>((uint64_t) ns64 * sizeof(float)))) {
+                        (void) cudaGetLastError();
+                        return false;
+                    }
+                }
+                if (src_st) {
+                    const size_t age_b = static_cast<size_t>(hkv * (uint64_t) haro_lop3_kv::kMaxSuper64Smem * sizeof(uint8_t));
+                    if (!d2d(dst.pr_lop3_sticky_super_age, src.pr_lop3_sticky_super_age, age_b)) {
+                        (void) cudaGetLastError();
+                        return false;
+                    }
                 }
             }
         }
@@ -8947,7 +10871,7 @@ __global__ void __launch_bounds__(256, 2) splat_pr_gather_pcie_dedup_coda_kernel
 }
 
 
-// VM r75 + r106 RI-358b CoDA: Zero-Copy VRAM + CoDA Prefix-Reuse + Zero-Dup-Fill Gather producing CascSrc[].
+// VM r75 + r106 CoDA: Zero-Copy VRAM + CoDA Prefix-Reuse + Zero-Dup-Fill Gather producing CascSrc[].
 template<bool PF, bool EF>
 __global__ void __launch_bounds__(256, 2) splat_pr_gather_pcie_dedup_ind_kernel(
     const uint8_t* __restrict__ pr_host_k_dev,
@@ -9304,6 +11228,73 @@ bool haro_splat_r7f2_snapshot(const HaroSplatKvState& st, unsigned long long (&o
     if (!st.enabled || !st.cfg.page_router_host || !st.d_counts || !track_routed_pages()) return false;
     return cudaMemcpy(out,st.d_counts+4,sizeof(out),cudaMemcpyDeviceToHost)==cudaSuccess;
 }
+bool haro_splat_ri572_shadow_probe_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("HARO_QSA_SHADOW_PROBE");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+__global__ void ri572_shadow_probe_kernel(
+    const int32_t* __restrict__ cur_ids, int32_t* __restrict__ prev_ids,
+    int n_slots, int nk, int pages, int bytes, int placement,
+    const int32_t* __restrict__ uid, int nuid, int shift,
+    unsigned long long* __restrict__ cnt) {
+    constexpr int kStride = kSplatPrMaxSelPages + 1;
+    unsigned long long l_tot = 0ull, l_hit = 0ull, l_res = 0ull, l_cold_hit = 0ull;
+    for (int s = 0; s < n_slots; ++s) {
+        const int32_t* c = cur_ids + static_cast<size_t>(s) * kStride;
+        int32_t* p = prev_ids + static_cast<size_t>(s) * kStride;
+        const int nc = (c[0] > 0) ? ((c[0] <= kSplatPrMaxSelPages) ? c[0] : kSplatPrMaxSelPages) : 0;
+        const int np = (p[0] > 0) ? ((p[0] <= kSplatPrMaxSelPages) ? p[0] : kSplatPrMaxSelPages) : 0;
+        const int rh = s % nk;
+        for (int j = static_cast<int>(threadIdx.x); j < nc; j += static_cast<int>(blockDim.x)) {
+            const int pg = c[1 + j];
+            if (pg < 0 || pg >= pages) continue;
+            bool remote = (placement == 1);
+            if (placement == 2 && uid != nullptr && shift >= 0 && shift <= 40) {
+                for (int pl = 0; pl < 2; ++pl) {
+                    const size_t off = (static_cast<size_t>(pl * nk + rh) * pages + pg) * bytes;
+                    const size_t last = (off + bytes - 1) >> shift;
+                    for (size_t i = off >> shift; i <= last; ++i) {
+                        if (i < static_cast<size_t>(nuid) && uid[i]) remote |= (uid[i] & 1) != 0;
+                    }
+                }
+            }
+            bool hit = false;
+            for (int k = 0; k < np; ++k) { if (p[1 + k] == pg) { hit = true; break; } }
+            ++l_tot;
+            if (!remote) ++l_res;
+            if (hit) { ++l_hit; if (remote) ++l_cold_hit; }
+        }
+        __syncthreads();
+        for (int k = static_cast<int>(threadIdx.x); k <= nc; k += static_cast<int>(blockDim.x)) p[k] = c[k];
+        __syncthreads();
+    }
+    if (l_tot) atomicAdd(cnt + 0, l_tot);
+    if (l_hit) atomicAdd(cnt + 1, l_hit);
+    if (l_res) atomicAdd(cnt + 2, l_res);
+    if (l_cold_hit) atomicAdd(cnt + 3, l_cold_hit);
+}
+static void run_ri572_shadow_probe(const HaroSplatKvState& st, const int32_t* ids, int nb, cudaStream_t cs) {
+    if (!haro_splat_ri572_shadow_probe_enabled() || !st.pr_shadow_prev_sel || !st.pr_shadow_cnt) return;
+    const bool vmm = st.pr_cow != nullptr;
+    const bool flat = st.pr_host_k_dev && st.pr_host_v_dev &&
+        st.pr_host_v_dev == st.pr_host_k_dev + size_t(st.pr_max_pages) * st.n_head_kv * st.pr_host_page_bytes;
+    const int mode = !flat ? -1 : vmm ? 2 :
+        st.pr_pages_vram && !st.pr_host_pinned && st.pr_host_k_dev == st.pr_pages_vram ? 0 :
+        st.pr_host_pinned && !st.pr_pages_vram ? 1 : -1;
+    ri572_shadow_probe_kernel<<<1u, 32u, 0, cs>>>(
+        ids, st.pr_shadow_prev_sel, nb * st.n_head_kv, st.n_head_kv,
+        int(st.pr_max_pages), int(st.pr_host_page_bytes), mode,
+        vmm ? haro_cow::uid_dev(st) : nullptr, vmm ? haro_cow::uid_count(st) : 0,
+        vmm ? haro_cow::chunk_shift() : 0, st.pr_shadow_cnt);
+    splat_check("ri572_shadow_probe");
+}
+bool haro_splat_ri572_shadow_probe_snapshot(const HaroSplatKvState& st, unsigned long long (&out)[4]) {
+    if (!st.enabled || !st.pr_shadow_cnt || !haro_splat_ri572_shadow_probe_enabled()) return false;
+    return cudaMemcpy(out, st.pr_shadow_cnt, sizeof(out), cudaMemcpyDeviceToHost) == cudaSuccess;
+}
 bool haro_splat_cow_device_store(const HaroSplatKvState& st) {
     if (!st.cfg.page_router_host) return true;
     if (!st.pr_host_k_dev || !st.pr_host_v_dev || st.pr_host_pinned) return false;
@@ -9528,7 +11519,11 @@ static void pr_router_phase(const HaroSplatKvState& st, const float* qb, int nb,
             nb, st.n_head_kv, st.cfg.router_topk_pages, st.cfg.router_halo,
             st.cfg.gdn_spillover ? st.cfg.gdn_spill_pages : 0, st.cfg.gdn_spill_z,
             st.cfg.pr_fair_head, sel_bm_words,
-            G.sel_ids);
+            G.sel_ids,
+            haro_splat_ri560_copy_draft_enabled() ? G.core_ids : nullptr,
+            static_cast<int32_t>(reinterpret_cast<uintptr_t>(&st) & 0xffffffffu),
+            st.page_generation,
+            st.cfg.certified_tail_eps);
         splat_check("pr_select_pages_v2");
         if (sel_shadow && G.sel_shadow != nullptr) {
             splat_pr_select_pages_kernel<<<grid_sel, 256u, 0, cs>>>(
@@ -9553,7 +11548,11 @@ static void pr_router_phase(const HaroSplatKvState& st, const float* qb, int nb,
             nb, st.n_head_kv, st.cfg.router_topk_pages, st.cfg.router_halo,
             st.cfg.gdn_spillover ? st.cfg.gdn_spill_pages : 0, st.cfg.gdn_spill_z,
             st.cfg.pr_fair_head,
-            G.sel_ids);
+            G.sel_ids,
+            haro_splat_ri560_copy_draft_enabled() ? G.core_ids : nullptr,
+            static_cast<int32_t>(reinterpret_cast<uintptr_t>(&st) & 0xffffffffu),
+            st.page_generation,
+            st.cfg.certified_tail_eps);
         splat_check("pr_select_pages");
     }
     if (use_sticky && st.pr_lop3_sticky_super_age != nullptr) {
@@ -9570,6 +11569,7 @@ static void pr_router_phase(const HaroSplatKvState& st, const float* qb, int nb,
             use_lop3 ? 1 : 0);
     }
     count_routed(st,G.sel_ids,nb,cs);
+    run_ri572_shadow_probe(st, G.sel_ids, nb, cs);
     (void) r0;
 }
 
@@ -9583,6 +11583,51 @@ bool haro_splat_cow_route(const HaroSplatKvState& st, const float* q, int rows, 
     return cudaMemcpy2DAsync(selections,stride_bytes,g_pr_stage.sel_ids,bytes,bytes,rows,
                              cudaMemcpyDeviceToDevice,cs)==cudaSuccess;
 }
+bool haro_splat_ri560_copy_core_ids_d2h(const HaroSplatKvState& st, int32_t* host_dst36,
+                                        int32_t* owner_out, uint64_t* gen_out, void* stream) {
+    if (!haro_splat_ri560_copy_draft_enabled() || !st.enabled || !st.cfg.page_router_host ||
+        !g_pr_stage.core_ids || !host_dst36) return false;
+    // Non-blocking 2-slot event-polled pinned D2H ring: ZERO cudaStreamSynchronize stalls!
+    static int32_t* s_pinned[2] = {nullptr, nullptr};
+    static cudaEvent_t s_ev[2] = {nullptr, nullptr};
+    static int32_t s_owner[2] = {0, 0};
+    static uint64_t s_gen[2] = {0ull, 0ull};
+    static bool s_inflight[2] = {false, false};
+    static int s_cur = 0;
+    for (int i = 0; i < 2; ++i) {
+        if (s_pinned[i] == nullptr && cudaHostAlloc(&s_pinned[i], 36u * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (s_ev[i] == nullptr && cudaEventCreateWithFlags(&s_ev[i], cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    bool got_ready = false;
+    const int prev = s_cur ^ 1;
+    if (s_inflight[prev] && cudaEventQuery(s_ev[prev]) == cudaSuccess) {
+        for (int i = 0; i < 36; ++i) host_dst36[i] = s_pinned[prev][i];
+        if (owner_out != nullptr) *owner_out = s_owner[prev];
+        if (gen_out != nullptr) *gen_out = s_gen[prev];
+        s_inflight[prev] = false;
+        got_ready = true;
+    }
+    const auto cs = static_cast<cudaStream_t>(stream);
+    if (!s_inflight[s_cur] || cudaEventQuery(s_ev[s_cur]) == cudaSuccess) {
+        s_inflight[s_cur] = false;
+        if (cudaMemcpyAsync(s_pinned[s_cur], g_pr_stage.core_ids, 36u * sizeof(int32_t), cudaMemcpyDeviceToHost, cs) == cudaSuccess &&
+            cudaEventRecord(s_ev[s_cur], cs) == cudaSuccess) {
+            s_owner[s_cur] = static_cast<int32_t>(reinterpret_cast<uintptr_t>(&st) & 0xffffffffu);
+            s_gen[s_cur] = st.page_generation;
+            s_inflight[s_cur] = true;
+            s_cur ^= 1;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    return got_ready;
+}
 
 static void pr_gather_phase(const HaroSplatKvState& st, int nb, PrGlobalStage& G, cudaStream_t cs) {
     const dim3 grid_dma((unsigned) kSplatPrMaxSelPages, (unsigned) (nb * st.n_head_kv), 1u);
@@ -9593,6 +11638,7 @@ static void pr_gather_phase(const HaroSplatKvState& st, int nb, PrGlobalStage& G
         return !(v != nullptr && v[0] == '0');
     }();
     const haro_coda::DeviceView coda = r7f_view(st);
+    const bool ri419_ef = g_ri419_splat_evict_first.load(std::memory_order_relaxed);
     if (st.pr_shadow != nullptr && st.pr_host_pinned != nullptr) {
         const auto* sh = static_cast<const HaroSplatShadowState*>(st.pr_shadow);
         if (page_dedup && nb > 1 && G.dup_src != nullptr) {
@@ -9602,7 +11648,7 @@ static void pr_gather_phase(const HaroSplatKvState& st, int nb, PrGlobalStage& G
                 sh->d_ids, sh->d_cnt, sh->d_active_bank,
                 sh->d_last_sel, sh->d_stats,
                 G.sel_ids, nb, st.n_head_kv, st.pr_max_pages, st.pr_use_q3,
-                G.stage_k, G.stage_v, G.dup_src);
+                G.stage_k, G.stage_v, G.dup_src, ri419_ef);
             splat_check("pr_gather_shadow_dedup");
             splat_pr_gather_dup_fill_kernel<<<grid_dma, 256u, 0, cs>>>(
                 G.sel_ids, G.dup_src, nb, st.n_head_kv, st.pr_use_q3,
@@ -9615,7 +11661,7 @@ static void pr_gather_phase(const HaroSplatKvState& st, int nb, PrGlobalStage& G
                 sh->d_ids, sh->d_cnt, sh->d_active_bank,
                 sh->d_last_sel, sh->d_stats,
                 G.sel_ids, nb, st.n_head_kv, st.pr_max_pages, st.pr_use_q3,
-                G.stage_k, G.stage_v);
+                G.stage_k, G.stage_v, ri419_ef);
         }
     } else if (page_dedup && nb > 1 && G.dup_src != nullptr) {
         if (coda.cache_active || coda.stats != nullptr) {
@@ -9641,7 +11687,7 @@ static void pr_gather_phase(const HaroSplatKvState& st, int nb, PrGlobalStage& G
             splat_pr_gather_pcie_dedup_kernel<<<grid_dma, 256u, 0, cs>>>(
                 st.pr_host_k_dev, st.pr_host_v_dev, G.sel_ids,
                 nb, st.n_head_kv, st.pr_max_pages, st.pr_use_q3,
-                G.stage_k, G.stage_v, G.dup_src);
+                G.stage_k, G.stage_v, G.dup_src, ri419_ef);
             splat_check("pr_gather_pcie_dedup");
         }
         splat_pr_gather_dup_fill_kernel<<<grid_dma, 256u, 0, cs>>>(
@@ -9652,7 +11698,7 @@ static void pr_gather_phase(const HaroSplatKvState& st, int nb, PrGlobalStage& G
         splat_pr_gather_pcie_kernel<<<grid_dma, 256u, 0, cs>>>(
             st.pr_host_k_dev, st.pr_host_v_dev, G.sel_ids,
             nb, st.n_head_kv, st.pr_max_pages, st.pr_use_q3,
-            G.stage_k, G.stage_v);
+            G.stage_k, G.stage_v, ri419_ef);
     }
     if (time_dma) splat_takt_stamp_end_kernel<<<1u, 1u, 0, cs>>>(g_takt_dma.d_buf);
     splat_check("pr_gather_pcie");
@@ -9660,7 +11706,7 @@ static void pr_gather_phase(const HaroSplatKvState& st, int nb, PrGlobalStage& G
 
 static void pr_attend_phase(const HaroSplatKvState& st, const float* qb, const int32_t* sb, int step_stride,
                             haro::tree::SplatTile tm, int nb, const QsaShapes& s, PrGlobalStage& G, float* ob,
-                            cudaStream_t cs) {
+                            cudaStream_t cs,Ri716Meter* meter=nullptr) {
     const dim3 grid_att_s((unsigned) kSplatPrAttSplits, (unsigned) (nb * st.n_head_kv), 1u);
     static const bool att_v2 = [] {
         const char* v = std::getenv("HARO_SPLAT_ATTEND_V2");
@@ -9683,6 +11729,7 @@ static void pr_attend_phase(const HaroSplatKvState& st, const float* qb, const i
                 st.cfg.sink_len, st.cfg.hot_cap, st.pr_use_q3, st.cfg.cold_nope,
                 G.att_scratch);
             splat_check("pr_attend_split_v2_s32");
+            if (meter) meter->begin(Ri716Meter::Merge);
             splat_pr_attend_merge_kernel<32><<<grid_att_m, 256u, 0, cs>>>(G.att_scratch, nb, (int) s.n_head, ob);
         } else {
             splat_pr_attend_v2_launch<16>(haro_splat_attend_inflight(), grid_ns, cs,
@@ -9693,6 +11740,7 @@ static void pr_attend_phase(const HaroSplatKvState& st, const float* qb, const i
                 st.cfg.sink_len, st.cfg.hot_cap, st.pr_use_q3, st.cfg.cold_nope,
                 G.att_scratch);
             splat_check("pr_attend_split_v2_s16");
+            if (meter) meter->begin(Ri716Meter::Merge);
             splat_pr_attend_merge_kernel<16><<<grid_att_m, 256u, 0, cs>>>(G.att_scratch, nb, (int) s.n_head, ob);
         }
         splat_check("pr_attend_merge_ns");
@@ -9715,7 +11763,7 @@ static void pr_attend_phase(const HaroSplatKvState& st, const float* qb, const i
     }
     const bool att_v3 = r7f_v3(st) && (int) s.n_head / std::max(1, st.n_head_kv) <= 8;
     if (att_v3) {
-        splat_pr_attend_split_v3_kernel<<<grid_att_s, 256u, 0, cs>>>(
+        splat_pr_attend_split_v3_kernel<false><<<grid_att_s, 256u, 0, cs>>>(
             qb, st.hot_sink_k, st.hot_sink_v, st.hot_ring_k, st.hot_ring_v,
             G.stage_k, G.stage_v, G.sel_ids,
             st.d_counts, sb, step_stride, tm,
@@ -9766,6 +11814,7 @@ static void pr_attend_phase(const HaroSplatKvState& st, const float* qb, const i
             G.att_scratch);
         splat_check("pr_attend_split");
     }
+    if (meter) meter->begin(Ri716Meter::Merge);
     splat_pr_attend_merge_kernel<kSplatPrAttSplits><<<grid_att_m, 256u, 0, cs>>>(
         G.att_scratch, nb, (int) s.n_head, ob);
     splat_check("pr_attend_merge");
@@ -9774,13 +11823,154 @@ static void pr_attend_phase(const HaroSplatKvState& st, const float* qb, const i
 namespace {
 static void pr_attend_ind_phase(const HaroSplatKvState& st, const float* qb, const int32_t* sb, int step_stride, int nb,
                                 const QsaShapes& s, PrGlobalStage& G, const CascSrc* src, const int32_t* nsel, float* ob,
-                                cudaStream_t cs);
+                                cudaStream_t cs,Ri716Meter* meter=nullptr);
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+// Resolve the same family as pr_attend_phase before any partial is written.
+enum class Cold740 { Unsupported, V2, ScaleShift, V3, Indirect };
+static Cold740 select740(const HaroSplatKvState& st,int ns,const CascSrc* pages) {
+    if (pages) return ns==16 || ns==32 ? Cold740::Indirect : Cold740::Unsupported;
+    if (ns==8) {
+        if (r7f_v3(st)) return Cold740::V3;
+        const char* v2=std::getenv("HARO_SPLAT_ATTEND_V2");
+        if (v2 && v2[0]=='0') return Cold740::Unsupported;
+    } else if (ns!=16 && ns!=32) return Cold740::Unsupported;
+    return haro_scaleshift_q4_on() ? Cold740::ScaleShift : Cold740::V2;
+}
+template<int NS>
+static bool r734_route(const HaroSplatKvState&,const float*,const int32_t*,int,int,PrGlobalStage&,
+                       const CascSrc*,float*,cudaStream_t,Ri716Meter&,Cold740);
+#endif
 }  // namespace
+
+// The prefill tile is linear (no tree or shadow). One CTA owns
+// one (row, KV head, split). Four warps cover eight Q heads. HW_INVARIANT:
+// a warp has 32 lanes, each holding two groups of four of the 256 columns.
+// Each source vector is decoded once per warp. Never share running state.
+template<int NS>
+__global__ void __launch_bounds__(128) ri718_tail2_kernel(
+        const float* q,const uint16_t* sk,const uint16_t* sv,
+        const uint16_t* rk,const uint16_t* rv,const uint8_t* pk,const uint8_t* pv,
+        const CascSrc* src,const int32_t* ids,const int32_t* counts,
+        const int32_t* steps,int stride,int sink,int cap,bool q3,bool nope,float* partial) {
+    static_assert(NS==8 || NS==16 || NS==32,"HW_INVARIANT: caller's partial/merge ABI");
+    const int split=int(blockIdx.x), rh=int(blockIdx.y), row=rh>>1, kv=rh&1;
+    const int warp=int(threadIdx.x)>>5, lane=int(threadIdx.x)&31;
+    const int first=kv*8+2*warp, blk=lane>>2, sub=lane&3, d=blk*32+4*sub;
+    const int n=ids[size_t(rh)*(kSplatPrMaxSelPages+1)];
+    const int pos=steps[size_t(row)*stride+kStepPos], cold=counts[2];
+    if (n<0 || n>kSplatPrMaxSelPages || pos<0 || pos==INT32_MAX ||
+        sink<0 || cold<sink || cap<=0 || pos+1-cold>cap) {
+        asm volatile("trap;");
+        return;
+    }
+    float qr[2][8],a[2][8],m[2],l[2];
+    #pragma unroll
+    for (int h=0;h<2;++h) {
+        const float* p=q+(size_t(row)*16+first+h)*256;
+        #pragma unroll
+        for (int i=0;i<8;++i) {
+            qr[h][i]=p[d+(i&3)+(i>=4 ? 16 : 0)];
+            a[h][i]=0.f;
+        }
+        m[h]=-1e30f;
+        l[h]=0.f;
+    }
+    auto consume=[&](const float k[8],const float v[8],bool page) {
+        const float mask=(page && nope && blk<4) ? 0.f : 1.f;
+        const float scale=(page && nope) ? (1.f/16.f)*1.41421356f : 1.f/16.f;
+        float dots[2]={0.f,0.f};
+        #pragma unroll
+        for (int i=0;i<8;++i) {
+            #pragma unroll
+            for (int h=0;h<2;++h) dots[h]=fmaf(qr[h][i]*mask,k[i],dots[h]);
+        }
+        #pragma unroll
+        for (int off=16;off>0;off>>=1) {
+            #pragma unroll
+            for (int h=0;h<2;++h)
+                dots[h]+=__shfl_xor_sync(0xffffffffu,dots[h],off);
+        }
+        #pragma unroll
+        for (int h=0;h<2;++h) {
+            const float z=dots[h]*scale, next=fmaxf(m[h],z);
+            const float alpha=__expf(m[h]-next), beta=__expf(z-next);
+            #pragma unroll
+            for (int i=0;i<8;++i) a[h][i]=fmaf(a[h][i],alpha,beta*v[i]);
+            l[h]=fmaf(l[h],alpha,beta);
+            m[h]=next;
+        }
+    };
+    // Same selected order as v2ind. Never form a base preceding a page.
+    const size_t pitch=q3 ? 112u : 144u;
+    const int ct=n*64, rc=(ct+NS-1)/NS, end=min(ct,(split+1)*rc);
+    for (int t=split*rc;t<end;) {
+        const size_t page=size_t(rh)*kSplatPrMaxSelPages+(t>>6);
+        const uint8_t* kp=src ? src[page].k : pk+page*64*pitch;
+        const uint8_t* vp=src ? src[page].v : pv+page*64*pitch;
+        const int until=min(end,((t>>6)+1)*64);
+        for (;t<until;++t) {
+            float k[8],v[8];
+            const size_t offset=size_t(t&63)*pitch;
+            if (q3) {
+                load_splat_q3_8(kp+offset,blk,sub,k);
+                load_splat_q3_8(vp+offset,blk,sub,v);
+            } else {
+                splat_q4_unpack(splat_q4_fetch(kp+offset,blk,sub),k);
+                splat_q4_unpack(splat_q4_fetch(vp+offset,blk,sub),v);
+            }
+            consume(k,v,true);
+        }
+    }
+    const int fixed=min(sink,pos+1), hot=fixed+max(0,pos+1-cold);
+    const int per=hot/NS+(hot%NS!=0), start=(cold-sink)%cap;
+    const int64_t high=int64_t(split+1)*per;
+    const int last=high<hot ? int(high) : hot;
+    for (int t=split*per;t<last;++t) {
+        const bool anchor=t<fixed;
+        const int slot=anchor ? t : ri718_slot(cold,t-fixed,sink,cap,start);
+        const size_t off=(size_t(slot)*2+kv)*256;
+        float k[8],v[8];
+        load_fp16_8((anchor ? sk : rk)+off,blk,sub,k);
+        load_fp16_8((anchor ? sv : rv)+off,blk,sub,v);
+        consume(k,v,false);
+    }
+    // Same merge bytes as v2, including empty splits and planar NS=32 stats.
+    #pragma unroll
+    for (int h=0;h<2;++h) {
+        float* base=partial+(size_t(row)*16+first+h)*NS*258;
+        float* dst=base+split*(NS==32 ? 256 : 258);
+        #pragma unroll
+        for (int i=0;i<4;++i) {
+            dst[d+i]=a[h][i];
+            dst[d+i+16]=a[h][i+4];
+        }
+        if (lane==0) {
+            float* stats=NS==32 ? base+NS*256+2*split : dst+256;
+            stats[0]=m[h];
+            stats[1]=l[h];
+        }
+    }
+}
+
+template<int NS>
+static void ri718_attend(const HaroSplatKvState& st,const float* q,const int32_t* steps,
+        int stride,int nb,PrGlobalStage& g,const CascSrc* src,float* out,
+        cudaStream_t cs,Ri716Meter* meter) {
+    ri718_tail2_kernel<NS><<<dim3(NS,nb*2),128,0,cs>>>(
+        q,st.hot_sink_k,st.hot_sink_v,st.hot_ring_k,st.hot_ring_v,g.stage_k,g.stage_v,
+        src,g.sel_ids,st.d_counts,steps,stride,st.cfg.sink_len,st.cfg.hot_cap,
+        st.pr_use_q3,st.cfg.cold_nope,g.att_scratch);
+    splat_check("RI718 tail split");
+    if (meter) { meter->head2_rows+=nb; meter->begin(Ri716Meter::Merge); }
+    splat_pr_attend_merge_kernel<NS><<<dim3(nb,16),256,0,cs>>>(g.att_scratch,nb,16,out);
+    splat_check("RI718 tail merge");
+}
 
 static void splat_attn_decode_impl(const HaroSplatKvState& st, const float* q_f32,
                                    const int32_t* step_dev, int step_stride, int n_rows,
                                    const int32_t* tree_meta, const QsaShapes& s,
-                                   float* scratch, float* out_f32, void* stream, PrGlobalStage& G, P97View pf = {}) {
+                                   float* scratch, float* out_f32, void* stream, PrGlobalStage& G, P97View pf = {},
+                                   Ri716Meter* meter=nullptr,bool tail_split=false,bool tail734=false) {
     if (!st.enabled || n_rows <= 0) return;
     cudaStream_t cs = (cudaStream_t) stream;
     if (st.cfg.page_router_host) {
@@ -9792,8 +11982,10 @@ static void splat_attn_decode_impl(const HaroSplatKvState& st, const float* q_f3
             const int32_t* sb = step_dev + (size_t) r0 * (size_t) step_stride;
             const haro::tree::SplatTile tm{tree_meta, r0};
 
+            if (meter) meter->begin(Ri716Meter::Route);
             pr_router_phase(st, qb, nb, r0, s, G, cs);
 
+            if (meter) meter->begin(Ri716Meter::Retrieve);
             static const bool r75_splat_zc = [] {
                 const char* e = std::getenv("HARO_R75_SPLAT_ZERO_COPY");
                 return !(e != nullptr && e[0] == '0');
@@ -9803,6 +11995,61 @@ static void splat_attn_decode_impl(const HaroSplatKvState& st, const float* q_f3
             const haro_coda::DeviceView coda_v = r7f_view(st);
             const size_t page_b = st.pr_use_q3 ? 7168ull : 9216ull;
             const int att_ns = haro_splat_attend_splits();
+            // Selection trees do not confer a causal certificate. Non-null branch metadata stays scalar.
+            const bool want_hot=tail734;
+            const bool want_two_heads=tail_split && !want_hot;
+            auto paired_tail=[&](const CascSrc* pages) {
+                if (meter) {
+                    if (pages) meter->ind_rows+=nb;
+                    else meter->stage_rows+=nb;
+                    meter->begin(pages ? Ri716Meter::Indirect : Ri716Meter::Staged);
+                }
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+                if (want_hot && meter) {
+                    ++meter->tries740;
+                    const bool use_lop3=haro_lop3_kv::is_enabled() && st.pr_lop3_leaf_sig;
+                    meter->lop740+=use_lop3;
+                    meter->tree740+=!use_lop3 && st.cfg.splat_tree && st.pr_tree_mu_k;
+                    if (tree_meta) ++meter->branch740;
+                    else if (s.n_head!=16 || st.n_head_kv!=2 || st.head_dim!=256) ++meter->shape740;
+                    else if (st.pr_shadow || std::getenv("HARO_SPLAT_ATTEND_SHADOW")) ++meter->shadow740;
+                    else if (nb==1) { ++meter->single734; ++meter->singleBatch740; return false; }
+                    else if (!meter->fault723) ++meter->guard740;
+                    else {
+                        const Cold740 cold=select740(st,att_ns,pages);
+                        if (cold==Cold740::Unsupported) ++meter->backend740;
+                        else {
+                            const bool ok=att_ns==32 ? r734_route<32>(st,qb,sb,step_stride,nb,G,pages,ob,cs,*meter,cold) :
+                                          att_ns==16 ? r734_route<16>(st,qb,sb,step_stride,nb,G,pages,ob,cs,*meter,cold) :
+                                                       r734_route<8>(st,qb,sb,step_stride,nb,G,pages,ob,cs,*meter,cold);
+                            if (ok) {
+                                ++meter->ns740[att_ns==8?0:att_ns==16?1:2];
+                                meter->ss740+=cold==Cold740::ScaleShift;
+                                meter->v2740+=cold==Cold740::V2;
+                                meter->v3740+=cold==Cold740::V3;
+                                meter->pairs740+=nb/2;
+                                return true;
+                            }
+                            ++meter->guard740;
+                        }
+                    }
+                    meter->declined734+=nb;
+                    return false; // one original producer, never retry with 
+                }
+#endif
+                if (!want_two_heads || tree_meta || s.n_head!=16 || st.n_head_kv!=2 || st.head_dim!=256 ||
+                    st.pr_shadow || std::getenv("HARO_SPLAT_ATTEND_SHADOW")) return false;
+                if (haro_scaleshift_q4_on()) {
+                    if (meter) ++meter->splitSS740;
+                    return false;
+                }
+                if (att_ns==32) ri718_attend<32>(st,qb,sb,step_stride,nb,G,pages,ob,cs,meter);
+                else if (att_ns==16) ri718_attend<16>(st,qb,sb,step_stride,nb,G,pages,ob,cs,meter);
+                else if (att_ns==8) ri718_attend<8>(st,qb,sb,step_stride,nb,G,pages,ob,cs,meter);
+                else return false;
+                if (meter) ++meter->legacy740;
+                return true;
+            };
             if (r75_splat_zc && tree_meta == nullptr && st.pr_shadow == nullptr && G.src_ptrs != nullptr &&
                 cow_uid != nullptr && (att_ns == 16 || att_ns == 32) &&
                 !std::getenv("HARO_SPLAT_ATTEND_SHADOW")) {
@@ -9840,12 +12087,22 @@ static void splat_attn_decode_impl(const HaroSplatKvState& st, const float* q_f3
                 }
                 if (time_dma) splat_takt_stamp_end_kernel<<<1u, 1u, 0, cs>>>(g_takt_dma.d_buf);
                 splat_check("pr_gather_pcie_dedup_ind_coda");
-                pr_attend_ind_phase(st, qb, sb, step_stride, nb, s, G, G.src_ptrs, nullptr, ob, cs);
-                if(!st.private_flight) haro_coda::commit_step(page_b, cs);
+                if (!paired_tail(G.src_ptrs))
+                    pr_attend_ind_phase(st,qb,sb,step_stride,nb,s,G,G.src_ptrs,nullptr,ob,cs,meter);
+                if (!st.private_flight) {
+                    if (meter) { meter->begin(Ri716Meter::Commit734); ++meter->commits740; }
+                    haro_coda::commit_step(page_b,cs);
+                }
+                if (meter) meter->begin(Ri716Meter::Tail);
             } else {
                 pr_gather_phase(st, nb, G, cs);
-                pr_attend_phase(st, qb, sb, step_stride, tm, nb, s, G, ob, cs);
-                if(!st.private_flight) haro_coda::commit_step(page_b, cs);
+                if (!paired_tail(nullptr))
+                    pr_attend_phase(st,qb,sb,step_stride,tm,nb,s,G,ob,cs,meter);
+                if (!st.private_flight) {
+                    if (meter) { meter->begin(Ri716Meter::Commit734); ++meter->commits740; }
+                    haro_coda::commit_step(page_b,cs);
+                }
+                if (meter) meter->begin(Ri716Meter::Tail);
             }
         }
         return;
@@ -9990,7 +12247,7 @@ namespace {
 // selection t >> 6, the stage layout v2 reads; the loads, the arithmetic, its order and the split bounds are v2's, so
 // the partials are bit-identical to v2's on a stage holding the same pages. n_sel_tab (nullptr: sel_ids' counts) gives
 // the routed page count of each (row, KV head) instead.
-template <int NS, int GT = 8, int GHT = 4>
+template <int NS, int GT = 8, int GHT = 4, bool ColdPairs=false>
 __global__ void splat_pr_attend_split_v2ind_kernel(
     const float* __restrict__ q_f32,
     const uint16_t* __restrict__ hot_sink_k, const uint16_t* __restrict__ hot_sink_v,
@@ -10138,20 +12395,19 @@ __global__ void splat_pr_attend_split_v2ind_kernel(
     const int hot_lo = max(sink_len, cold_end);
     const int n_ring = max(0, eff_end - hot_lo + 1);
     const int n_hot_base = sink_lim + n_ring;
-    const int n_hot_tot = n_hot_base + span.extra;
+    const int n_hot_tot = (ColdPairs && row<(n_rows&~1)) ? 0 : n_hot_base + span.extra;
 
     const int h_per = (n_hot_tot + NS - 1) / NS;
     const int h_lo = split * h_per;
     const int h_hi = min(n_hot_tot, h_lo + h_per);
+    if (hot_cap<=0 || hot_lo<sink_len) { asm volatile("trap;"); return; }
     const int ring_start = (hot_lo - sink_len) % hot_cap;
     auto hot_ptrs = [&](int hi, const uint16_t*& kp, const uint16_t*& vp) {
         if (hi < sink_lim) {
             const size_t off = ((size_t) hi * (size_t) n_kv + (size_t) h_kv) * 256ull;
             kp = hot_sink_k + off; vp = hot_sink_v + off;
         } else if (hi < n_hot_base) {
-            const int p = hot_lo + (hi - sink_lim);
-            const int offset = ring_start + (hi - sink_lim);
-            const int slot = offset < hot_cap ? offset : (offset - hot_cap);
+            const int slot = ri718_slot(hot_lo,hi-sink_lim,sink_len,hot_cap,ring_start);
             const size_t off = ((size_t) slot * (size_t) n_kv + (size_t) h_kv) * 256ull;
             kp = hot_ring_k + off; vp = hot_ring_v + off;
         } else {
@@ -10234,22 +12490,77 @@ __global__ void splat_pr_attend_split_v2ind_kernel(
 }
 
 // VM r61 b16: v2ind at NS splits, tokens in flight as b13's v2 launch (8, or 16 with HARO_SPLAT_ATTEND_INFLIGHT=16)
-template <int NS>
+template <int NS, bool ColdPairs=false>
 static void splat_pr_attend_v2ind_launch(int inflight, dim3 grid, cudaStream_t cs, const float* q, const uint16_t* snk,
                                          const uint16_t* snv, const uint16_t* rk, const uint16_t* rv, const CascSrc* src,
                                          const int32_t* sel, const int32_t* nsel, const int32_t* cnt, const int32_t* step,
                                          int step_stride, int nb, int n_head, int n_kv, int sink_len, int hot_cap,
                                          bool q3, bool cold_nope, float* out) {
     if (inflight == 16)
-        splat_pr_attend_split_v2ind_kernel<NS, 16, 8><<<grid, 256u, 0, cs>>>(q, snk, snv, rk, rv, src, sel, nsel, cnt, step,
+        splat_pr_attend_split_v2ind_kernel<NS, 16, 8, ColdPairs><<<grid, 256u, 0, cs>>>(q, snk, snv, rk, rv, src, sel, nsel, cnt, step,
                                                                              step_stride, nullptr, nb, n_head, n_kv,
                                                                              sink_len, hot_cap, q3, cold_nope, out);
     else
-        splat_pr_attend_split_v2ind_kernel<NS, 8, 4><<<grid, 256u, 0, cs>>>(q, snk, snv, rk, rv, src, sel, nsel, cnt, step,
+        splat_pr_attend_split_v2ind_kernel<NS, 8, 4, ColdPairs><<<grid, 256u, 0, cs>>>(q, snk, snv, rk, rv, src, sel, nsel, cnt, step,
                                                                             step_stride, nullptr, nb, n_head, n_kv,
                                                                             sink_len, hot_cap, q3, cold_nope, out);
 }
 
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+template<int NS>
+static bool r734_route(const HaroSplatKvState& st,const float* q,const int32_t* steps,
+        int stride,int nb,PrGlobalStage& g,const CascSrc* pages,float* out,cudaStream_t cs,Ri716Meter& meter,Cold740 cold) {
+    if ((pages!=nullptr)!=(cold==Cold740::Indirect) || cold==Cold740::Unsupported ||
+        (cold==Cold740::V3 && NS!=8)) return false;
+    // HW_INVARIANT: keep the existing page batch and split scratch ABI.
+    static_assert(NS==8 || NS==16 || NS==32);
+    const int sink=st.cfg.sink_len,cap=st.cfg.hot_cap;
+    const auto *sk=st.hot_sink_k,*sv=st.hot_sink_v,*rk=st.hot_ring_k,*rv=st.hot_ring_v;
+    if (nb<2 || nb>kSplatPrMaxBatch || stride<=kStepPos || cap<=0 || sink<0 ||
+        !ri716_span(steps,nb,size_t(stride)*4) || !ri716_span(st.d_counts,3,4) ||
+        !ri716_span(q,nb,16384) || !ri716_span(out,nb,16384) || !r723_aligned(q) ||
+        !ri716_span(g.att_scratch,nb,16u*NS*258*4) || !ri716_span(g.sel_ids,nb,8u*(kSplatPrMaxSelPages+1)) ||
+        !ri716_span(rk,cap,1024) || !ri716_span(rv,cap,1024) || !r723_aligned(rk) || !r723_aligned(rv) ||
+        (sink && (!ri716_span(sk,sink,1024) || !ri716_span(sv,sink,1024) ||
+                  !r723_aligned(sk) || !r723_aligned(sv))) ||
+        (!pages && (!g.stage_k || !g.stage_v))) return false;
+    const bool rn=haro::v095::ri708().rn734;
+    if (!(rn ? r734_limit<17>(ri734_tail<true>,"tail",0,true,128,sizeof(R723Tile))
+             : r734_limit<16>(ri734_tail<false>,"tail",0,false,128,sizeof(R723Tile)))) return false;
+    const dim3 grid(NS,2*nb);
+    const bool q3=st.pr_use_q3,nope=st.cfg.cold_nope;
+    if (pages) {
+        if constexpr (NS==8) return false;
+        else splat_pr_attend_v2ind_launch<NS,true>(haro_splat_attend_inflight(),grid,cs,q,sk,sv,rk,rv,
+            pages,g.sel_ids,nullptr,st.d_counts,steps,stride,nb,16,2,sink,cap,q3,nope,g.att_scratch);
+        ++meter.direct734;
+    } else {
+        const haro::tree::SplatTile tm{nullptr,0};
+        if (cold==Cold740::V3) {
+            splat_pr_attend_split_v3_kernel<true><<<grid,256,0,cs>>>(q,sk,sv,rk,rv,
+                g.stage_k,g.stage_v,g.sel_ids,st.d_counts,steps,stride,tm,nb,16,2,sink,cap,q3,nope,g.att_scratch);
+        } else {
+            splat_pr_attend_v2_launch<NS,true>(haro_splat_attend_inflight(),grid,cs,q,sk,sv,rk,rv,
+                g.stage_k,g.stage_v,g.sel_ids,st.d_counts,steps,stride,tm,nb,16,2,sink,cap,q3,nope,g.att_scratch,
+                cold==Cold740::ScaleShift);
+        }
+        ++meter.staged734;
+    }
+    splat_check("RI734 split cold");
+    // Exclusive hot time excludes route, gather, cold and the final scalar reduction.
+    meter.begin(Ri716Meter::Hot734);
+    const dim3 hot(nb/2,2,NS);
+    if (rn) ri734_tail<true><<<hot,128,0,cs>>>(q,sk,sv,rk,rv,st.d_counts,steps,stride,sink,cap,g.att_scratch,meter.fault723);
+    else ri734_tail<false><<<hot,128,0,cs>>>(q,sk,sv,rk,rv,st.d_counts,steps,stride,sink,cap,g.att_scratch,meter.fault723);
+    splat_check("RI734 full-span hot");
+    ++meter.hot734;
+    meter.single734+=nb%2;
+    meter.begin(Ri716Meter::Merge);
+    splat_pr_attend_merge_kernel<NS><<<dim3(nb,16),256,0,cs>>>(g.att_scratch,nb,16,out);
+    splat_check("RI734 merge");
+    return true;
+}
+#endif
 }  // namespace
 
 // ================================================================================================================
@@ -10702,7 +13013,7 @@ CascGlobal& cascg() { static CascGlobal& x = *new CascGlobal; return x; }   // n
 // count (16 or 32): b13's v2 launch at that count, with the same arguments, then b13's merge
 static void pr_attend_ind_phase(const HaroSplatKvState& st, const float* qb, const int32_t* sb, int step_stride, int nb,
                                 const QsaShapes& s, PrGlobalStage& G, const CascSrc* src, const int32_t* nsel, float* ob,
-                                cudaStream_t cs) {
+                                cudaStream_t cs,Ri716Meter* meter) {
     const int att_ns = haro_splat_attend_splits();
     const dim3 grid_ns((unsigned) att_ns, (unsigned) (nb * st.n_head_kv), 1u);
     const dim3 grid_m((unsigned) nb, (unsigned) s.n_head, 1u);
@@ -10712,6 +13023,7 @@ static void pr_attend_ind_phase(const HaroSplatKvState& st, const float* qb, con
                                          step_stride, nb, (int) s.n_head, st.n_head_kv, st.cfg.sink_len,
                                          st.cfg.hot_cap, st.pr_use_q3, st.cfg.cold_nope, G.att_scratch);
         splat_check("pr_attend_split_v2ind_s32");
+        if (meter) meter->begin(Ri716Meter::Merge);
         splat_pr_attend_merge_kernel<32><<<grid_m, 256u, 0, cs>>>(G.att_scratch, nb, (int) s.n_head, ob);
     } else {
         splat_pr_attend_v2ind_launch<16>(haro_splat_attend_inflight(), grid_ns, cs, qb, st.hot_sink_k, st.hot_sink_v,
@@ -10719,6 +13031,7 @@ static void pr_attend_ind_phase(const HaroSplatKvState& st, const float* qb, con
                                          step_stride, nb, (int) s.n_head, st.n_head_kv, st.cfg.sink_len,
                                          st.cfg.hot_cap, st.pr_use_q3, st.cfg.cold_nope, G.att_scratch);
         splat_check("pr_attend_split_v2ind_s16");
+        if (meter) meter->begin(Ri716Meter::Merge);
         splat_pr_attend_merge_kernel<16><<<grid_m, 256u, 0, cs>>>(G.att_scratch, nb, (int) s.n_head, ob);
     }
     splat_check("pr_attend_merge_ind");
@@ -11364,7 +13677,7 @@ void haro_splat_kv_attn_decode_coalesced_cuda(const HaroSplatCoalesceRun* runs, 
                 st.cfg.gdn_spillover ? st.pr_spill_vals : nullptr,
                 s_stats, nb, n_kv, st.cfg.router_topk_pages, st.cfg.router_halo,
                 st.cfg.gdn_spillover ? st.cfg.gdn_spill_pages : 0, st.cfg.gdn_spill_z,
-                st.cfg.pr_fair_head, sel_bm_words, dst_sel);
+                st.cfg.pr_fair_head, sel_bm_words, dst_sel, nullptr, 0, 0ull, st.cfg.certified_tail_eps);
             splat_check("pr_coal_select_v2");
         } else {
             splat_pr_select_pages_kernel<<<grid_sel, 256u, 0, cs>>>(
@@ -11373,7 +13686,7 @@ void haro_splat_kv_attn_decode_coalesced_cuda(const HaroSplatCoalesceRun* runs, 
                 st.cfg.gdn_spillover ? st.pr_spill_vals : nullptr,
                 s_stats, nb, n_kv, st.cfg.router_topk_pages, st.cfg.router_halo,
                 st.cfg.gdn_spillover ? st.cfg.gdn_spill_pages : 0, st.cfg.gdn_spill_z,
-                st.cfg.pr_fair_head, dst_sel);
+                st.cfg.pr_fair_head, dst_sel, nullptr, 0, 0ull, st.cfg.certified_tail_eps);
             splat_check("pr_coal_select");
         }
         count_routed(st,dst_sel,nb,cs);
@@ -11472,6 +13785,11 @@ void splat_prefetch_begin(SplatPrefetch& x, const HaroSplatKvState& st, int64_t 
         !st.pr_host_k_dev || !st.pr_host_v_dev || !st.pr_spill_pages || !st.pr_spill_vals ||
         !st.pr_surp_stats || !st.d_counts || st.cfg.gdn_spill_pages<=0 || st.n_head_kv<=0 ||
         !cp || cp==cs || T<=0 || p0<0) return;
+    if (haro::v095::ri708().protected_prefill()) {
+        ri716_owner(cs);
+        if (!ri716_fits(st,st.host_cold_end,p0,T,T))
+            throw std::runtime_error("RI716 prefetch extent");
+    }
     cudaStreamCaptureStatus capture;
     if (cudaStreamIsCapturing(cs,&capture)!=cudaSuccess || capture!=cudaStreamCaptureStatusNone) return;
     const int h=st.n_head_kv;
@@ -11499,11 +13817,13 @@ void splat_prefetch_begin(SplatPrefetch& x, const HaroSplatKvState& st, int64_t 
     splat_pr_stage_prefill_spill_kernel<<<1,1,0,cp>>>(st.d_counts,st.pr_spill_pages,st.pr_spill_vals,
         st.pr_surp_stats,h,st.cfg.gdn_spill_pages,st.cfg.gdn_spill_z,st.cfg.pr_fair_head,sel,cap);
     splat_check("prefill spill select");
+    if (haro::v095::ri708().protected_prefill()) ri716_check(st,cp,p0,sel,cap);
     splat_pr_gather_pcie_kernel<<<dim3(cap,h),256,0,cp>>>(st.pr_host_k_dev,st.pr_host_v_dev,sel,1,h,
         st.pr_max_pages,false,sk,sk+plane);
     splat_check("prefill spill prefetch");
     pf_event_ok(cudaEventRecord(static_cast<cudaEvent_t>(x.done),cp));
     haro::v095::trace("q4_prefetch",T,cap);
+    x.stage_cap723=cap;
     x.owner=&st; x.generation=st.page_generation; x.position=p0; x.rows=T;
 }
 
@@ -11511,35 +13831,68 @@ void haro_splat_kv_prefill_attn_cuda(const HaroSplatKvState& st, const float* q_
                                      int64_t p0, int64_t T, bool is_tail_chunk,
                                      const QsaShapes& s, float* out_f32, void* stream,
                                      float* scratch, const int32_t* steps_dev,
-                                     int step_stride, int max_scratch_rows, SplatPrefetch* prefetch) {
+                                     int step_stride, int max_scratch_rows, SplatPrefetch* prefetch, Ri716Meter* meter) {
     if (!st.enabled || T <= 0) return;
     if (st.cfg.page_router_host) {
         cudaStream_t cs = (cudaStream_t) stream;
+        const bool guard=haro::v095::ri708().protected_prefill();
+        if (st.cfg.hot_cap<=0 || st.host_cold_end<st.cfg.sink_len)
+            throw std::runtime_error("RI718 invalid ring in attention");
+        if (meter) {
+            const int64_t c=st.host_cold_end;
+            const long long live=std::max<int64_t>(0,p0+T-c);
+            meter->peak_live=std::max(meter->peak_live,live);
+            const long long raw=live ? (c-st.cfg.sink_len)%st.cfg.hot_cap+live-1 : 0;
+            meter->peak_raw=std::max(meter->peak_raw,raw);
+            meter->min_ring=std::min(meter->min_ring,st.cfg.hot_cap);
+        }
+        if (guard) {
+            ri716_owner(cs);
+            if (!ri716_fits(st,st.host_cold_end,p0,T,T) || !q_f32 || !out_f32 ||
+                st.head_dim!=256 || s.head_dim!=st.head_dim || s.n_head_kv!=st.n_head_kv ||
+                !ri716_span(q_f32,T,size_t(s.n_head)*256*4) ||
+                !ri716_span(out_f32,T,size_t(s.n_head)*256*4))
+                throw std::runtime_error("RI716 invalid attention view");
+            if (st.cfg.gdn_spillover && st.cfg.gdn_spill_pages>0 &&
+                (st.pr_spill_pages || st.pr_spill_vals || st.pr_surp_stats) &&
+                !(st.pr_spill_pages && st.pr_spill_vals && st.pr_surp_stats))
+                throw std::runtime_error("RI716 partial spill descriptor");
+        }
         auto* stage_k=g_pr_stage.stage_k;
         auto* stage_v=g_pr_stage.stage_v;
         auto* selected=g_pr_stage.sel_ids;
         bool received=false;
+        int stage_cap723=kSplatPrPfSpillMaxPages;
         if (prefetch && prefetch->owner) {
+            if (guard && (!prefetch->done || !prefetch->storage))
+                throw std::runtime_error("RI716 missing producer");
+            if (meter) meter->begin(Ri716Meter::Wait);
             pf_event_ok(cudaStreamWaitEvent(cs,static_cast<cudaEvent_t>(prefetch->done),0));
-            received=haro::v095::same_pages(prefetch->owner,&st,prefetch->generation,st.page_generation,
+            received=!st.pr_use_q3 && prefetch->stage_cap723>0 && prefetch->stage_cap723<=kSplatPrPfSpillMaxPages && haro::v095::same_pages(prefetch->owner,&st,prefetch->generation,st.page_generation,
             prefetch->position,p0,prefetch->rows,T,prefetch->heads,st.n_head_kv);
+            if (meter && !received) ++meter->restaged;
             prefetch->owner=nullptr;
             if (received) {
+                stage_cap723=prefetch->stage_cap723;
                 stage_k=static_cast<uint8_t*>(prefetch->storage);
                 stage_v=stage_k+pf_plane(st.n_head_kv);
                 selected=reinterpret_cast<int32_t*>(stage_v+pf_plane(st.n_head_kv));
             }
         }
         auto stage_pf_spill = [&]() -> bool {
-            if (received) return true;
+            if (received) { if (meter) ++meter->staged; return true; }
             if (!st.cfg.gdn_spillover || st.pr_spill_pages == nullptr || st.pr_spill_vals == nullptr ||
                 st.pr_surp_stats == nullptr || st.cfg.gdn_spill_pages <= 0) {
                 return false;
             }
+            if (guard && (!stage_k || !stage_v || !selected || g_pr_stage.max_hkv<st.n_head_kv))
+                throw std::runtime_error("RI716 missing gather storage");
+            if (meter) { meter->begin(Ri716Meter::Gather); ++meter->staged; }
             splat_pr_stage_prefill_spill_kernel<<<1u, 1u, 0, cs>>>(
                 st.d_counts, st.pr_spill_pages, st.pr_spill_vals, st.pr_surp_stats,
                 st.n_head_kv, st.cfg.gdn_spill_pages, st.cfg.gdn_spill_z, st.cfg.pr_fair_head, g_pr_stage.sel_ids, kSplatPrPfSpillMaxPages);
             splat_check("pr_stage_pf_spill");
+            if (guard) ri716_check(st,cs,p0,g_pr_stage.sel_ids,kSplatPrPfSpillMaxPages);
             const dim3 grid_sp((unsigned) kSplatPrPfSpillMaxPages, (unsigned) st.n_head_kv, 1u);
             splat_pr_gather_pcie_kernel<<<grid_sp, 256u, 0, cs>>>(
                 st.pr_host_k_dev, st.pr_host_v_dev, g_pr_stage.sel_ids,
@@ -11552,9 +13905,11 @@ void haro_splat_kv_prefill_attn_cuda(const HaroSplatKvState& st, const float* q_
             return v && v[0] && std::atoi(v) != 0;
         }();
         if ((is_tail_chunk || pr_all_tail) && steps_dev != nullptr) {
-            const int64_t tail_cap = st.cfg.pr_fair_head ? 1024 : 256;
-            const int64_t tail_n = pr_all_tail ? T : std::min<int64_t>(T, tail_cap);
-            const int64_t head_n = T - tail_n;
+            // The cut is a routing contract, independent of cache residency.
+            // Changing fair-head routing to recent_len would change selected keys.
+            const int64_t tail_n=ri718_tail_rows(T,st.cfg.pr_fair_head,pr_all_tail);
+            const int64_t head_n=T-tail_n;
+            if (meter) { ++meter->final_calls; meter->final_rows+=head_n; }
             if (head_n > 0) {
                 const bool has_sp = stage_pf_spill();
                 const dim3 grid((unsigned) head_n, (unsigned) st.n_head_kv, 1u);
@@ -11563,14 +13918,15 @@ void haro_splat_kv_prefill_attn_cuda(const HaroSplatKvState& st, const float* q_
                     has_sp ? stage_k : nullptr, has_sp ? stage_v : nullptr,
                     has_sp ? selected : nullptr,
                     st.d_counts, p0, head_n, (int) s.n_head, st.n_head_kv,
-                    st.cfg.sink_len, st.cfg.hot_cap, st.pr_use_q3, st.cfg.cold_nope, out_f32, 0);
+                    st.cfg.sink_len, st.cfg.hot_cap, st.pr_use_q3, st.cfg.cold_nope, out_f32, 0, meter, st.host_cold_end,true,has_sp?stage_cap723:0);
                 splat_check("pr_prefill_head");
             }
+            if (meter) { meter->tail_rows+=tail_n; meter->begin(Ri716Meter::Tail); }
             const int64_t q_stride = (int64_t) s.n_head * (int64_t) st.head_dim;
-            haro_splat_kv_attn_decode_cuda(
-                st, q_f32 + head_n * q_stride,
-                steps_dev + head_n * step_stride, step_stride, (int) tail_n,
-                nullptr, s, scratch, out_f32 + head_n * q_stride, stream);
+            splat_attn_decode_impl(
+                st,q_f32+head_n*q_stride,steps_dev+head_n*step_stride,step_stride,int(tail_n),
+                nullptr,s,scratch,out_f32+head_n*q_stride,stream,g_pr_stage,{},meter,
+                haro::v095::ri708().tail_split,haro::v095::ri708().tail734);
             return;
         }
         const bool has_sp = stage_pf_spill();
@@ -11580,7 +13936,7 @@ void haro_splat_kv_prefill_attn_cuda(const HaroSplatKvState& st, const float* q_
             has_sp ? stage_k : nullptr, has_sp ? stage_v : nullptr,
             has_sp ? selected : nullptr,
             st.d_counts, p0, T, (int) s.n_head, st.n_head_kv,
-            st.cfg.sink_len, st.cfg.hot_cap, st.pr_use_q3, st.cfg.cold_nope, out_f32, 0);
+            st.cfg.sink_len, st.cfg.hot_cap, st.pr_use_q3, st.cfg.cold_nope, out_f32, 0, meter, st.host_cold_end,false,has_sp?stage_cap723:0);
         splat_check("pr_prefill_interior");
         return;
     }
@@ -11589,7 +13945,17 @@ void haro_splat_kv_prefill_attn_cuda(const HaroSplatKvState& st, const float* q_
         const int64_t head_n = T - tail_n;
         if (head_n > 0) {
             const dim3 grid((unsigned) head_n, (unsigned) st.n_head_kv, 1u);
-            splat_attn_prefill_kernel<<<grid, (unsigned) st.head_dim, 0, (cudaStream_t) stream>>>(
+            if (st.cfg.prefill_uncap) splat_attn_prefill_kernel<true><<<grid, (unsigned) st.head_dim, 0, (cudaStream_t) stream>>>(
+                q_f32,
+                st.hot_sink_k, st.hot_sink_v, st.hot_ring_k, st.hot_ring_v,
+                st.sal_k, st.sal_v, st.splat_k, st.splat_v, st.splat_var, st.splat_logw,
+                st.chunk_mu_k, st.d_counts,
+                p0, head_n, false,
+                (int) s.n_head, st.n_head_kv, st.head_dim,
+                st.cfg.sink_len, st.cfg.hot_cap, st.cfg.sal_per_chunk(), st.cfg.splat_per_chunk(),
+                st.max_sal, st.max_splat, st.cfg.prefill_top_chunks,
+                st.cfg.use_q4, st.cfg.use_mgf, out_f32);
+            else splat_attn_prefill_kernel<false><<<grid, (unsigned) st.head_dim, 0, (cudaStream_t) stream>>>(
                 q_f32,
                 st.hot_sink_k, st.hot_sink_v, st.hot_ring_k, st.hot_ring_v,
                 st.sal_k, st.sal_v, st.splat_k, st.splat_v, st.splat_var, st.splat_logw,
@@ -11613,7 +13979,17 @@ void haro_splat_kv_prefill_attn_cuda(const HaroSplatKvState& st, const float* q_
         return;
     }
     const dim3 grid((unsigned) T, (unsigned) st.n_head_kv, 1u);
-    splat_attn_prefill_kernel<<<grid, (unsigned) st.head_dim, 0, (cudaStream_t) stream>>>(
+    if (st.cfg.prefill_uncap) splat_attn_prefill_kernel<true><<<grid, (unsigned) st.head_dim, 0, (cudaStream_t) stream>>>(
+        q_f32,
+        st.hot_sink_k, st.hot_sink_v, st.hot_ring_k, st.hot_ring_v,
+        st.sal_k, st.sal_v, st.splat_k, st.splat_v, st.splat_var, st.splat_logw,
+        st.chunk_mu_k, st.d_counts,
+        p0, T, is_tail_chunk,
+        (int) s.n_head, st.n_head_kv, st.head_dim,
+        st.cfg.sink_len, st.cfg.hot_cap, st.cfg.sal_per_chunk(), st.cfg.splat_per_chunk(),
+        st.max_sal, st.max_splat, st.cfg.prefill_top_chunks,
+        st.cfg.use_q4, st.cfg.use_mgf, out_f32);
+    else splat_attn_prefill_kernel<false><<<grid, (unsigned) st.head_dim, 0, (cudaStream_t) stream>>>(
         q_f32,
         st.hot_sink_k, st.hot_sink_v, st.hot_ring_k, st.hot_ring_v,
         st.sal_k, st.sal_v, st.splat_k, st.splat_v, st.splat_var, st.splat_logw,
@@ -11628,6 +14004,19 @@ void haro_splat_kv_prefill_attn_cuda(const HaroSplatKvState& st, const float* q_
 
 
 void haro_splat_kv_shadow_report() {
+    if (const char* r=std::getenv("HARO_RI692_PF_SCREEN"); r && *r=='1') {
+        unsigned launches=0,used=0,older=0,bad=0,z=0;
+        const bool ok=cudaMemcpyFromSymbol(&launches,ri692_pf_scans,sizeof(z))==cudaSuccess &&
+            cudaMemcpyFromSymbol(&used,ri692_pf_used,sizeof(z))==cudaSuccess &&
+            cudaMemcpyFromSymbol(&older,ri692_pf_older,sizeof(z))==cudaSuccess &&
+            cudaMemcpyFromSymbol(&bad,ri692_pf_fault,sizeof(z))==cudaSuccess &&
+            cudaMemcpyToSymbol(ri692_pf_scans,&z,sizeof(z))==cudaSuccess &&
+            cudaMemcpyToSymbol(ri692_pf_used,&z,sizeof(z))==cudaSuccess &&
+            cudaMemcpyToSymbol(ri692_pf_older,&z,sizeof(z))==cudaSuccess &&
+            cudaMemcpyToSymbol(ri692_pf_fault,&z,sizeof(z))==cudaSuccess;
+        std::fprintf(stderr,"RI692_SPLAT screened=%u k_use=%u older=%u fault=%u\n",
+                     launches,used,older,ok?bad:3u);
+    }
     static const bool sel_on = [] { const char* v = std::getenv("HARO_SPLAT_SELECT_SHADOW"); return v != nullptr && v[0] == '1'; }();
     static const bool att_on = [] { const char* v = std::getenv("HARO_SPLAT_ATTEND_SHADOW"); return v != nullptr && v[0] == '1'; }();
     if (!sel_on && !att_on) return;
@@ -11856,7 +14245,7 @@ int haro_splat_kv_attend_bench(int reps) {
                     const int g = (vi & 1) ? 16 : 8;
                     const dim3 grid((unsigned) ns, (unsigned) (nb * n_kv), 1u);
                     if (vi == 6)
-                        splat_pr_attend_split_v3_kernel<<<grid, 256u>>>(d_q, d_snk, d_snv, d_rk, d_rv, d_sk, d_sv, d_sel, d_cnt,
+                        splat_pr_attend_split_v3_kernel<false><<<grid, 256u>>>(d_q, d_snk, d_snv, d_rk, d_rv, d_sk, d_sv, d_sel, d_cnt,
                                                                         d_step, kStepCount, nullptr, nb, n_head, n_kv,
                                                                         sink_len, hot_cap, false, false, d_att);
                     else if (ns == 8)
@@ -12015,7 +14404,7 @@ int haro_splat_kv_attend_selftest(int n_cases, unsigned long long seed) {
         splat_pr_attend_split_v2_kernel<kSplatPrAttSplits><<<grid, 256u>>>(d_q, d_snk, d_snv, d_rk, d_rv, d_sk, d_sv, d_sel, d_cnt, d_step,
                                                         kStepCount, tree ? d_tree : nullptr, nb, n_head, n_kv, sink_len,
                                                         hot_cap, q3, cold_nope, d_b);
-        splat_pr_attend_split_v3_kernel<<<grid, 256u>>>(d_q, d_snk, d_snv, d_rk, d_rv, d_sk, d_sv, d_sel, d_cnt, d_step,
+        splat_pr_attend_split_v3_kernel<false><<<grid, 256u>>>(d_q, d_snk, d_snv, d_rk, d_rv, d_sk, d_sv, d_sel, d_cnt, d_step,
                                                         kStepCount, tree ? d_tree : nullptr, nb, n_head, n_kv, sink_len,
                                                         hot_cap, q3, cold_nope, d_c);
         {   // (A14a'): merged outputs, 8 splits (v2) and 32 splits
@@ -12104,15 +14493,476 @@ int haro_splat_kv_attend_selftest(int n_cases, unsigned long long seed) {
     return (int) std::min<long long>(bad_words + bad3_words, 0x7fffffffll);
 }
 
-// : the interior prompt-read attention v2, v3 and v4 (and v4 with 2 heads a warp) against's kernel on
-// `n_cases` random cases (1..400 queries a
-// launch, positions from the first token to ~60K, cold boundaries that leave the full 2,049-token window or less, 1..64
-// sinks, ring capacities 2,100..12,288, 0..16 staged spill pages as Q4_0 or Q3_0 or none, cold_nope on and off); then,
-// with bench_reps > 0, times both at the cold 64K read's launch shape (1,536 queries x 2 KV heads, the full window, 12
-// staged Q4 pages). Prints a summary; returns the number of output words that differ (0 = identical), -1 on a CUDA error.
-int haro_splat_kv_pf_interior_selftest(int n_cases, unsigned long long seed, int bench_reps) {
+// Keep numerical canaries out of the timed path. The probe uses
+// integer operands and a nonzero accumulator so every fragment is exact.
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+namespace {
+__host__ __device__ inline int r723_probe_value(int r,int c,int kind) {
+    return ((r*11+c*7+r*c*3+kind*5)%19)-9;
+}
+__host__ __device__ inline float r723_sample(int i,int j,int side,bool left) {
+    const int u=(23*i+71*j+53*i*j+331*side+(left?0:47))%8179;
+    return side==3 && left ? float(2*u) : float(u-4090)*(1.f/4096.f);
+}
+__global__ void ri723_fragments(float* matrix) {
+    const int i=int(threadIdx.x), r=i>>2, j=(i&3)*2;
+    const int side=int(blockIdx.x);
+    if (side>=2) {
+        // Isolate FP16 conversion from FP32 HMMA accumulation on a full
+        // 256-wide QK dot and on two consecutive K16 PV panels.
+        float4 product=make_float4(0,0,0,0);
+        #pragma unroll 1
+        for (int k=0;k<(side==2?256:32);k+=16) {
+            auto a=[&](int row,int col) {
+                return r723_pair(r723_sample(row,col,side,true),r723_sample(row,col+1,side,true));
+            };
+            auto b=[&](int row) {
+                return r723_pair(r723_sample(row,r,side,false),r723_sample(row+1,r,side,false));
+            };
+            const int u=k+j;
+            r723_mma(product,a(r,u),a(r+8,u),a(r,u+8),a(r+8,u+8),b(u),b(u+8));
+        }
+        float* dest=matrix+side*128+r*8+j;
+        dest[0]=product.x; dest[1]=product.y; dest[64]=product.z; dest[65]=product.w;
+        return;
+    }
+    float4 d=make_float4(1,2,3,4);
+    auto aw=[&](int row,int k) {
+        return r723_pair(float(r723_probe_value(row,k,side)),float(r723_probe_value(row,k+1,side)));
+    };
+    auto bw=[&](int k) {
+        return r723_pair(float(r723_probe_value(k,r,side+2)),float(r723_probe_value(k+1,r,side+2)));
+    };
+    r723_mma(d,aw(r,j),aw(r+8,j),aw(r,j+8),aw(r+8,j+8),bw(j),bw(j+8));
+    float* z=matrix+side*128+r*8+j;
+    z[0]=d.x; z[1]=d.y; z[64]=d.z; z[65]=d.w;
+}
+static void r723_need(bool b,const char* why) { if (!b) throw std::runtime_error(why); }
+static void r723_ok(cudaError_t e) { if (e!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }
+static uint16_t r723_bits(float x) {
+    const __half h=__float2half_rn(x);
+    uint16_t u;
+    std::memcpy(&u,&h,2);
+    return u;
+}
+template<typename T> struct R723Buffer {
+    T* ptr=nullptr;
+    std::vector<T> cpu;
+    explicit R723Buffer(size_t n):cpu(n) { r723_ok(cudaMalloc((void**)&ptr,n*sizeof(T))); }
+    ~R723Buffer() { if (ptr) cudaFree(ptr); }
+    void send() { r723_ok(cudaMemcpy(ptr,cpu.data(),cpu.size()*sizeof(T),cudaMemcpyHostToDevice)); }
+    void read() { r723_ok(cudaMemcpy(cpu.data(),ptr,cpu.size()*sizeof(T),cudaMemcpyDeviceToHost)); }
+};
+struct R723Case { int sink,pages,carry,t,n0,n1,special; };
+void r723_case(int id,R723Case f,bool q3,bool nope,bool v2) {
+    // Cases include an empty bank, odd row, wrapped ring, full-width spills,
+    // exact ties, near ties, maximum legal scales and saturated scores.
+    const int cap=2176, c=f.sink+64*f.pages, p0=c+f.carry, t=f.t;
+    const int pitch=kSplatPrMaxSelPages*64;
+    const int vb=q3?112:144;
+    const bool staged=f.pages!=0;
+    const size_t n=size_t(t)*4096;
+    r723_need(p0>=0 && p0+t-c<=cap && t>=2 && f.n0<=f.pages && f.n1<=f.pages,"bad fixture");
+    R723Buffer<uint16_t> sk((f.sink+1)*512),sv((f.sink+1)*512),rk(cap*512),rv(cap*512);
+    R723Buffer<uint8_t> ck(2*pitch*vb),cv(2*pitch*vb);
+    R723Buffer<int32_t> ids(2*(kSplatPrMaxSelPages+1)),counts(4);
+    R723Buffer<float> q(n),a(n+8),b(n+8);
+    R723Buffer<unsigned> fault(1);
+    counts.cpu={f.pages,0,c,0};
+    for (size_t x=0;x<n;++x) {
+        q.cpu[x]=f.special==1 ? 0.f : f.special==2 ? ((x&255)==0 ? 65504.f : 0.f) :
+            float(int((x*37+(x>>7)*11+id)%101)-50)/113.f;
+    }
+    auto elem=[&](int key,int h,int d,bool val) -> float {
+        if (f.special==2 && !val) return d==0 ? (key==0?65504.f:-65504.f) : 0.f;
+        const unsigned x=unsigned(key)*373u+unsigned(d)*151u+unsigned(h)*37u+unsigned(val)*1151u;
+        return float(int(((x*1103515245u+12345u)>>17)%63u)-31)/32.f;
+    };
+    auto hot=[&](int key,int slot,R723Buffer<uint16_t>& k,R723Buffer<uint16_t>& v) {
+        for (int h=0;h<2;++h) for (int d=0;d<256;++d) {
+            const size_t i=(size_t(slot)*2+h)*256+d;
+            k.cpu[i]=r723_bits(elem(key,h,d,false)); v.cpu[i]=r723_bits(elem(key,h,d,true));
+        }
+    };
+    for (int key=0;key<f.sink;++key) hot(key,key,sk,sv);
+    for (int key=c;key<p0+t;++key) hot(key,(key-f.sink)%cap,rk,rv);
+    const float scale=f.special==1 ? (q3?18704.f:8188.f) : 0.03125f;
+    auto code=[&](int key,int h,int d,bool val) {
+        return (key*11+h*5+d*3+(d>>3)*7+int(val)*5)&(q3?7:15);
+    };
+    for (int h=0;h<2;++h) {
+        auto* sel=ids.cpu.data()+h*(kSplatPrMaxSelPages+1);
+        sel[0]=h ? f.n1 : f.n0;
+        for (int j=0;j<sel[0];++j) {
+            sel[j+1]=((j+1)*f.pages)/sel[0]-1;  // sparse IDs, compact ordinals
+            for (int i=0;i<64;++i) for (int bl=0;bl<8;++bl) for (int val=0;val<2;++val) {
+                uint8_t* dst=(val?cv:ck).cpu.data()+(h*pitch+j*64+i)*vb+bl*(q3?14:18);
+                const uint16_t u=r723_bits(scale);
+                std::memcpy(dst,&u,2);
+                for (int d=0;d<32;++d) {
+                    const unsigned x=code(f.sink+sel[j+1]*64+i,h,32*bl+d,val!=0);
+                    if (q3) {
+                        for (int bit=0;bit<3;++bit) dst[2+4*bit+d/8]|=uint8_t(((x>>bit)&1u)<<(d&7));
+                    } else dst[2+(d&15)]|=uint8_t(x<<(4*(d>>4)));
+                }
+            }
+        }
+    }
+    sk.send(); sv.send(); rk.send(); rv.send(); ck.send(); cv.send(); ids.send(); counts.send(); q.send();
+    std::fill(a.cpu.begin(),a.cpu.end(),-1234567.f); b.cpu=a.cpu;
+    a.send(); b.send(); fault.send();
+    Ri716Meter meter{};
+    meter.fault723=fault.ptr;
+    auto run=[&](int which,float* dst,int rows) {
+        splat_pr_prefill_interior_launch(dim3(unsigned(rows),2,1),nullptr,q.ptr,
+            f.sink?sk.ptr:nullptr,f.sink?sv.ptr:nullptr,rk.ptr,rv.ptr,staged?ck.ptr:nullptr,
+            staged?cv.ptr:nullptr,staged?ids.ptr:nullptr,counts.ptr,p0,rows,16,2,f.sink,cap,q3,nope,
+            dst+4,which,which?nullptr:&meter,c,false,staged?kSplatPrPfSpillMaxPages:0);
+        r723_ok(cudaGetLastError());
+    };
+    run(4,a.ptr,t); run(0,b.ptr,t);
+    r723_ok(cudaDeviceSynchronize()); a.read(); b.read(); fault.read();
+    r723_need(!fault.cpu[0] && meter.calls723==1 && meter.rows723==unsigned(t&~1) &&
+              meter.odd723==unsigned(t&1) && meter.q3calls723==unsigned(q3),"actual dispatch");
+    for (size_t i=0;i<4;++i)
+        r723_need(b.cpu[i]==-1234567.f && b.cpu[n+4+i]==-1234567.f &&
+                  a.cpu[i]==-1234567.f && a.cpu[n+4+i]==-1234567.f,"red zone");
+    double worst=0,scalar=0,maxab=0,ss=0,ab2=0,peak=0;
+    int worst_row=-1;
+    for (int row=0;row<16*t;++row) {
+        const int pos=p0+row/16,h=(row/8)%2;
+        const auto* sel=ids.cpu.data()+h*(kSplatPrMaxSelPages+1);
+        std::vector<int> keys;
+        for (int j=0;j<f.sink && j<=pos;++j) keys.push_back(j);
+        for (int j=1;j<=sel[0];++j) for (int i=0;i<64;++i) keys.push_back(f.sink+sel[j]*64+i);
+        for (int j=std::max(c,pos-2048);j<=pos;++j) keys.push_back(j);
+        auto value=[&](int key,int d,bool val) -> double {
+            if (key<f.sink || key>=c) return elem(key,h,d,val);
+            return double(scale)*(double(code(key,h,d,val))-(q3?3.5:8.));
+        };
+        std::vector<double> scores;
+        double mx=-1.e300;
+        for (const int key:keys) {
+            const bool mask=nope && key>=f.sink && key<c;
+            double z=0;
+            for (int d=mask?128:0;d<256;++d) z+=double(q.cpu[row*256+d])*value(key,d,false);
+            z*=double(mask?1.41421356f:1.f)/16.;
+            mx=std::max(mx,z); scores.push_back(z);
+        }
+        double sum=0, out[256]{};
+        for (size_t i=0;i<keys.size();++i) {
+            const double e=std::exp(scores[i]-mx); sum+=e;
+            for (int d=0;d<256;++d) out[d]+=e*value(keys[i],d,true);
+        }
+        for (int d=0;d<256;++d) {
+            const int i=4+row*256+d;
+            const double ref=out[d]/sum, x=a.cpu[i], y=b.cpu[i];
+            r723_need(std::isfinite(x) && std::isfinite(y) && std::isfinite(ref),"nonfinite result");
+            if ((t&1) && row/16==t-1)
+                r723_need(!std::memcmp(&a.cpu[i],&b.cpu[i],4),"odd row differs");
+            const double er=std::abs(y-ref);
+            if (er>worst) { worst=er; worst_row=row; }
+            peak=std::max(peak,std::abs(ref));
+            scalar=std::max(scalar,std::abs(x-ref)); maxab=std::max(maxab,std::abs(y-x));
+            ss+=er*er; ab2+=(x-y)*(x-y);
+        }
+    }
+    const double unit=std::max(1.,peak);
+    std::fprintf(stderr,"RI723_CASE id=%d fmt=Q%d nope=%d sink=%d p0=%d rows=%d pages=%d,%d "
+        "max_v4_fp64=%.9g max_tc_fp64=%.9g rms_tc_fp64=%.9g worst_row=%d max_tc_v4=%.9g rms_tc_v4=%.9g unit=%.9g\n",
+        id,q3?3:4,int(nope),f.sink,p0,t,f.n0,f.n1,scalar,worst,std::sqrt(ss/n),worst_row,maxab,std::sqrt(ab2/n),unit);
+    // Fixture gates only. No claim of a universal half-precision error bound.
+    r723_need(scalar<=0.0001*unit && worst<=0.002*unit && maxab<=0.002*unit &&
+              std::sqrt(ss/n)<=0.0005*unit,"numerical gate");
+    if (v2) {
+        r723_need(worst<=3.e-4,"RI734 maximum absolute TC error");
+        auto& cfg=haro::v095::ri708();
+        R723Buffer<float> z(n+8);
+        for (int k=0;k<7;++k) {
+            cfg.quad734=k==0 || k==4;
+            cfg.pipe734=k==1 || k==5;
+            cfg.sync734=k==2 || k==6;
+            cfg.rn734=k>=3;
+            std::fill(z.cpu.begin(),z.cpu.end(),-1234567.f);
+            z.send();
+            meter=Ri716Meter{}; meter.fault723=fault.ptr;
+            run(0,z.ptr,t); z.read(); fault.read();
+            r723_need(!fault.cpu[0] && meter.calls723==1 && !meter.declined723 &&
+                      meter.quad734==unsigned(cfg.quad734 && t>=4) &&
+                      meter.pipe734==unsigned(cfg.pipe734) && meter.sync734==unsigned(cfg.sync734) &&
+                      meter.rn734==unsigned(cfg.rn734 && (!cfg.quad734 || t>=4)) &&
+                      meter.odd723==unsigned(t&1) && meter.rows723==unsigned(t&~1),"RI734 route");
+            r723_need(!std::memcmp(z.cpu.data(),b.cpu.data(),(n+8)*4),"RI734 v1 bits or canary changed");
+            if (id==4 || id==5) {
+                // Inject NaN into a valid ring V vector. Check whole-vector
+                // replacement and fault bits against the synchronous v1.
+                const auto old=rv.cpu[size_t((c-f.sink)%cap)*512];
+                rv.cpu[size_t((c-f.sink)%cap)*512]=0x7e00; rv.send(); run(0,z.ptr,t); z.read(); fault.read();
+                r723_need(fault.cpu[0]==4u,"RI734 V nonfinite not flagged");
+                cfg.quad734=cfg.pipe734=cfg.sync734=cfg.rn734=false;
+                fault.cpu[0]=0; fault.send();
+                run(0,a.ptr,t); a.read(); fault.read();
+                r723_need(fault.cpu[0]==4u && !std::memcmp(z.cpu.data(),a.cpu.data(),(n+8)*4),
+                          "RI734 invalid V vector substitution");
+                rv.cpu[size_t((c-f.sink)%cap)*512]=old; rv.send(); fault.cpu[0]=0; fault.send();
+            }
+        }
+        cfg.quad734=cfg.pipe734=cfg.sync734=cfg.rn734=false;
+    }
+    if (id==0) {
+        q.cpu[0]=65536.f; q.send(); run(0,b.ptr,2); fault.read();
+        r723_need((fault.cpu[0]&2u)!=0,"rounded Q overflow");
+        q.cpu[0]=0.f; q.send();
+        rk.cpu[0]=0x7e00; rk.send(); run(0,b.ptr,2); fault.read();
+        r723_need((fault.cpu[0]&6u)==6u,"sticky NaN");
+    }
+    if (id==4 || id==5) {
+        std::fill_n(ck.cpu.data(),2,255); ck.send(); run(0,b.ptr,2); fault.read();
+        r723_need((fault.cpu[0]&2u)!=0,"NaN scale");
+        ids.cpu[1]=f.pages; ids.send(); run(0,b.ptr,2); fault.read();
+        r723_need((fault.cpu[0]&1u)!=0,"bad page");
+        ids.cpu[0]=kSplatPrMaxSelPages+1; ids.send();
+        fault.cpu[0]=0; fault.send(); run(0,b.ptr,2); fault.read();
+        r723_need((fault.cpu[0]&1u)!=0,"bad count");
+    }
+}
+
+template<int NS,bool RN>
+static double r734_tail_test(bool q3,bool indirect,bool sweep,bool v3=false,bool ss=false) {
+    constexpr int cap=9728, sink=64, pages=5943, cold=64+pages*64;
+    constexpr int n=16, pitch=kSplatPrMaxSelPages, pad=4;
+    const int vb=q3?112:144;
+    const size_t extent=size_t(n)*16*NS*258, dims=size_t(n)*4096;
+    R723Buffer<float> q(dims),scratch(extent+2*pad),out(dims+2*pad);
+    R723Buffer<int32_t> steps(n*kStepCount),ids(n*2*(pitch+1)),counts(4);
+    R723Buffer<uint16_t> sk(sink*512),sv(sink*512),rk(cap*512),rv(cap*512);
+    R723Buffer<uint8_t> pk(n*2*pitch*64*vb),pv(n*2*pitch*64*vb);
+    R723Buffer<CascSrc> pointers(n*2*pitch);
+    R723Buffer<unsigned> fault(1);
+    counts.cpu={pages,0,cold,0}; counts.send(); fault.send();
+    // d=0 controls scores. Values distinguish every logical row from either
+    // end of the ring. A second key pattern catches returning only a suffix.
+    auto value=[](int j,int h) { return (int((j*29+7*h)%127)-63)/128.f+(j<7530?.25f:-.25f); };
+    auto key=[](int j) { return float(j%5-2)*.25f; };
+    for (int j=0;j<9643;++j) for (int h=0;h<2;++h) {
+        const int at=j<sink ? j : (cold-sink+j-sink)%cap;
+        const int start=(2*at+h)*256;
+        (j<sink?sk:rk).cpu[start]=r723_bits(key(j));
+        std::fill_n((j<sink?sv:rv).cpu.begin()+start,256,r723_bits(value(j,h)));
+    }
+    sk.send(); sv.send(); rk.send(); rv.send();
+    for (int rh=0;rh<n*2;++rh) {
+        const int page=rh*pitch;
+        const size_t off=size_t(page)*64*vb;
+        ids.cpu[rh*(pitch+1)]=rh%3 ? 1 : 0;
+        ids.cpu[rh*(pitch+1)+1]=1+rh;
+        pointers.cpu[page].k=pk.ptr+off;
+        pointers.cpu[page].v=pv.ptr+off;
+        const uint16_t bits=r723_bits((rh+1)/1024.f);
+        for (int i=0;i<64*8;++i)
+            std::memcpy(pv.cpu.data()+off+i*(vb/8),&bits,2);
+    }
+    pk.send(); pv.send(); pointers.send(); ids.send();
+    for (int i=0;i<n*16;++i) q.cpu[i*256]=sweep?0.f:float((i%7)+1);
+    q.send();
+    r723_need(r734_limit<16+int(RN)>(ri734_tail<RN>,"tail",0,RN,128,sizeof(R723Tile)),"tail resource");
+    std::fill(scratch.cpu.begin(),scratch.cpu.end(),-1234567.f); scratch.send();
+    const int rows=sweep?n:3;
+    auto* tmp=scratch.ptr+pad;
+    double worst=0.;
+    // Every length 2113..9643 is executed, including the pitch discontinuities.
+    // Use a full batch for the last remainder, overlapping earlier checks.
+    double prefix[2]={};
+    int prev=0;
+    for (int first=sweep?2113:9641;;first=std::min(first+n,9644-rows)) {
+        for (int r=0;r<rows;++r) steps.cpu[r*kStepCount+kStepPos]=cold-sink+first+r-1;
+        steps.send();
+        std::fill(out.cpu.begin(),out.cpu.end(),-1234567.f); out.send();
+        const dim3 grid(NS,rows*2);
+        if (sweep) r723_ok(cudaMemset(tmp,0,extent*4));
+        else if (indirect)
+            splat_pr_attend_v2ind_launch<NS,true>(8,grid,nullptr,q.ptr,sk.ptr,sv.ptr,rk.ptr,rv.ptr,
+                pointers.ptr,ids.ptr,nullptr,counts.ptr,steps.ptr,kStepCount,rows,16,2,sink,cap,q3,true,tmp);
+        else if (v3) {
+            r723_need(NS==8,"v3 layout");
+            splat_pr_attend_split_v3_kernel<true><<<grid,256>>>(q.ptr,sk.ptr,sv.ptr,rk.ptr,rv.ptr,
+                pk.ptr,pv.ptr,ids.ptr,counts.ptr,steps.ptr,kStepCount,haro::tree::SplatTile{nullptr,0},
+                rows,16,2,sink,cap,q3,true,tmp);
+        } else
+            splat_pr_attend_v2_launch<NS,true>(8,grid,nullptr,q.ptr,sk.ptr,sv.ptr,rk.ptr,rv.ptr,
+                pk.ptr,pv.ptr,ids.ptr,counts.ptr,steps.ptr,kStepCount,haro::tree::SplatTile{nullptr,0},
+                rows,16,2,sink,cap,q3,true,tmp,ss);
+        ri734_tail<RN><<<dim3(rows/2,2,NS),128>>>(q.ptr,sk.ptr,sv.ptr,rk.ptr,rv.ptr,
+            counts.ptr,steps.ptr,kStepCount,sink,cap,tmp,fault.ptr);
+        splat_pr_attend_merge_kernel<NS><<<dim3(rows,16),256>>>(tmp,rows,16,out.ptr+pad);
+        r723_ok(cudaGetLastError()); out.read(); fault.read();
+        r723_need(!fault.cpu[0],"tail fault");
+        for (int i=0;i<pad;++i)
+            r723_need(out.cpu[i]==-1234567.f && out.cpu[pad+rows*4096+i]==-1234567.f,"tail output overrun");
+        for (int r=0;r<rows;++r) {
+            const int length=first+r;
+            if (sweep) {
+                if (length<prev) { prev=0; prefix[0]=prefix[1]=0.; }
+                while (prev<length) {
+                    for (int h=0;h<2;++h) prefix[h]+=value(prev,h);
+                    ++prev;
+                }
+            }
+            for (int h=0;h<16;++h) {
+                const int rh=2*r+h/8;
+                double den=(!sweep && rh%3)?64.:0.;
+                double sum=den*(q3?-3.5:-8.)*(rh+1)/1024.;
+                if (sweep) { sum=prefix[h/8]; den=length; }
+                else for (int j=0;j<length;++j) {
+                    const double w=std::exp(double(q.cpu[(16*r+h)*256])*key(j)/16.);
+                    sum+=w*value(j,h/8); den+=w;
+                }
+                for (int d=0;d<256;++d) {
+                    const double got=out.cpu[pad+(r*16+h)*256+d];
+                    r723_need(std::isfinite(got),"tail nonfinite");
+                    worst=std::max(worst,std::abs(got-sum/den));
+                }
+            }
+        }
+        if (first+rows==9644) break;
+    }
+    scratch.read();
+    for (int i=0;i<pad;++i)
+        r723_need(scratch.cpu[i]==-1234567.f && scratch.cpu[pad+rows*16*NS*258+i]==-1234567.f,"partial overrun");
+    r723_need(worst<=3.e-4,"tail FP64 gate");
+    return worst;
+}
+static void r734_tail_tests() {
+    double worst=r734_tail_test<8,false>(false,false,true);
+    for (int b=0;b<2;++b) {
+        worst=std::max(worst,r734_tail_test<8,false>(b,false,false,true));
+        worst=std::max(worst,r734_tail_test<8,true>(b,false,false));
+        worst=std::max(worst,r734_tail_test<16,false>(b,false,false));
+        worst=std::max(worst,r734_tail_test<32,true>(b,false,false));
+        // Forced dispatch exercises both families independently of the launch environment.
+        worst=std::max(worst,r734_tail_test<8,true>(b,false,false,false,true));
+        worst=std::max(worst,r734_tail_test<16,true>(b,false,false,false,true));
+        worst=std::max(worst,r734_tail_test<32,true>(b,false,false,false,true));
+        worst=std::max(worst,r734_tail_test<16,true>(b,true,false));
+        worst=std::max(worst,r734_tail_test<32,false>(b,true,false));
+    }
+    std::fprintf(stderr,"RI734_CANARY_PASS variants=7 cases=168 bad_words=0 hot_lengths=7531 staged=14 indirect=4 redzones=pass max_tail_fp64=%.12g\n",worst);
+    std::fprintf(stderr,"RI740_SS_CANARY_PASS staged=6 ns=8/16/32 q3=1 q4=1 odd=1\n");
+}
+
+} // namespace
+#endif
+
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+template<bool Q3, bool RN>
+static bool ri748_probe_family() {
+    // HW_INVARIANT. Use exactly the same template keys as the launch sites.
+    const auto& r=haro::v095::ri708();
+    constexpr int k=2*int(Q3)+int(RN);
+    constexpr int decoder=Q3?3:4;
+    if (!r723_limit<Q3>().ok) return false; // Includes any two-row remainder.
+    if (r.quad734)
+        return r734_limit<k>(ri734_quad<Q3,RN>,"4q",decoder,RN,256,sizeof(R734Quad));
+    if (r.pipe734)
+        return r734_limit<4+k>(ri734_vpipe<Q3,RN,true>,"vpipe",decoder,RN,128,sizeof(R734Pipe));
+    if (r.sync734)
+        return r734_limit<8+k>(ri734_vpipe<Q3,RN,false>,"vsync",decoder,RN,128,sizeof(R734Pipe));
+    return !RN || r734_limit<12+k>(ri734_rn<Q3,true>,"rn",decoder,true,128,sizeof(R723Tile));
+}
+#endif
+
+bool haro_splat_hmma_preflight(int& selector, bool& scale_shift, int& ns, int& v3) {
+    selector=haro_splat_pf_interior_version();
+    scale_shift=haro_scaleshift_q4_on();
+    ns=haro_splat_attend_splits();
+    v3=r7f_v3_request();
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    const auto& r=haro::v095::ri708();
+    if (selector!=4 || !r.hmma723) return false;
+    try {
+        if (r.tail734 && !(r.rn734 ?
+                r734_limit<17>(ri734_tail<true>,"tail",0,true,128,sizeof(R723Tile)) :
+                r734_limit<16>(ri734_tail<false>,"tail",0,false,128,sizeof(R723Tile)))) return false;
+        return r.rn734 ? ri748_probe_family<false,true>() && ri748_probe_family<true,true>()
+                       : ri748_probe_family<false,false>() && ri748_probe_family<true,false>();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr,"RI748_IMAGE decline=%s\n",e.what());
+        return false;
+    }
+#else
+    return false;
+#endif
+}
+
+int haro_splat_hmma_selftest(bool v2) {
+#if defined(__HIPCC__) || defined(HARO_USE_HIP)
+    std::fprintf(stderr,"RI723 requires native CUDA\n"); return 1;
+#else
+    try {
+        auto& policy=haro::v095::ri708();
+        policy.quad734=policy.pipe734=policy.sync734=policy.tail734=policy.rn734=false;
+        policy.hmma723=true;
+        r723_need(!policy.pair_on() && !policy.v42_control && !policy.tail_split &&
+                  haro_splat_pf_interior_version()==4,"selftest requires v4");
+        r723_need(r723_limit<false>().ok && r723_limit<true>().ok,"resource gate");
+        R723Buffer<float> probe(512);
+        ri723_fragments<<<4,32>>>(probe.ptr); r723_ok(cudaGetLastError()); probe.read();
+        for (int side=0;side<2;++side) for (int r=0;r<16;++r) for (int j=0;j<8;++j) {
+            int z=1+(r>>3)*2+(j&1);
+            for (int k=0;k<16;++k) z+=r723_probe_value(r,k,side)*r723_probe_value(k,j,side+2);
+            r723_need(probe.cpu[128*side+r*8+j]==float(z),"MMA ownership");
+        }
+        for (int side=2;side<=3;++side) {
+            double conversion=0, arithmetic=0, scalar_err=0, worst=0;
+            const double scale=side==2 ? 1./16. : 1./16384.;
+            for (int r=0;r<16;++r) for (int j=0;j<8;++j) {
+                double ref=0, rounded=0, magnitude=0;
+                float scalar=0;
+                for (int k=0;k<(side==2?256:32);++k) {
+                    const float a=r723_sample(r,k,side,true), b=r723_sample(k,j,side,false);
+                    const double x=__half2float(__float2half_rn(a)), y=__half2float(__float2half_rn(b));
+                    ref+=double(a)*b; rounded+=x*y; magnitude+=std::abs(x*y);
+                    scalar=std::fma(a,b,scalar);
+                }
+                const double got=probe.cpu[128*side+8*r+j];
+                r723_need(std::isfinite(got) && std::abs(got-rounded)<=0.00002*(1.+magnitude),
+                           "isolated product arithmetic");
+                conversion=std::max(conversion,std::abs(rounded-ref)*scale);
+                arithmetic=std::max(arithmetic,std::abs(got-rounded)*scale);
+                scalar_err=std::max(scalar_err,std::abs(double(scalar)-ref)*scale);
+                worst=std::max(worst,std::abs(got-ref)*scale);
+            }
+            std::fprintf(stderr,"RI723_PRODUCT name=%s elements=128 max_input_round=%.9g max_mma_acc=%.9g "
+                         "max_scalar_acc=%.9g max_total=%.9g\n",side==2?"QK":"PV",conversion,arithmetic,scalar_err,worst);
+        }
+        int x=0,other=0;
+        r723_need(haro::v095::same_pages(&x,&x,7,7,64,64,3,3,2,2) &&
+                  !haro::v095::same_pages(&x,&x,7,8,64,64,3,3,2,2) &&
+                  !haro::v095::same_pages(&x,&other,7,7,64,64,3,3,2,2) &&
+                  !haro::v095::same_pages(&x,&x,7,7,64,64,3,2,2,2),"stale page ticket");
+        const R723Case cases[]={
+            {0,0,0,3,0,0,0}, {64,0,-34,5,0,0,0}, {33,3,31,4,2,1,0},
+            {64,33,2048,3,18,0,0}, {0,34,2047,6,1,2,0}, {256,0,-256,3,0,0,0},
+            {64,0,63,4,0,0,2}, {0,2,0,3,1,2,1}, {1,33,63,5,0,0,0},
+            {64,7,0,7,4,3,0}, {64,33,62,4,1,1,0}, {17,1,32,2,1,0,0}};
+        int id=0;
+        for (auto f:cases) for (int bits=0;bits<2;++bits)
+            { r723_case(id,f,bits!=0,(id/2)%2!=0,v2); ++id; }
+        if (v2) r734_tail_tests();
+        std::fprintf(stderr,"RI723_CANARY_PASS cases=%d fragments=256 stale=reject faults=reject redzones=pass odd=bit_exact\n",id);
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr,"RI723_CANARY_FAIL %s\n",e.what()); return 1;
+    }
+#endif
+}
+
+// IDs 1..7 are the legacy variants. ID 8 compares a distinct guarded
+// buffer bit for bit with ID 4. The first 24 cases include exact seams,
+// Q3/Q4 pages, 0..256 sinks, both mask settings and odd extents.
+int haro_splat_kv_pf_interior_selftest(int n_cases, unsigned long long seed, int bench_reps,bool test_tail) {
     const int n_kv = 2, n_head = 16, D = 256;
-    const int sink_max = 64, t_max = 1536, hot_max = 12288, sp_max = 16;
+    const int sink_max=256,t_max=1536,hot_max=test_tail?ri718_ring_capacity(9216,16384,512):12288,sp_max=18;
     const size_t page_b = 9216ull;
     const size_t plane = (size_t) n_kv * (size_t) kSplatPrMaxSelPages * page_b;
     const size_t sel_n = (size_t) n_kv * (size_t) (kSplatPrMaxSelPages + 1);
@@ -12124,6 +14974,7 @@ int haro_splat_kv_pf_interior_selftest(int n_cases, unsigned long long seed, int
     float *d_e = nullptr, *d_f = nullptr;                                     // v4, v4 with 2 heads a warp
     float* d_g = nullptr;                                                     // v5
     float* d_h = nullptr;                                                     // v5a
+    float* d_poison=nullptr;
     bool ok = cudaMalloc(&d_sk, plane) == cudaSuccess && cudaMalloc(&d_sv, plane) == cudaSuccess &&
               cudaMalloc(&d_snk, (size_t) sink_max * n_kv * D * 2) == cudaSuccess &&
               cudaMalloc(&d_snv, (size_t) sink_max * n_kv * D * 2) == cudaSuccess &&
@@ -12133,11 +14984,30 @@ int haro_splat_kv_pf_interior_selftest(int n_cases, unsigned long long seed, int
               cudaMalloc(&d_q, q_n * 4) == cudaSuccess && cudaMalloc(&d_a, q_n * 4) == cudaSuccess &&
               cudaMalloc(&d_b, q_n * 4) == cudaSuccess && cudaMalloc(&d_c, q_n * 4) == cudaSuccess &&
               cudaMalloc(&d_e, q_n * 4) == cudaSuccess && cudaMalloc(&d_f, q_n * 4) == cudaSuccess &&
-              cudaMalloc(&d_g, q_n * 4) == cudaSuccess && cudaMalloc(&d_h, q_n * 4) == cudaSuccess;
+              cudaMalloc(&d_g, q_n * 4) == cudaSuccess && cudaMalloc(&d_h, q_n * 4) == cudaSuccess &&
+              cudaMalloc(&d_poison,(q_n+8)*4)==cudaSuccess;
     if (!ok) {
         std::fprintf(stderr, "pf interior selftest: cudaMalloc failed\n");
         return -1;
     }
+    float* const d_pair=d_poison+4;
+    std::vector<uint32_t> hpair(q_n+8);
+    long long bad8=0, pair_words=0;
+    auto poison=[&](size_t n) {
+        if (cudaMemset(d_poison,0xff,(n+8)*4)!=cudaSuccess)
+            throw std::runtime_error("RI716 poison");
+    };
+    auto compare_pair=[&](float* ref,size_t n) {
+        if (n && cudaMemcpy(ref,d_e,n*4,cudaMemcpyDeviceToHost)!=cudaSuccess)
+            throw std::runtime_error("RI716 v4 reference");
+        if (cudaMemcpy(hpair.data(),d_poison,(n+8)*4,cudaMemcpyDeviceToHost)!=cudaSuccess)
+            throw std::runtime_error("RI716 pair result");
+        for (size_t i=0;i<4;++i)
+            bad8+=(hpair[i]!=UINT32_MAX || hpair[n+4+i]!=UINT32_MAX);
+        for (size_t i=0;i<n;++i)
+            bad8+=!std::isfinite(ref[i]) || std::memcmp(&ref[i],&hpair[4+i],4)!=0;
+        pair_words+=(long long)n;
+    };
     unsigned long long x = seed ? seed : 0x9E3779B97F4A7C15ull;
     auto rnd = [&]() -> uint32_t {
         x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
@@ -12190,10 +15060,14 @@ int haro_splat_kv_pf_interior_selftest(int n_cases, unsigned long long seed, int
         for (auto& v : hq) v = ((float) (rnd() % 20001u) - 10000.0f) * 0.0004f;
         cudaMemcpy(d_q, hq.data(), q_n * 4, cudaMemcpyHostToDevice);
     };
-    auto set_case = [&](int n_sp, int cold_end) {
-        for (int h = 0; h < n_kv; ++h) hsel[(size_t) h * (size_t) (kSplatPrMaxSelPages + 1)] = n_sp;
+    auto set_case = [&](int n_sp, int cold_end,int sink) {
+        for (int h=0;h<n_kv;++h) {
+            auto* ids=hsel.data()+size_t(h)*(kSplatPrMaxSelPages+1);
+            ids[0]=n_sp;
+            for (int j=0;j<n_sp;++j) ids[j+1]=j;
+        }
         cudaMemcpy(d_sel, hsel.data(), sel_n * 4, cudaMemcpyHostToDevice);
-        const int32_t cnt[4] = {0, 0, cold_end, 0};
+        const int32_t cnt[4] = {(cold_end-sink)/64,0,cold_end,(cold_end-sink)/64};
         cudaMemcpy(d_cnt, cnt, 16, cudaMemcpyHostToDevice);
     };
     cudaFuncAttributes fa1{}, fa2{}, fa3{}, fa4{}, fa5{};
@@ -12225,24 +15099,28 @@ int haro_splat_kv_pf_interior_selftest(int n_cases, unsigned long long seed, int
     }
     int cases_q3 = 0, cases_nosp = 0, cases_short = 0, cases_nope = 0;
     bool q3 = false;
-    for (int ci = 0; ci < n_cases; ++ci) {
-        if (ci % 8 == 0) {   // a page format (Q3_0 for a third of the groups), pages, sinks, ring and queries per 8 cases
-            q3 = (rnd() % 3u) == 0u;
+    poison(0);
+    splat_pr_prefill_interior_launch(dim3(0,2),0,d_q,d_snk,d_snv,d_rk,d_rv,
+        nullptr,nullptr,nullptr,d_cnt,0,0,n_head,n_kv,64,2101,false,false,d_pair,8);
+    compare_pair(nullptr,0);
+    for (int ci=0;ci<n_cases;++ci) {
+        if (ci%6==0) {
+            q3=(ci/6)%2!=0;
             fill_pages(q3);
             fill_hot();
         }
-        const bool has_sp = (rnd() % 4u) != 0u;
-        const bool cold_nope = (rnd() & 3u) == 0u;
-        const int T = (ci % 16 == 15) ? t_max : 1 + (int) (rnd() % 400u);
-        const int sink_len = 1 + (int) (rnd() % (uint32_t) sink_max);
-        const int hot_cap = 2100 + (int) (rnd() % (uint32_t) (hot_max - 2100));
-        const int64_t p0 = (ci % 5 == 0) ? (int64_t) (rnd() % 96u) : (int64_t) (rnd() % 60000u);
-        const int64_t pos_hi = p0 + T - 1;
-        // the cold boundary: anywhere from sink_len to the last query (short windows) or far below (the full window)
-        const int64_t span = std::max<int64_t>(1, pos_hi - sink_len + 1);
-        const int cold_end = (int) (sink_len + (int64_t) (rnd() % (uint32_t) std::min<int64_t>(span, 0x7fffffff)));
-        const int n_sp = has_sp ? (int) (rnd() % (uint32_t) (sp_max + 1)) : 0;
-        set_case(n_sp, cold_end);
+        const int lengths[]={1,2,3,15,16,17,31,32,33,1023,1024,1025};
+        const int pages[]={0,1,8,16,17,18};
+        const int sinks[]={0,64,256};
+        const int T=ci<24 ? lengths[ci%12] : 1+int(rnd()%t_max);
+        const int n_sp=ci<24 ? pages[ci%6] : int(rnd()%19);
+        const int sink_len=sinks[(ci+ci/6)%3];
+        const bool has_sp=n_sp!=0, cold_nope=((ci/12+ci)%2)!=0;
+        // A real cold frontier, a full live interval, and a non-power-of-two seam.
+        const int hot_cap=4099;
+        const int cold_end=sink_len+(has_sp?4096:0);
+        const int64_t p0=has_sp ? cold_end+(ci%2 ? 2048 : 1) : 0;
+        set_case(n_sp,cold_end,sink_len);
         cases_q3 += (has_sp && q3) ? 1 : 0;
         cases_nosp += has_sp ? 0 : 1;
         cases_short += (p0 < sink_len) ? 1 : 0;
@@ -12255,8 +15133,9 @@ int haro_splat_kv_pf_interior_selftest(int n_cases, unsigned long long seed, int
         cudaMemset(d_f, 0xbb, (size_t) T * n_head * D * 4);
         cudaMemset(d_g, 0xaa, (size_t) T * n_head * D * 4);
         cudaMemset(d_h, 0x99, (size_t) T * n_head * D * 4);
-        float* const outs[8] = {nullptr, d_a, d_b, d_c, d_e, d_f, d_g, d_h};
-        for (int ver = 1; ver <= 7; ++ver)
+        poison(size_t(T)*n_head*D);
+        float* const outs[9] = {nullptr, d_a, d_b, d_c, d_e, d_f, d_g, d_h, d_pair};
+        for (int ver = 1; ver <= 8; ++ver)
             splat_pr_prefill_interior_launch(grid, 0, d_q, d_snk, d_snv, d_rk, d_rv, has_sp ? d_sk : nullptr,
                                              has_sp ? d_sv : nullptr, has_sp ? d_sel : nullptr, d_cnt, p0, T, n_head, n_kv,
                                              sink_len, hot_cap, q3, cold_nope, outs[ver], ver);
@@ -12269,10 +15148,10 @@ int haro_splat_kv_pf_interior_selftest(int n_cases, unsigned long long seed, int
         cudaMemcpy(ha.data(), d_a, n * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(hb.data(), d_b, n * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(hc.data(), d_c, n * 4, cudaMemcpyDeviceToHost);
-        cudaMemcpy(he.data(), d_e, n * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(hf.data(), d_f, n * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(hg.data(), d_g, n * 4, cudaMemcpyDeviceToHost);
         cudaMemcpy(hh.data(), d_h, n * 4, cudaMemcpyDeviceToHost);
+        compare_pair(he.data(),n);
         long long bad = 0, bad3 = 0, bad4 = 0, bad5 = 0, bad6 = 0, bad7 = 0;
         for (size_t i = 0; i < n; ++i) {
             bad += std::memcmp(&ha[i], &hb[i], 4) != 0 ? 1 : 0;
@@ -12302,6 +15181,107 @@ int haro_splat_kv_pf_interior_selftest(int n_cases, unsigned long long seed, int
             keys += std::min<int64_t>(pos + 1, sink_len) + (int64_t) n_sp * 64 + std::max<int64_t>(0, pos - hl + 1);
         }
     }
+    if (test_tail) {
+        // Canaries run only on explicit CLI request. Probe the first and
+        // last real interior tile, then compare all partials AND merged FP32
+        // outputs for actual boundary query positions and both page sources.
+        const long long before_bad=bad8, before_words=pair_words;
+        long long seams=0, tests=0;
+        int widths=0;
+        constexpr int sink=64;
+        int32_t* step=reinterpret_cast<int32_t*>(d_f);
+        auto* src=reinterpret_cast<CascSrc*>(d_h);
+        std::vector<CascSrc> desc(size_t(2)*kSplatPrMaxSelPages);
+        auto ck=[](cudaError_t err) {
+            if (err!=cudaSuccess) throw std::runtime_error("RI718 canary transfer/launch");
+        };
+        for (int pf : {3072,6144,8192,12288,16384}) {
+            ++widths;
+            const int cap=ri718_ring_capacity(9216,pf,512);
+            if (cap>hot_max || desc.size()*sizeof(CascSrc)>q_n*4 || size_t(kStepCount)>q_n)
+                throw std::runtime_error("RI718 canary span");
+            for (int ci=0;ci<4;++ci) {
+                const int len=ci<2 ? pf-ci : 1+(65535-(ci-2))%pf;
+                const int p0=ci<2 ? 3*pf : 65536-(ci-2)-len;
+                const int cold=sink+(p0-512-sink)/64*64;
+                const int recent=int(ri718_tail_rows(len,true,false));
+                const int head=len-recent;
+                const bool q3_case=(ci&1)!=0, nope=ci>=2;
+                if (p0+len-cold>cap || cold<sink || recent!=std::min(len,1024))
+                    throw std::runtime_error("RI718 seam arithmetic");
+                fill_pages(q3_case);
+                set_case(3,cold,sink);
+                const size_t bytes=q3_case ? 7168u : 9216u;
+                for (size_t i=0;i<desc.size();++i) {
+                    desc[i].k=d_sk+i*bytes;
+                    desc[i].v=d_sv+i*bytes;
+                }
+                ck(cudaMemcpy(src,desc.data(),desc.size()*sizeof(CascSrc),cudaMemcpyHostToDevice));
+                for (int start : {0,std::max(0,(head-4)/2*2)}) {
+                    const int rows=start==0 && head>5 ? 4 : head-start;
+                    if (!rows) continue;
+                    const size_t words=size_t(rows)*n_head*D;
+                    if (words>q_n || (start&1)) throw std::runtime_error("RI718 seam span");
+                    poison(words);
+                    ck(cudaMemset(d_e,0xff,words*4));
+                    for (int ver : {4,5,8}) {
+                        splat_pr_prefill_interior_launch(dim3(rows,2),0,d_q,d_snk,d_snv,d_rk,d_rv,
+                            d_sk,d_sv,d_sel,d_cnt,p0+start,rows,n_head,n_kv,sink,cap,q3_case,nope,
+                            ver==4 ? d_e : d_pair,ver,nullptr,cold,true);
+                        if (ver!=4) { compare_pair(he.data(),words); poison(words); }
+                    }
+                    ++seams;
+                    if (start+rows==head) break;
+                }
+                auto probe=[&](auto ns_tag,bool ind) {
+                    constexpr int NS=decltype(ns_tag)::value;
+                    const dim3 split_grid(NS,2);
+                    const size_t nw=size_t(n_head)*NS*258;
+                    if (nw>q_n) throw std::runtime_error("RI718 partial span");
+                    poison(nw);
+                    ck(cudaMemset(d_e,0xff,nw*4));
+                    if (ind) {
+                        if constexpr (NS==8) throw std::runtime_error("RI718 invalid indirect shape");
+                        else splat_pr_attend_split_v2ind_kernel<NS><<<split_grid,256>>>(
+                                d_q,d_snk,d_snv,d_rk,d_rv,src,d_sel,nullptr,d_cnt,step,kStepCount,
+                                nullptr,1,n_head,n_kv,sink,cap,q3_case,nope,d_e);
+                    } else {
+                        splat_pr_attend_split_v2_kernel<NS><<<split_grid,256>>>(
+                            d_q,d_snk,d_snv,d_rk,d_rv,d_sk,d_sv,d_sel,d_cnt,step,kStepCount,
+                            haro::tree::SplatTile(nullptr),1,n_head,n_kv,sink,cap,q3_case,nope,d_e);
+                    }
+                    ck(cudaGetLastError());
+                    ri718_tail2_kernel<NS><<<split_grid,128>>>(
+                        d_q,d_snk,d_snv,d_rk,d_rv,d_sk,d_sv,ind?src:nullptr,d_sel,d_cnt,
+                        step,kStepCount,sink,cap,q3_case,nope,d_pair);
+                    ck(cudaGetLastError());
+                    compare_pair(he.data(),nw);
+                    splat_pr_attend_merge_kernel<NS><<<dim3(1,16),256>>>(d_e,1,n_head,d_a);
+                    ck(cudaGetLastError());
+                    splat_pr_attend_merge_kernel<NS><<<dim3(1,16),256>>>(d_pair,1,n_head,d_b);
+                    ck(cudaGetLastError());
+                    poison(4096);
+                    ck(cudaMemcpy(d_e,d_a,4096*4,cudaMemcpyDeviceToDevice));
+                    ck(cudaMemcpy(d_pair,d_b,4096*4,cudaMemcpyDeviceToDevice));
+                    compare_pair(he.data(),4096);
+                    ++tests;
+                };
+                for (int pos : {p0+head,p0+len-1,64575,64576,64586}) {
+                    if (pos<p0+head || pos>=p0+len) continue;
+                    std::vector<int32_t> hstep(kStepCount,0);
+                    hstep[kStepPos]=pos;
+                    ck(cudaMemcpy(step,hstep.data(),hstep.size()*4,cudaMemcpyHostToDevice));
+                    probe(std::integral_constant<int,8>{},false);
+                    for (bool ind : {false,true}) {
+                        probe(std::integral_constant<int,16>{},ind);
+                        probe(std::integral_constant<int,32>{},ind);
+                    }
+                }
+            }
+        }
+        std::printf("RI718_DEVICE widths=%d seams=%lld routed=%lld words=%lld tail_bad=%lld\n",
+            widths,seams,tests,pair_words-before_words,bad8-before_bad);
+    }
     std::printf("haro splat-kv pf interior selftest: %d cases (%d Q3 pages, %d without staged pages, %d starting inside the "
                 "sinks, %d cold_nope), %lld query-head keys, %lld output words: v2 vs v1 %lld differ in %lld cases, v3 vs v1 "
                 "%lld differ in %lld cases, v4 vs v1 %lld differ in %lld cases, v4 (2 heads a warp) vs v1 %lld differ in "
@@ -12325,11 +15305,12 @@ int haro_splat_kv_pf_interior_selftest(int n_cases, unsigned long long seed, int
         cudaEventCreate(&e0); cudaEventCreate(&e1);
         const int sps[2] = {12, 0};
         for (int si = 0; si < 2; ++si) {
-            set_case(sps[si], 30000);
+            set_case(sps[si], p0-2048,sink_len);
             const dim3 grid((unsigned) T, (unsigned) n_kv, 1u);
-            double ms_v[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-            float* const outs[8] = {nullptr, d_a, d_b, d_c, d_e, d_f, d_g, d_h};
-            for (int ver = 1; ver <= 7; ++ver) {
+            double ms_v[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            poison(size_t(T)*n_head*D);
+            float* const outs[9] = {nullptr, d_a, d_b, d_c, d_e, d_f, d_g, d_h, d_pair};
+            for (int ver = 1; ver <= 8; ++ver) {
                 float* dst = outs[ver];
                 for (int w = 0; w < 3; ++w)
                     splat_pr_prefill_interior_launch(grid, 0, d_q, d_snk, d_snv, d_rk, d_rv, d_sk, d_sv, d_sel, d_cnt, p0, T,
@@ -12348,10 +15329,10 @@ int haro_splat_kv_pf_interior_selftest(int n_cases, unsigned long long seed, int
             cudaMemcpy(ha.data(), d_a, n * 4, cudaMemcpyDeviceToHost);
             cudaMemcpy(hb.data(), d_b, n * 4, cudaMemcpyDeviceToHost);
             cudaMemcpy(hc.data(), d_c, n * 4, cudaMemcpyDeviceToHost);
-            cudaMemcpy(he.data(), d_e, n * 4, cudaMemcpyDeviceToHost);
             cudaMemcpy(hf.data(), d_f, n * 4, cudaMemcpyDeviceToHost);
             cudaMemcpy(hg.data(), d_g, n * 4, cudaMemcpyDeviceToHost);
             cudaMemcpy(hh.data(), d_h, n * 4, cudaMemcpyDeviceToHost);
+            compare_pair(he.data(),n);
             long long bad = 0, bad3 = 0, bad4 = 0, bad5 = 0, bad6 = 0, bad7 = 0;
             for (size_t i = 0; i < n; ++i) {
                 bad += std::memcmp(&ha[i], &hb[i], 4) != 0 ? 1 : 0;
@@ -12367,6 +15348,7 @@ int haro_splat_kv_pf_interior_selftest(int n_cases, unsigned long long seed, int
             bad5_words += bad5;
             bad6_words += bad6;
             bad7_words += bad7;
+            std::printf("RI716_BENCH v4_ms=%.6f pair_ms=%.6f\n",ms_v[4],ms_v[8]);
             std::printf("haro splat-kv pf interior bench (v5, %d staged Q4 pages): v4 %.3f ms, v5 %.3f ms (%.2fx of v4), "
                         "v5a %.3f ms (%.2fx of v4) a launch; words differing from v1: v5 %lld, v5a %lld of %zu\n", sps[si],
                         ms_v[4], ms_v[6], ms_v[4] / std::max(1e-9, ms_v[6]), ms_v[7], ms_v[4] / std::max(1e-9, ms_v[7]),
@@ -12385,8 +15367,10 @@ int haro_splat_kv_pf_interior_selftest(int n_cases, unsigned long long seed, int
     cudaFree(d_sk); cudaFree(d_sv); cudaFree(d_snk); cudaFree(d_snv); cudaFree(d_rk); cudaFree(d_rv);
     cudaFree(d_sel); cudaFree(d_cnt); cudaFree(d_q); cudaFree(d_a); cudaFree(d_b); cudaFree(d_c);
     cudaFree(d_e); cudaFree(d_f); cudaFree(d_g); cudaFree(d_h);
+    cudaFree(d_poison);
+    std::printf("RI716_DEVICE cases=%d words=%lld pair_bad=%lld\n",n_cases,pair_words,bad8);
     if (err != cudaSuccess) { std::fprintf(stderr, "pf interior selftest: %s\n", cudaGetErrorString(err)); return -1; }
-    return (int) std::min<long long>(bad_words + bad3_words + bad4_words + bad5_words + bad6_words + bad7_words +
+    return (int) std::min<long long>(bad8 + bad_words + bad3_words + bad4_words + bad5_words + bad6_words + bad7_words +
                                      (long long) std::min<unsigned long long>(lean_bad, 0x7fffffffull), 0x7fffffffll);
 }
 
@@ -12595,7 +15579,7 @@ void haro_splat_shadow_stats_reset() {
 }
 
 
-// VM r106/r107/r108 RI-358b CoDA + VM r109 RI-380B L2::evict_first public entry points.
+// CoDA + L2::evict_first public entry points.
 void haro_splat_kv_coda_set_enabled(bool on) {
     haro_coda::set_enabled(on);
 }
@@ -12705,6 +15689,14 @@ void haro_splat_kv_l2_evict_first_set_enabled(bool on) {
 
 bool haro_splat_kv_l2_evict_first_enabled() {
     return haro_coda::is_l2_evict_first();
+}
+
+void haro_splat_kv_ri419_evict_first_set_enabled(bool on) noexcept {
+    g_ri419_splat_evict_first.store(on, std::memory_order_relaxed);
+}
+
+bool haro_splat_kv_ri419_evict_first_enabled() noexcept {
+    return g_ri419_splat_evict_first.load(std::memory_order_relaxed);
 }
 
 

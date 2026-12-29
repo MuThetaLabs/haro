@@ -50,7 +50,7 @@ public:
     size_t row_bytes() const { return n_out_ > 0 ? (size_t) (bytes_ / (uint64_t) n_out_) : 0; }
     /// Exact 2-stage bit-plane LM head handle (Q8_0 / Q6_K on sm_80+; nullptr if unavailable or disabled).
     haro::kernels::BitplaneHeadHandle* bitplane() const { return bitplane_; }
-    /// RI-425 sm_89 rowwise FP8 e4m3 lm_head (strictly opt-in default-OFF; skips when source < FP8 bytes).
+    /// sm_89 rowwise FP8 e4m3 lm_head (strictly opt-in default-OFF; skips when source < FP8 bytes).
     bool fp8_active() const { return fp8_weights_ != nullptr; }
     const haro::kernels::Fp8LmHeadStats& fp8_stats() const { return fp8_stats_; }
     bool run_fp8_gemv(const float* x, float* logits, int ncols, void* stream) const;

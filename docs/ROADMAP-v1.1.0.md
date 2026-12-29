@@ -23,7 +23,7 @@ All four tiers preserve `251,658,240` FP16 block scales (`480 MiB`) and leave th
 | :--- | ---: | ---: | ---: | :--- |
 | **`Lite-8GB`** | `4` | `8,556,383,232 B` | `7.97` | **OPEN [HF PR #3](https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/3)** (`refs/pr/3` verified; Stage-2 pending) |
 | **`Balanced-16GB`** | `5` | `10,569,649,152 B` | `9.84` | **OPEN [HF PR #2](https://huggingface.co/MuThetaLabs/Qwen4-35B-A3B-Mih42/discussions/2)** (`fast70` KL `0.1363`, `87.26%` fid; Stage-2 pending) |
-| **`Pro-24GB`** | `6` | `12,582,915,072 B` | `11.72` | Live (`Step 5`; HF PR #1 open) |
+| **`Pro-24GB`** | `6` | `12,582,915,072 B` | `11.72` | Live (`Pro-24GB (MIH1 kv=6)`; HF PR #1 open) |
 | **`Ultra-24GB`** | `8` | `16,609,446,912 B` | `15.47` | Queued / packing (silicon eval pending) |
 
 Do not cite pending tiers or Stage-2 evaluations (`Qwen4-35B-A3B` 13-task `RULER`, matched `MLX` `0K..1M`, or Damped-TAP Stage-2 evals) as completed results until their audited receipts land.
