@@ -1,4 +1,4 @@
-// haro_safetensors_bf16.hpp — Zero-Dependency C++17 Sharded Safetensors BF16/F16/F32 Reader
+// haro_safetensors_bf16.hpp — RI-454 Zero-Dependency C++17 Sharded Safetensors BF16/F16/F32 Reader
 // Strict Qwen4-35B-A3B layout split:
 //   - GPU BF16 decoder tensors: ~70.08 GB (resident on device)
 //   - CPU-mmap PLE table (`per_layer_token_embd`, 160M x 128 BF16): ~40.96 GB (0 B GPU VRAM!)

@@ -11,6 +11,8 @@
 //   - Prompt prefill (`dense_i8_tc_prefill`): quantizes FP16 activations -> block_q8_1 into caller's scratch, then runs
 //     64-row x 64-token INT8 Tensor Core tiles reading quantized GGUF weight blocks directly (no global FP16 weight
 //     dequantization round-trip).
+#include "haro/kernels/haro_splat_kv.hpp"
+#include <type_traits>
 #include "haro/kernels/dense_i8_tc.hpp"
 
 #include <cuda_fp16.h>
@@ -1566,6 +1568,222 @@ __global__ void __launch_bounds__(256) dense_i8_tc_q8_packed_decode_kernel(
 #endif
 }
 
+// HW_INVARIANT: eight warps split K by 32. The CTA never crosses a descriptor.
+template<int GTYPE,int NTILES>
+__global__ void __launch_bounds__(256) tcPair778(
+        const Q81Block* __restrict__ xq,DenseI8TcStackTarget a,DenseI8TcStackTarget second,
+        DenseI8TcStackTarget third,unsigned bound0,unsigned bound1,int n_in,int T) {
+#if HARO_DENSE_I8_SM80
+    static_assert(GTYPE==kTypeQ8_0 || GTYPE==kTypeQ5_K);
+    unsigned idx=blockIdx.x;
+    auto target=a;
+    if (idx>=bound0) {
+        idx-=bound0; target=second;
+        if (idx>=bound1) { idx-=bound1; target=third; }
+    }
+    const auto* weights=static_cast<const uint8_t*>(target.weights);
+    const int n_out=target.n_out;
+    auto* y=target.y;
+    const int r_base=int(idx)*32;
+    constexpr int MAX_T = NTILES * 8;
+    constexpr int MAX_U32 = chunk_u32_of<GTYPE>();
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;   // 0..7 -> sub-block b = warp within each K=256 chunk!
+    const int lane = tid & 31;
+    const int g = lane >> 2;     // 0..7
+    const int tig = lane & 3;    // 0..3
+    const int nb32 = n_in >> 5;
+    const size_t rbytes = row_bytes_of(GTYPE, n_in);
+    constexpr size_t kChunkBytes = chunk_bytes_of<GTYPE>();
+    constexpr bool kNeedXs=GTYPE==kTypeQ5_K;
+    constexpr int staged=MAX_T*(kNeedXs ? 320 : 288)+32*MAX_U32*4;
+    constexpr int reduced=1024*MAX_T;
+    constexpr int bytes=staged>reduced ? staged : reduced;
+    static_assert(bytes<=16384 && 8*NTILES<=16);
+    __shared__ alignas(16) uint32_t pool[bytes/4];
+    auto* s_xq=reinterpret_cast<int8_t*>(pool);
+    auto* s_dx=reinterpret_cast<float*>(s_xq+MAX_T*256);
+    auto* s_xs=s_dx+MAX_T*8;
+    auto* s_w=reinterpret_cast<uint32_t (*)[MAX_U32]>(s_xs+(kNeedXs ? MAX_T*8 : 0));
+    float acc[2][NTILES][4]={};
+    for (int k_blk0 = 0; k_blk0 < nb32; k_blk0 += 8) {
+        const int nb_here = min(8, nb32 - k_blk0);
+        const int n_bytes = (GTYPE == kTypeQ8_0) ? (nb_here * 34) :
+                            (GTYPE == kTypeIQ4_NL) ? (nb_here * 18) : (int) kChunkBytes;
+        const int full_u32 = n_bytes >> 2;
+        const bool has_tail2 = (n_bytes & 2) != 0;
+        const size_t blk_off = (GTYPE == kTypeQ8_0) ? ((size_t) k_blk0 * 34u) :
+                               (GTYPE == kTypeIQ4_NL) ? ((size_t) k_blk0 * 18u) :
+                               ((size_t) (k_blk0 >> 3) * kChunkBytes);
+        if (tid < MAX_T * 8) {
+            const int t = tid >> 3;
+            const int b = tid & 7;
+            if (t < T && b < nb_here) {
+                const Q81Block& blk = xq[(size_t) t * nb32 + k_blk0 + b];
+                const float dx = __low2float(blk.ds);
+                s_dx[tid] = dx;
+                const uint32_t* src32 = reinterpret_cast<const uint32_t*>(blk.qs);
+                const uint32_t x0 = src32[0], x1 = src32[1], x2 = src32[2], x3 = src32[3];
+                const uint32_t x4 = src32[4], x5 = src32[5], x6 = src32[6], x7 = src32[7];
+                if constexpr (kNeedXs) {
+                    int qsum0 = __dp4a(0x01010101, (int) x0, 0);
+                    qsum0 = __dp4a(0x01010101, (int) x1, qsum0);
+                    qsum0 = __dp4a(0x01010101, (int) x2, qsum0);
+                    qsum0 = __dp4a(0x01010101, (int) x3, qsum0);
+                    int qsum1 = __dp4a(0x01010101, (int) x4, 0);
+                    qsum1 = __dp4a(0x01010101, (int) x5, qsum1);
+                    qsum1 = __dp4a(0x01010101, (int) x6, qsum1);
+                    qsum1 = __dp4a(0x01010101, (int) x7, qsum1);
+                    if constexpr (GTYPE == kTypeQ2_K) {
+                        s_xs[tid * 2 + 0] = dx * (float) qsum0;
+                        s_xs[tid * 2 + 1] = dx * (float) qsum1;
+                    } else {
+                        s_xs[tid] = dx * (float) (qsum0 + qsum1);
+                    }
+                }
+                uint4* dst4 = reinterpret_cast<uint4*>(s_xq + tid * 32);
+                dst4[0] = make_uint4(x0, x1, x2, x3);
+                dst4[1] = make_uint4(x4, x5, x6, x7);
+            } else {
+                s_dx[tid] = 0.0f;
+                if constexpr (GTYPE == kTypeQ2_K) {
+                    s_xs[tid * 2 + 0] = 0.0f;
+                    s_xs[tid * 2 + 1] = 0.0f;
+                } else if constexpr (kNeedXs) {
+                    s_xs[tid] = 0.0f;
+                }
+                uint4* dst4 = reinterpret_cast<uint4*>(s_xq + tid * 32);
+                dst4[0] = make_uint4(0u, 0u, 0u, 0u);
+                dst4[1] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+#pragma unroll
+        for (int rr = 0; rr < 4; ++rr) {
+            const int lr = warp * 4 + rr;
+            if (r_base + lr < n_out) {
+                const uint8_t* p = weights + (size_t) (r_base + lr) * rbytes + blk_off;
+                if constexpr (GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K || GTYPE == kTypeQ2_K) {
+                    const uint32_t* p32 = reinterpret_cast<const uint32_t*>(p);
+                    for (int u = lane; u < full_u32; u += 32) s_w[lr][u] = __ldg(p32 + u);
+                } else {
+                    const bool al4 = (((uintptr_t) p & 3u) == 0u);
+                    for (int u = lane; u < full_u32; u += 32) {
+                        if (al4) {
+                            s_w[lr][u] = __ldg(reinterpret_cast<const uint32_t*>(p) + u);
+                        } else {
+                            const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p + u * 4);
+                            s_w[lr][u] = (uint32_t) __ldg(p16) | ((uint32_t) __ldg(p16 + 1) << 16);
+                        }
+                    }
+                    if (has_tail2 && lane == 0) {
+                        s_w[lr][full_u32] = (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(p + full_u32 * 4));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        const int b=warp;
+        if (b<nb_here) {
+#pragma unroll
+          for (int panel=0;panel<2;++panel) {
+            const int lr=panel*16+g;
+            const bool v0=r_base+lr<n_out;
+            const bool v1=r_base+8+lr<n_out;
+            const auto* blk0=reinterpret_cast<const uint8_t*>(s_w[lr]);
+            const auto* blk1=reinterpret_cast<const uint8_t*>(s_w[lr+8]);
+            if constexpr (GTYPE == kTypeQ8_0) {
+                const uint8_t* p0 = blk0 + b * 34;
+                const uint8_t* p1 = blk1 + b * 34;
+                const float dw0 = v0 ? smem_ld_fp16_b2(p0) : 0.0f;
+                const float dw1 = v1 ? smem_ld_fp16_b2(p1) : 0.0f;
+                const uint32_t a0 = v0 ? smem_ld32_b2(p0 + 2 + tig * 4) : 0u;
+                const uint32_t a2 = v0 ? smem_ld32_b2(p0 + 18 + tig * 4) : 0u;
+                const uint32_t a1 = v1 ? smem_ld32_b2(p1 + 2 + tig * 4) : 0u;
+                const uint32_t a3 = v1 ? smem_ld32_b2(p1 + 18 + tig * 4) : 0u;
+#pragma unroll
+                for (int nt = 0; nt < NTILES; ++nt) {
+                    const int tg = nt * 8 + g;
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_xq + (tg * 8 + b) * 32 + tig * 4);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(s_xq + (tg * 8 + b) * 32 + 16 + tig * 4);
+                    int32_t d[4] = {0, 0, 0, 0};
+                    mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+                    const int t0 = nt * 8 + 2 * tig;
+                    const int t1 = t0 + 1;
+                    acc[panel][nt][0] = fmaf(dw0 * s_dx[t0 * 8 + b], (float) d[0], acc[panel][nt][0]);
+                    acc[panel][nt][1] = fmaf(dw0 * s_dx[t1 * 8 + b], (float) d[1], acc[panel][nt][1]);
+                    acc[panel][nt][2] = fmaf(dw1 * s_dx[t0 * 8 + b], (float) d[2], acc[panel][nt][2]);
+                    acc[panel][nt][3] = fmaf(dw1 * s_dx[t1 * 8 + b], (float) d[3], acc[panel][nt][3]);
+                }
+            } else {
+                const half2 dm0 = v0 ? *reinterpret_cast<const half2*>(blk0) : __floats2half2_rn(0.0f, 0.0f);
+                const half2 dm1 = v1 ? *reinterpret_cast<const half2*>(blk1) : __floats2half2_rn(0.0f, 0.0f);
+                float s0 = 0.0f, mn0 = 0.0f, s1 = 0.0f, mn1 = 0.0f;
+                if (v0) decode_k4_scale_min(blk0 + 4, b, s0, mn0);
+                if (v1) decode_k4_scale_min(blk1 + 4, b, s1, mn1);
+                const float ds0 = __low2float(dm0) * s0, ms0 = __high2float(dm0) * mn0;
+                const float ds1 = __low2float(dm1) * s1, ms1 = __high2float(dm1) * mn1;
+                const int j = b >> 1, hi = b & 1;
+                const uint32_t qh0_lo = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 16 + tig * 4) : 0u;
+                const uint32_t qh0_hi = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 32 + tig * 4) : 0u;
+                const uint32_t qh1_lo = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 16 + tig * 4) : 0u;
+                const uint32_t qh1_hi = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 32 + tig * 4) : 0u;
+                const uint32_t raw0_lo = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 48 + 32 * j + tig * 4) : 0u;
+                const uint32_t raw0_hi = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 48 + 32 * j + 16 + tig * 4) : 0u;
+                const uint32_t raw1_lo = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 48 + 32 * j + tig * 4) : 0u;
+                const uint32_t raw1_hi = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 48 + 32 * j + 16 + tig * 4) : 0u;
+                const uint32_t q4_0l = hi ? ((raw0_lo >> 4) & 0x0F0F0F0Fu) : (raw0_lo & 0x0F0F0F0Fu);
+                const uint32_t q4_0h = hi ? ((raw0_hi >> 4) & 0x0F0F0F0Fu) : (raw0_hi & 0x0F0F0F0Fu);
+                const uint32_t q4_1l = hi ? ((raw1_lo >> 4) & 0x0F0F0F0Fu) : (raw1_lo & 0x0F0F0F0Fu);
+                const uint32_t q4_1h = hi ? ((raw1_hi >> 4) & 0x0F0F0F0Fu) : (raw1_hi & 0x0F0F0F0Fu);
+                const uint32_t a0 = q4_0l | (((qh0_lo >> b) & 0x01010101u) << 4);
+                const uint32_t a2 = q4_0h | (((qh0_hi >> b) & 0x01010101u) << 4);
+                const uint32_t a1 = q4_1l | (((qh1_lo >> b) & 0x01010101u) << 4);
+                const uint32_t a3 = q4_1h | (((qh1_hi >> b) & 0x01010101u) << 4);
+#pragma unroll
+                for (int nt = 0; nt < NTILES; ++nt) {
+                    const int tg = nt * 8 + g;
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_xq + (tg * 8 + b) * 32 + tig * 4);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(s_xq + (tg * 8 + b) * 32 + 16 + tig * 4);
+                    int32_t d[4] = {0, 0, 0, 0};
+                    mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+                    const int t0 = nt * 8 + 2 * tig;
+                    const int t1 = t0 + 1;
+                    acc[panel][nt][0] = fmaf(ds0 * s_dx[t0 * 8 + b], (float) d[0], fmaf(-ms0, s_xs[t0 * 8 + b], acc[panel][nt][0]));
+                    acc[panel][nt][1] = fmaf(ds0 * s_dx[t1 * 8 + b], (float) d[1], fmaf(-ms0, s_xs[t1 * 8 + b], acc[panel][nt][1]));
+                    acc[panel][nt][2] = fmaf(ds1 * s_dx[t0 * 8 + b], (float) d[2], fmaf(-ms1, s_xs[t0 * 8 + b], acc[panel][nt][2]));
+                    acc[panel][nt][3] = fmaf(ds1 * s_dx[t1 * 8 + b], (float) d[3], fmaf(-ms1, s_xs[t1 * 8 + b], acc[panel][nt][3]));
+                }
+            }
+          }
+        }
+        __syncthreads(); // end of every reader lifetime before recycling pool
+    }
+    auto* red=reinterpret_cast<float (*)[MAX_T][32]>(pool);
+#pragma unroll
+    for (int panel=0;panel<2;++panel) {
+#pragma unroll
+        for (int j=0;j<NTILES;++j) {
+            const int t0=8*j+2*tig, r=16*panel+g;
+            red[warp][t0][r]=acc[panel][j][0];
+            red[warp][t0+1][r]=acc[panel][j][1];
+            red[warp][t0][r+8]=acc[panel][j][2];
+            red[warp][t0+1][r+8]=acc[panel][j][3];
+        }
+    }
+    __syncthreads();
+    for (int i=tid;i<T*32;i+=256) {
+        const int t=i>>5, lr=i&31, row=r_base+lr;
+        if (row<n_out) {
+            float sum=0.f;
+#pragma unroll
+            for (int w=0;w<8;++w) sum+=red[w][t][lr];
+            y[size_t(t)*n_out+row]=sum;
+        }
+    }
+#else
+    (void)xq; (void)a; (void)second; (void)third; (void)bound0; (void)bound1; (void)n_in; (void)T;
+#endif
+}
 template <int GTYPE, int NTILES>
 __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
@@ -1870,6 +2088,53 @@ bool dense_i8_tc_prefill_enabled() {
     return dense_i8_tc_supported();
 }
 
+bool tcResources778() {
+    if (!resource778("TC8x1",reinterpret_cast<const void*>(tcPair778<8,1>),
+            80,16384,3,256,0,false,false,nullptr)) return false;
+    if (!resource778("TC8x2",reinterpret_cast<const void*>(tcPair778<8,2>),
+            80,16384,3,256,0,false,false,nullptr)) return false;
+    if (!resource778("TC13x1",reinterpret_cast<const void*>(tcPair778<13,1>),
+            80,16384,3,256,0,false,false,nullptr)) return false;
+    if (!resource778("TC13x2",reinterpret_cast<const void*>(tcPair778<13,2>),
+            80,16384,3,256,0,false,false,nullptr)) return false;
+    return true;
+}
+
+// Both entry points have already checked T, shapes, types and stack aliases.
+static bool pair778(int type,const void* x,const DenseI8TcStackTarget* d,int count,int k,int n,cudaStream_t stream) {
+    if (!Scope770::active() || !plan770().tc_pair() || where778().role==Role778::None ||
+        where778().role==Role778::Down || (type!=kTypeQ8_0 && type!=kTypeQ5_K) ||
+        n>16 || (uintptr_t(x)&3u)) return false; // HW_INVARIANT: 16 FP32 accumulators / lane
+    unsigned blocks[3]={};
+    for (int j=0;j<count;++j) {
+        if ((uintptr_t(d[j].y)&3u) || (uintptr_t(d[j].weights)&(type==kTypeQ8_0 ? 1u : 3u))) return false;
+        if (type==kTypeQ8_0 && !match778({d[j].weights,nullptr,nullptr,k,d[j].n_out})) return false;
+        blocks[j]=(unsigned(d[j].n_out)+31u)>>5;
+    }
+    const unsigned grid=blocks[0]+blocks[1]+blocks[2];
+    unsigned joined=0;
+    for (int j=0;j<count;++j) joined+=(unsigned(d[j].n_out)+15u)/32u;
+    // Logical 36-byte input blocks saved, distinct from physical DRAM traffic.
+    const uint64_t saved=uint64_t(joined)*uint64_t(k/32)*36u*unsigned(n);
+    call778(64,n,type,{uintptr_t(stream),uintptr_t(x),uintptr_t(k),uintptr_t(count),grid,
+        blocks[0],blocks[1],blocks[2],uintptr_t(n>8?16:8),uintptr_t(k/32),uintptr_t(saved)});
+    for (int j=0;j<count;++j) {
+        if (type==kTypeQ8_0) packing778({d[j].weights,nullptr,nullptr,k,d[j].n_out});
+        record770({uintptr_t(d[j].weights),uintptr_t(d[j].y),uintptr_t(d[j].n_out),
+            uintptr_t(k/256)*176u*(type==kTypeQ5_K)+uintptr_t(k/32)*34u*(type==kTypeQ8_0)});
+    }
+    const auto* xp=static_cast<const Q81Block*>(x);
+    const auto a=d[0], b=count>1?d[1]:DenseI8TcStackTarget{}, c=count>2?d[2]:DenseI8TcStackTarget{};
+    auto issue=[&](auto tag) {
+        constexpr int gt=decltype(tag)::value;
+        if (n<=8) tcPair778<gt,1><<<grid,256,0,stream>>>(xp,a,b,c,blocks[0],blocks[1],k,n);
+        else tcPair778<gt,2><<<grid,256,0,stream>>>(xp,a,b,c,blocks[0],blocks[1],k,n);
+    };
+    if (type==kTypeQ8_0) issue(std::integral_constant<int,kTypeQ8_0>{});
+    else issue(std::integral_constant<int,kTypeQ5_K>{});
+    if (cudaPeekAtLastError()!=cudaSuccess) throw std::runtime_error("RI778 ordinary TC launch");
+    return true;
+}
 bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int T, void* stream) {
     if (!dense_i8_tc_supported() || !dense_i8_tc_type_ok(ggml_type)) return false;
@@ -1883,6 +2148,10 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
     }
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (Scope770::active() && plan770().tc_pair()) {
+        const DenseI8TcStackTarget only{weights,y,n_out};
+        if (pair778(ggml_type,x_q8_1,&only,1,n_in,T,s)) return true;
+    }
     const unsigned grid = (unsigned) ((n_out + 15) / 16);
     const auto* w = reinterpret_cast<const uint8_t*>(weights);
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
@@ -1971,6 +2240,8 @@ bool dense_i8_tc_mmvq_stack(int ggml_type, const void* x_q8_1, const DenseI8TcSt
         }
         blocks[i] = (unsigned) (((uint64_t) n_out + 15) / 16);
     }
+    if (Scope770::active() && plan770().tc_pair() &&
+        pair778(ggml_type,x_q8_1,targets,n_targets,n_in,T,static_cast<cudaStream_t>(stream))) return true;
     const unsigned grid = blocks[0] + blocks[1] + blocks[2];
     const DenseI8TcStackTarget empty{};
     const DenseI8TcStackTarget third = n_targets == 3 ? targets[2] : empty;

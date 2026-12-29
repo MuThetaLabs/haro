@@ -174,7 +174,7 @@ void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int
                           const int32_t* res_layer, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err = nullptr);
-/// Haro v13 r4c: Single-launch fused top-8 (256 experts) + Top-P adaptive pruning +
+/// Haro v13 r4c (RI-465): Single-launch fused top-8 (256 experts) + Top-P adaptive pruning +
 /// zero-byte all-resident plan (0 extra kernel launches per layer vs baseline k=8).
 void route_and_plan_256x8_topp(const float* logits, int32_t* ids, float* weights, int n_tok,
                                const int32_t* res_layer, const uint8_t* cache_base,
@@ -187,7 +187,7 @@ void route_and_plan_256x8_topp(const float* logits, int32_t* ids, float* weights
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                         long long capx, void* stream);
-/// Haro v13 r4b: True zero-byte VRAM skip planner — omits entries with weights[i] == 0.0f
+/// Haro v13 r4b (RI-465): True zero-byte VRAM skip planner — omits entries with weights[i] == 0.0f
 /// so ALL grouped/single-token MIH1 kernels skip reading their VRAM weight slabs completely.
 void resident_plan_topp(const int32_t* ids, const float* weights, int n_entries, int k,
                         const int32_t* res_layer, int n_expert,
@@ -308,7 +308,7 @@ void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_str
 void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cell,
                       void* stream);
 
-// ---- DFlash2 Spine-Plus-Leaves T<=16 Tree Verification Kernels ----
+// ---- Vortex-D Spine-Plus-Leaves T<=16 Tree Verification Kernels ----
 // tree_meta[0..31] = parent[t] (-1 for root, t-1 for spine, 0..spine_len-2 for leaves),
 // Words 32..34 hold spine length, position and row count. See tree_layout.hpp.
 void gdn_conv_l2_tree(const float* history, const float* qkv, const float* conv_w, float* h, int channels,

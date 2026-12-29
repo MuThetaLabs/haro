@@ -1,13 +1,13 @@
 #pragma once
-// haro_engram_bloom.hpp - Drop-In LOP3.LUT Bloom-Gated Host-RAM Engram Residual.
+// haro_engram_bloom.hpp - RI-420 + RI-428 Drop-In LOP3.LUT Bloom-Gated Host-RAM Engram Residual.
 //
 // Live Colab L4 (sm_89) proven basis:
 //   - colab-s2-qwen4-engram-bloom-l4-r2 (drive_pulls=0, vram_weight_delta=0 B, leak=0 B):
-// * Part A: 2.0 MiB L2-resident LOP3.LUT 3-hash Bloom filter (0 LDL/STL, 50 LOP3),
+//     * Part A (RI-428): 2.0 MiB L2-resident LOP3.LUT 3-hash Bloom filter (0 LDL/STL, 50 LOP3),
 //       0 false negatives, FPR=0.004322 (theo=0.00439), 0.088 ns/tok neg-query rejection
 //       (65,113.6x vs 10M host lookup), 89.65% Host-RAM/PCIe read cut at 10% hit rate
 //       (74.8% @ 25% hit, 49.89% @ 50% hit).
-// * Part B: Real Qwen/Qwen4-35B-A3B BF16 vs INT8 per-row-quantized Engram table:
+//     * Part B (RI-420): Real Qwen/Qwen4-35B-A3B BF16 vs INT8 per-row-quantized Engram table:
 //       d=64 INT8 = 66 B/entry (629.43 MiB @ 10M, 1.939x vs 1220.7 MiB BF16), delta CE=5.939178
 //       vs BF16 5.939292 nats (gap=0.000114 nats, -99.74% PPL), gate=0.0 exact 0.0 diff;
 //       d=32 INT8 = 34 B/entry (324.25 MiB @ 10M, 1.882x), delta CE=4.177287 vs BF16 4.177221 nats.

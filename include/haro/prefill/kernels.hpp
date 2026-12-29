@@ -61,7 +61,7 @@ void gr_broadcast(const float* e, float* R, int64_t T, void* stream);
 
 // ---- GDN (state 128, 16 k heads, 48 v heads, 10240 conv channels, 4 taps)
 /// gate[t,h] = softplus(ab[t,h] + dt[h]) * ssm_a[h];  beta[t,h] = sigmoid(ab[t, 48 + h])  (ab: [T, 96])
-// Per-prefill ownership. No global event state or per-token host polling.
+// RI722. Per-prefill ownership. No global event state or per-token host polling.
 struct Ri722Meter {
     enum Part { Conv, History, Norm, Kh, Reduce, Out };
     void* owner=nullptr;
@@ -184,7 +184,7 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
 void rms_rope_tqt_rot128_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, int64_t out_ts, const float* w,
                               int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0,
                               const haro::kernels::RopeScaling& scaling, void* stream);
-// checked spans. The caller owns capacity and stream dependencies.
+// RI-721 checked spans. The caller owns capacity and stream dependencies.
 bool ri721_qsa_views(const float*,const float*,const float*,const uint16_t*,int64_t,int64_t,int64_t,int64_t);
 bool ri721_hc_views(const float*,const float*,const float*,int64_t,int64_t,const float*,const float*,const uint16_t*,int64_t,bool);
 int ri721_device_test(bool hc);

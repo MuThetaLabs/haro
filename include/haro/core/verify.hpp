@@ -29,6 +29,7 @@
 #include "haro/core/wave2_layout.hpp"
 namespace haro::wave2 { struct Wave2Arena; }
 
+#include "haro/kernels/native_mmvq.hpp"
 #include <cstdio>
 
 #include "haro/core/expert_source.hpp"
@@ -40,6 +41,7 @@ namespace haro::wave2 { struct Wave2Arena; }
 #include "haro/core/haro_indirect_batch_graph.hpp"
 #include "haro/core/layer.hpp"
 #include "haro/core/session.hpp"
+#include "haro/kernels/haro_splat_kv.hpp"
 #include "haro/kernels/sampler.hpp"
 #include "haro/kernels/window_limits.hpp"
 #include "haro/kernels/verify_kernels.hpp"
@@ -56,7 +58,7 @@ namespace haro::wave2 { struct Wave2Arena; }
 #include <vector>
 
 namespace haro::core {
-// Process startup publishes the plan before constructing the first
+// RI727. Process startup publishes the plan before constructing the first
 // verifier. Slot clones and graph capture read the same immutable decision.
 struct BatchPlan727 {
     bool dec_batch=true, batch_slot_runs=true, dma_mode_a=false;
@@ -134,6 +136,13 @@ public:
     void discard_forest();
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
+    bool seal806(const haro::kernels::Limits806& limits) {
+        if (sealed806_ || wt_ || max_t_ || (limits.enabled() && !limits.qualified)) return false;
+        probe806_.policy=limits;
+        sealed806_=true;
+        return true;
+    }
+    bool read_teacher806(int rows,int64_t pos,float* out,std::string& error);
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; } // before init/capture
     void set_mih_runtime(const MihRuntime* mih) { mih_ = mih; if (next_) next_->set_mih_runtime(mih); } // MIH1 overlay before init/capture
     void set_lora_router(const LoraRouterRuntime* lr) { lora_rt_ = lr; if (next_) next_->set_lora_router(lr); } // runtime LoRA + router bias
@@ -176,7 +185,7 @@ public:
         return next_ == nullptr && lb_ == 0 && count > 1 && count <= max_t_ && count <= haro::kernels::kVerifyMaxT && count <= haro::tree::wave;
 #endif
     }
-    /// DFlash2 spine-plus-leaves window. Uses a single captured graph per T
+    /// Vortex-D spine-plus-leaves window. Uses a single captured graph per T
     /// across all tree topologies (0 recaptures); a fused tree also supports an all-spine layout.
     bool run_tree(const haro::vxdf::VxdfTreeSpec& tree, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                   std::string& err);
@@ -310,7 +319,7 @@ public:
     // Queue only a verified linear prefix. commit() still owns publication.
     bool prepare_commit6(int n_keep, std::string& err);
     bool ticketed6() const { return ticket6_; }
-    /// Commit a DFlash2 v0.5 tree window: keeps spine nodes `0..spine_keep-1`, and if `accepted_leaf >= spine_keep`
+    /// Commit a Vortex-D v0.5 tree window: keeps spine nodes `0..spine_keep-1`, and if `accepted_leaf >= spine_keep`
     /// promotes that branch leaf's GDN/QSA/tap state into slot `spine_keep` before committing `spine_keep + 1` tokens.
     bool commit_tree(int spine_keep, int accepted_leaf, std::string& err);
 
@@ -350,6 +359,7 @@ public:
     /// one entry per slot (indexed by slot ID), each in 1..that slot's group length.
     bool commit_slot_prefixes(const int* keep, std::string& err, mih5_commit::Permit permit={});
     /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU). 0 = unbounded.
+    bool configure800(size_t ceiling,uint64_t reserve,uint64_t debt,uint64_t measured,int cohort,std::string& err);
     void set_batch_graph_limit(size_t n) {
         batch_graph_limit_ = n;
         haro::core::indirect_bg::global_stats().cap.store(static_cast<uint64_t>(n), std::memory_order_relaxed);
@@ -617,6 +627,100 @@ public:
     bool reset_expert_hits();
 
 private:
+    bool sealed806_=false;
+    // One host owner. Bind after successful graph creation. Completion records are
+    // chronological, so even a recycled exec address cannot inherit another census.
+    struct Probe806 {
+        using U=unsigned long long;
+        using Role=haro::kernels::Role806;
+        using Route=haro::kernels::Result806;
+        haro::kernels::Limits806 policy{};
+        struct Site {
+            int layer, group, n, dtype, in, out;
+            uintptr_t weight;
+            Role role;
+            Route route;
+        };
+        struct Graph {
+            int width;
+            bool batch;
+            std::vector<Site> sites;
+            U completed;
+        };
+        struct Event { uintptr_t handle; size_t bind; U count; };
+        std::vector<Graph> graphs;
+        std::vector<Event> journal;
+        std::vector<Site> recording;
+        cudaGraphExec_t launched=nullptr;
+        U epoch=0;
+        const void* model=nullptr;
+        bool valid=true;
+        bool current(const void* wt,int dev) const {
+#if !defined(HARO_GPU_METAL) && !defined(HARO_USE_HIP)
+            return !policy.enabled() || (policy.device==dev &&
+                (!epoch || (model==wt && epoch==haro::kernels::registry806())));
+#else
+            (void)wt; (void)dev; return !policy.enabled();
+#endif
+        }
+        void bind(cudaGraphExec_t handle,int width,bool batch) {
+            graphs.push_back({width,batch,{},0});
+            graphs.back().sites.swap(recording);
+            journal.push_back({uintptr_t(handle),graphs.size(),0});
+        }
+        void completed(cudaGraphExec_t handle) {
+            if (!handle) { valid=false; return; }
+            if (journal.empty() || journal.back().bind || journal.back().handle!=uintptr_t(handle))
+                journal.push_back({uintptr_t(handle),0,0});
+            ++journal.back().count;
+        }
+        // Only called on verifier teardown. No formatting, synchronization or graph
+        // lookup at replay. Role IDs follow Role806, panel starts are group-local.
+        void report() {
+            std::map<uintptr_t,size_t> live;
+            for (const auto& e:journal) {
+                if (e.bind) live[e.handle]=e.bind;
+                else if (const auto i=live.find(e.handle); i!=live.end()) graphs[i->second-1].completed+=e.count;
+                else valid=false;
+            }
+            U tc=0, trial=0, panels=0, fallback=0, plain=0, il=0, packed=0, stacks=0;
+            size_t gen=0;
+            for (const auto& g:graphs) {
+                ++gen;
+                for (const auto& s:g.sites) {
+                    const auto& r=s.route;
+                    if (r.panels) { trial+=g.completed; panels+=g.completed*U(r.panels); }
+                    else if (r.path[0]=='T' && r.path[1]=='C') tc+=g.completed;
+                    else {
+                        fallback+=g.completed;
+                        if (r.packed) packed+=g.completed;
+                        else if (r.path[0]=='I') il+=g.completed;
+                        else if (r.path[0]=='S') stacks+=g.completed;
+                        else if (r.path[0]=='P' && r.path[1]=='L') plain+=g.completed;
+                    }
+                    std::fprintf(stderr,"RI807_SITE gen=%zu family=%s T=%d group=%d n=%d layer=%d role=%u "
+                        "shape=%dx%d dtype=%d weight=%llx packed=%d baseline=%s path=%s reason=%s completed=%llu panels=%d spans=",
+                        gen,g.batch?"batch":"solo",g.width,s.group,s.n,s.layer,unsigned(s.role),s.in,s.out,
+                        s.dtype,U(s.weight),int(r.packed),r.baseline,r.path,r.reason,g.completed,r.panels);
+                    if (r.panels) for (int j=0;j<s.n;) {
+                        const int h=haro::kernels::panel806(s.n-j);
+                        std::fprintf(stderr,"%s%d+%d",j?",":"",j,h);
+                        j+=h;
+                    }
+                    std::fputc('\n',stderr);
+                }
+            }
+            std::fprintf(stderr,"RI807_TOTAL device=%d sm=%d epoch=%llu q8_out=%d q5_out=%d q5_in=%d kv4=%d "
+                "graphs=%zu mmvq_trials=%llu panels=%llu tc=%llu other=%llu plain=%llu il=%llu packed=%llu stack=%llu valid=%d\n",
+                policy.device,policy.arch,epoch,policy.q8_out,policy.q5_out,policy.q5_in,int(policy.pad),
+                graphs.size(),trial,panels,tc,fallback,plain,il,packed,stacks,int(valid));
+        }
+        ~Probe806() {
+            if (policy.enabled()) {
+                try { report(); } catch (...) { std::fprintf(stderr,"RI807_TOTAL valid=0 reason=report\n"); }
+            }
+        }
+    } probe806_;
     wave2::Wave2Arena* wave2_=nullptr;
     const float* wave2_taps_=nullptr;
     SessionState* forest_slot(const wave2::Forest&,int) const;
@@ -632,8 +736,24 @@ private:
     std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
     uint64_t bm_tick_ = 0;
+    using Key800=std::vector<int>;
+    struct Budget800 {
+        bool enabled=false, building=false, calibrating=false, priced=false;
+        uint64_t ceiling=0, unpaid=0, price=0, high=0, free0=0, low=0;
+        uint64_t hits=0, misses=0, made=0, evicted=0, invalid=0, failed=0, probes=0;
+        cudaGraphExec_t verify=nullptr,commit=nullptr,save=nullptr,deferred=nullptr;
+        std::map<Key800,size_t> leases;
+        std::map<Key800,uint64_t> distinct;
+        std::map<Key800,bool> surveyed;
+        Key800 selected;
+    } budget800_;
+    bool quote800(const Key800&,bool,std::string&);
+    bool family800(const Key800&,const int*,int,int,std::string&);
+    bool drop800(const Key800&,std::string&);
+    bool check800(const Key800&,bool,std::string&);
+    bool sample800(std::string&);
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
-    bool indirect_batch_graph_ = false;    ///<: opt-in 256 B slot-indirect table + bounded cap
+    bool indirect_batch_graph_ = false;    ///< Haro v13 r6 RI-472: opt-in 256 B slot-indirect table + bounded cap
     haro::core::indirect_bg::IndirectBatchSlotMap* d_indirect_slot_map_ = nullptr;  ///< lazy 256 B device slot map (0 B when OFF)
     uint32_t indirect_upload_seq_ = 0u;
     int last_rows_[haro::kernels::kWindowMaxT] = {};                ///< the slots of the last batch window's rows
@@ -683,6 +803,22 @@ private:
         const bool cascade = casc_key() != 0;
         if (cascade) k.push_back(batch_cow_shared_end_ >= 4096 ? 3 : 2);
         append_splat_fallback_key(k, rows, S, cascade && batch_cow_shared_end_ >= 4096);
+        const auto& policy800=haro::kernels::plan770();
+        if (policy800.trialKey800()) {
+            auto stamp=[&](uintptr_t u){ k.push_back(int(uint32_t(u))); k.push_back(int(uint64_t(u)>>32)); };
+            for(auto u:policy800.descriptor800()) stamp(u);
+            stamp(device_); stamp(max_t_); stamp(batch_cow_shared_end_); stamp(mih5_pool_epoch_);
+            stamp(mih5_scratch_gen_); stamp(mih6_generation_); stamp(uintptr_t(cs_)); stamp(uintptr_t(w_));
+            stamp(uintptr_t(step_)); stamp(uintptr_t(slot_off_d_)); stamp(uintptr_t(hit_scratch_));
+            int run=0;
+            for(int t=0;t<S;++t) {
+                ++run;
+                if (t+1==S || rows[t]!=rows[t+1]) {
+                    stamp(run); stamp(policy800.mma800>0 && run>=policy800.mma800 && run<=16); run=0;
+                }
+            }
+            for(auto u:haro::kernels::owners785()) stamp(u);
+        }
         return k;
     }
     static std::vector<int> batch_key(const int* rows, int S, int hbase) {
@@ -1050,6 +1186,14 @@ private:
     cudaEvent_t splat_lane_fork_ = nullptr;
     cudaEvent_t splat_lane_join_[4] = {nullptr, nullptr, nullptr, nullptr};
     int splat_lane_n_ = 4;   // (F6): the lanes with a stage (min(--batch slots, 4)); the slot runs go round them
+    // HW_INVARIANT: one lifetime per verifier. Track graph launches through
+    // finish even when the host graph-launch helper returns early.
+    struct Flight770 {
+        cudaGraphExec_t exec=nullptr;
+        cudaStream_t stream=nullptr;
+        ~Flight770();
+        void finish(bool success);
+    };
     bool capture_oom_ = false;          // the last capture's instantiate found no VRAM (prepare)
     cudaGraphExec_t commit_exec_ = nullptr;
 
@@ -1202,15 +1346,15 @@ private:
     float* wide_val_dev_ = nullptr;
     int32_t* wide_idx_dev_ = nullptr;
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
-    void* opp_state_ = nullptr;   // opt-in cold-MoE opposite-pivot state (nullptr when OFF)
-    void* partb_state_ = nullptr; // r96 Sealed Part-B cold-MoE state (nullptr when OFF or 40/40 VRAM)
+    void* opp_state_ = nullptr;   // RI-352 / RI-350 opt-in cold-MoE opposite-pivot state (nullptr when OFF)
+    void* partb_state_ = nullptr; // r96 Sealed Part-B (RI-411/413/366b) cold-MoE state (nullptr when OFF or 40/40 VRAM)
     void ensure_opposite_pivot();
     void destroy_opposite_pivot();
     void ensure_partb_state();
     void destroy_partb_state();
 };
 
-/// Unified (Splat-KV + Cold-MoE Shadow RAM Frame) and (ActShip RAM Co-Processor) metrics snapshot.
+/// Unified RI-352 (Splat-KV + Cold-MoE Shadow RAM Frame) and RI-350 (ActShip RAM Co-Processor) metrics snapshot.
 bool haro_opposite_stats_snapshot(ShadowRamMetrics* shadow_out, ActShipMetrics* actship_out);
 void haro_opposite_stats_reset();
 

@@ -1,13 +1,13 @@
 /*
- * haro_quant_zero_pytorch.cu - Zero-PyTorch C++/CUDA Quantizer & Alignment Library (haro-quant).
+ * haro_quant_zero_pytorch.cu - RI-461 Zero-PyTorch C++/CUDA Quantizer & Alignment Library (haro-quant).
  *
  * Replaces Python/PyTorch offline Mih LDLQ trellis quantization and Cardan/Procrustes alignment
  * with ONE standalone C++/CUDA library (`libharo_quant.so` via `nvcc -O3 --shared -lcublas -lcusolver`):
- * 1. Native CUDA Hadamard/Incoherence rotation (FWHT-32 warp shuffle, Rademacher signs, 0 spills).
- * 2. Block Cholesky-LDLQ Hessian feedback quantization to MIH1 trellis (`kv=5` / `kv=6` bit-exact
- * LSB-first pack format, FP16 group scale, 0 spills) + dequant reconstruction SQNR verifier.
- * 3. Native cuBLAS/cuSOLVER Cardan Ridge (`min ||XW - Y||_F^2 + lam||W||_F^2` via Spotrf/Spotrs)
- * and orthogonal Procrustes (`U V^T` via Sgesvd + Sgemm) solver.
+ *   1. Native CUDA Hadamard/Incoherence rotation (FWHT-32 warp shuffle, Rademacher signs, 0 spills).
+ *   2. Block Cholesky-LDLQ Hessian feedback quantization to MIH1 trellis (`kv=5` / `kv=6` bit-exact
+ *      LSB-first pack format, FP16 group scale, 0 spills) + dequant reconstruction SQNR verifier.
+ *   3. Native cuBLAS/cuSOLVER Cardan Ridge (`min ||XW - Y||_F^2 + lam||W||_F^2` via Spotrf/Spotrs)
+ *      and orthogonal Procrustes (`U V^T` via Sgesvd + Sgemm) solver.
  */
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>

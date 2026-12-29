@@ -1,5 +1,5 @@
 #pragma once
-// haro_waveguide_4hop.hpp - 40-Layer Hot-Path Waveguide 4-Hop MoE Corridor Prefetch
+// haro_waveguide_4hop.hpp - RI-445 40-Layer Hot-Path Waveguide 4-Hop MoE Corridor Prefetch
 // Header-only C++17 drop-in pack. Strictly DEFAULT-OFF:
 //   - HARO_WAVEGUIDE_HOPS=0 / --haro-waveguide-hops 0 / --haro-waveguide-table ""
 //   - Allocates 0 B when disabled or unloaded.

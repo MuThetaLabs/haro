@@ -11524,10 +11524,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                          "the answer, the session handed over in RAM (also \"split_serve\" in the config: "
                          "{\"prefill_gpu\": 0, \"decode_gpu\": 1}; docs/SPLIT_SERVE.md)")
     ap.add_argument("--typing", choices=("off", "read"), default=None,
-                    help="prefill-while-typing policy (off default; read = debounced prefix & attachment prefill, "
+                    help="Phase 60 (RI-248) prefill-while-typing policy (off default; read = debounced prefix & attachment prefill, "
                          "private draft OFF; also $HARO_TYPING_MODE=read when --typing is not passed)")
     ap.add_argument("--typing-poll-ms", type=int, default=200,
-                    help="debounce poll threshold in ms (default: 200)")
+                    help="Phase 60 (RI-248) debounce poll threshold in ms (default: 200)")
     ap.add_argument("--haro-auto-c-defaults", type=int, choices=(0, 1), default=None,
                     help="Haro v13 r5 opt-in: auto-apply empirically proven C>1 / C==1 defaults (env HARO_AUTO_C_DEFAULTS, default 0)")
     ap.add_argument("--haro-adaptive-cap", type=int, default=None,

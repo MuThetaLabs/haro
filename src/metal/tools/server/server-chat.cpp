@@ -638,7 +638,7 @@ json server_chat_convert_anthropic_to_oai(const json & body) {
     // Handle max_tokens (required in Anthropic, but we're permissive)
     if (body.contains("max_tokens")) {
         oai_body["max_tokens"] = body.at("max_tokens");
-    } // defer omissions to admission after formatting and tokenization.
+    } // RI-692: defer omissions to admission after formatting and tokenization.
 
     // Pass through common params
     for (const auto & key : {"temperature", "top_p", "top_k", "stream", "chat_template_kwargs", "id_slot"}) {

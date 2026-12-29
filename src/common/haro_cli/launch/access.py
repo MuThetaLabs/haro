@@ -90,7 +90,7 @@ def lan_ips() -> list[str]:
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.settimeout(0.2)
-        s.connect(("192.0.2.1", 1))          # no packet is sent; it picks the interface of the default route
+        s.connect(("10.255.255.255", 1))          # no packet is sent; it picks the interface of the default route
         found.append(s.getsockname()[0])
         s.close()
     except OSError:

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// r2 dense split-K arms and stable tail combine. No benchmark or device timing.
+// RI-489 r2 dense split-K arms and stable tail combine. No benchmark or device timing.
 #include "haro_cow_shared_attn.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>

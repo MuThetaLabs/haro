@@ -224,7 +224,7 @@ inline VxdfTreeSpec pack(const int32_t* ids,int len,int cap,int scored,
         out.engram_bucket[t]=-1;
     };
     append(-1,ids[0],vxdf::NodeOrigin::Anchor);
-    for (int j=1;j<len;++j) append(j-1,ids[j],j<=scored ? vxdf::NodeOrigin::NeuralDraft : vxdf::NodeOrigin::CopyPtr);
+    for (int j=1;j<len;++j) append(j-1,ids[j],j<=scored ? vxdf::NodeOrigin::VortexD : vxdf::NodeOrigin::CopyPtr);
     out.spine_len=len;
     if (!prob || !alt || !prob2) return out;
     uint32_t used=0;
@@ -238,7 +238,7 @@ inline VxdfTreeSpec pack(const int32_t* ids,int len,int cap,int scored,
             }
         }
         if (best<0) break;
-        append(best,alt[best],vxdf::NodeOrigin::NeuralDraft);
+        append(best,alt[best],vxdf::NodeOrigin::VortexD);
         used|=1u<<best;
     }
     return out;
@@ -352,7 +352,7 @@ struct RowBudget {
             out.parent[t]=int8_t(j);
             out.depth[t]=uint8_t(j+1);
             out.ancestor_mask[t]=out.ancestor_mask[j]|(1u<<t);
-            out.origin[t]=vxdf::NodeOrigin::NeuralDraft;
+            out.origin[t]=vxdf::NodeOrigin::VortexD;
             out.engram_bucket[t]=-1;
         }
         first_copy=scored+1;

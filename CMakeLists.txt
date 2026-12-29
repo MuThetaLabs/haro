@@ -388,6 +388,9 @@ else()
   message(FATAL_ERROR "HARO_BACKEND must be cuda or metal (got '${HARO_BACKEND}')")
 endif()
 
+if((HARO_BUILD_AUDIO OR HARO_MIH_AUDIO_V1) AND NOT TARGET haro_r7f_audio)
+    message(FATAL_ERROR "Native HAP1 requires the unified CUDA server target")
+endif()
 # Keep the original link graph when all candidate features are disabled.
 if(HARO_V12_ENABLED)
   foreach(consumer haro haro-vision llama-server haro-server)

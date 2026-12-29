@@ -1,6 +1,6 @@
 #pragma once
 /*
- * haro_kv_fp16_tail.hpp - Rolling FP16 Precision Tail Ahead of Haro TQT/Splat-KV.
+ * haro_kv_fp16_tail.hpp - RI-462 Rolling FP16 Precision Tail Ahead of Haro TQT/Splat-KV.
  *
  * Strictly default-OFF (`--haro-kv-fp16-tail 0|1`, `HARO_KV_FP16_TAIL=0`, kDefaultOffBytes = 0ULL).
  * Maintains a rolling FP16/BF16 ring buffer of `tail_tokens` (default 1024 -> +20.000 MiB exact

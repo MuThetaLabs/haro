@@ -1,5 +1,5 @@
 #pragma once
-// haro_moe_lookahead_l1.hpp - Ping-Pong Layer L+1 Cold-Expert Lookahead Prefetch Scheduler.
+// haro_moe_lookahead_l1.hpp - RI-413 Ping-Pong Layer L+1 Cold-Expert Lookahead Prefetch Scheduler.
 //
 // Zero-dependency C++17 / CUDA-ready header implementing:
 //   - Disjoint Bank A / Bank B double-buffered device staging buffers (bank = layer & 1)
@@ -231,7 +231,7 @@ public:
         }
         const uint8_t bank = force_bank_override ? (forced_bank & 1u) : static_cast<uint8_t>(target_layer & 1);
 
-        // s2-bl01 0-RW-hazard invariant: NEVER overwrite a bank that is still being read by Layer L
+        // s2-bl01 RI-413 0-RW-hazard invariant: NEVER overwrite a bank that is still being read by Layer L
         // or still in-flight without a completed compute-done release fence!
         if (bank_state_[bank] != BankState::kFree || bank_compute_done_gen_[bank] < bank_gen_[bank]) {
             stats_.rw_hazards_caught++;
@@ -246,7 +246,7 @@ public:
             const uint32_t w = static_cast<uint32_t>(eid) >> 6;
             const uint32_t b = static_cast<uint32_t>(eid) & 63u;
             if (skip_already_in_vram_mask != nullptr && ((skip_already_in_vram_mask[w] >> b) & 1u) != 0u) {
-                continue;  // Already hot-resident in VRAM (Shadow-LRU hit -> skip PCIe!)
+                continue;  // Already hot-resident in VRAM (RI-366b Shadow-LRU hit -> skip PCIe!)
             }
             u_mask[w] |= (1ull << b);
         }

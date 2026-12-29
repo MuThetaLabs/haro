@@ -1,5 +1,5 @@
 #pragma once
-// haro_quant_zero_pytorch.hpp - Zero-PyTorch Quantizer & Cardan Solver (Haro v13 r3)
+// haro_quant_zero_pytorch.hpp - RI-461 Zero-PyTorch Quantizer & Cardan Solver (Haro v13 r3)
 // Strictly default-OFF (0 B overhead when not invoked).
 
 #include <stdint.h>

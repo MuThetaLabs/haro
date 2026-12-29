@@ -1264,7 +1264,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.mparams      =*/ &mparams_dft,
         /*.cparams      =*/ &cparams_dft,
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
-        /*require both fit estimates*/ params.ri753_auto,
+        /*.ri753_required =*/ params.ri753_auto,
         /*.vision_bytes =*/ params.ri753_vision,
         /*.vision_device_bytes =*/ params.ri753_vision_device,
         /*.guard_bytes =*/ params.ri753_guard,

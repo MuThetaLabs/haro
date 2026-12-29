@@ -1,5 +1,5 @@
 #pragma once
-// haro_umf_v2_dma.hpp - Haro-UMF v2 Zero-Copy Pinned Ring DMA Manager.
+// haro_umf_v2_dma.hpp - RI-411 Haro-UMF v2 Zero-Copy Pinned Ring DMA Manager.
 //
 // Zero-dependency C++17 / CUDA-ready header implementing:
 //   - Double-buffered 64-byte-aligned pinned host staging slab (2 banks)
@@ -33,7 +33,7 @@
 namespace haro::core::umf_v2 {
 
 inline constexpr uint32_t kUmfAlignBytes = 64u;
-inline constexpr uint32_t kUmfDefaultRingCap = 128u;  // Power-of-2 >= 80 (safe ring)
+inline constexpr uint32_t kUmfDefaultRingCap = 128u;  // Power-of-2 >= 80 (RI-410/411 safe ring)
 inline constexpr uint32_t kUmfMaxBanks = 2u;
 
 enum class TierOwner : uint8_t {
@@ -107,7 +107,7 @@ struct UmfV2Config {
     }
 };
 
-// Flat descriptor slot with atomic 64-bit generation tag, 32-bit state/flags,
+// Flat descriptor slot with RI-202 atomic 64-bit generation tag, 32-bit state/flags,
 // and per-slot active reader lease count (no heap pointers; non-copyable).
 struct UmfRingSlot {
     std::atomic<uint64_t> generation{0u};
@@ -174,7 +174,7 @@ public:
         shutdown();
         if (drain_failed_.load(std::memory_order_acquire) ||
             active_readers_.load(std::memory_order_acquire) != 0u) {
-            return false;  // retain live banks until confirmed drain completes.
+            return false;  // RI-202: retain live banks until confirmed drain completes.
         }
         cfg_ = cfg;
         cfg_.apply_env_fallback();
@@ -228,7 +228,7 @@ public:
     }
 
     void shutdown() noexcept {
-        // close admission atomically before draining.
+        // RI-202: close admission atomically before draining.
         active_flag_.store(false, std::memory_order_release);
         stats_.active = false;
         const bool readers_drained = (active_readers_.load(std::memory_order_acquire) == 0u);
@@ -322,7 +322,7 @@ public:
     }
     uint32_t ring_capacity() const noexcept { return cfg_.ring_capacity; }
 
-    /// atomic 3-tier single-owner dirty invariant check.
+    /// RI-411 / RI-202 atomic 3-tier single-owner dirty invariant check.
     /// Rejects both dual-tier dirty and same-tier concurrent writer claims.
     UmfStatus mark_page_tier_dirty(uint32_t page_id, TierOwner tier) noexcept {
         if (!active()) return UmfStatus::kDisabled;
@@ -351,7 +351,7 @@ public:
         page_dirty_mask_[page_id].store(0u, std::memory_order_release);
     }
 
-    /// only clears the fault latch after confirmed drain (zero live readers & zero in-flight slots).
+    /// RI-202: only clears the fault latch after confirmed drain (zero live readers & zero in-flight slots).
     bool clear_fault_latch_if_drained() noexcept {
         if (active_readers_.load(std::memory_order_acquire) != 0u ||
             in_flight_count() != 0u ||
@@ -399,13 +399,13 @@ public:
 
         const uint32_t idx = static_cast<uint32_t>(cur_head & ring_mask_);
         UmfRingSlot& s = ring_[idx];
-        // never recycle a slot with an active reader lease.
+        // RI-202: never recycle a slot with an active reader lease.
         if (s.active_readers.load(std::memory_order_acquire) != 0u) {
             stats_.ring_full_rejects++;
             t.status = UmfStatus::kRingFull;
             return t;
         }
-        // non-wrapping 64-bit generation tag (0 reserved, forced latch before wrap).
+        // RI-202: non-wrapping 64-bit generation tag (0 reserved, forced latch before wrap).
         const uint64_t gen = next_gen_.fetch_add(1u, std::memory_order_acq_rel);
         if (gen == 0u || gen == UINT64_MAX) {
             latch_fault();
@@ -488,7 +488,7 @@ public:
         if (is_fault_latched()) return UmfStatus::kFaultLatched;
         if (ticket.slot_idx >= cfg_.ring_capacity) return UmfStatus::kInvalidArg;
 
-        // acquire manager + slot reader leases before validating state/gen64.
+        // RI-202: acquire manager + slot reader leases before validating state/gen64.
         active_readers_.fetch_add(1u, std::memory_order_acq_rel);
         struct ReaderLeaseGuard {
             std::atomic<uint32_t>& mgr;

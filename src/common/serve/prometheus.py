@@ -161,27 +161,27 @@ def haro(m: dict, out: list, lab: str):
     sh = eng.get("status_shadow_ram") or {}
     if isinstance(sh, dict):
         for k, help_ in (
-            ("frames_packed", "shadow RAM frames packed."),
-            ("frames_disabled", "shadow RAM frames disabled by r* solver."),
-            ("dma_spans_issued", "single-span DMA transfers issued."),
-            ("fence_rejections", "acquire/release epoch fence rejections."),
-            ("hits", "shadow RAM frame hits."),
-            ("misses", "shadow RAM frame misses."),
-            ("unused_ids", "shadow RAM unused prefetched IDs."),
-            ("fetched_ids", "shadow RAM total fetched IDs."),
-            ("contiguous_bytes", "contiguous DMA bytes moved."),
-            ("miss_fallback_bytes", "miss fallback bytes moved."),
+            ("frames_packed", "RI-352 shadow RAM frames packed."),
+            ("frames_disabled", "RI-352 shadow RAM frames disabled by r* solver."),
+            ("dma_spans_issued", "RI-352 single-span DMA transfers issued."),
+            ("fence_rejections", "RI-352 acquire/release epoch fence rejections."),
+            ("hits", "RI-352 shadow RAM frame hits."),
+            ("misses", "RI-352 shadow RAM frame misses."),
+            ("unused_ids", "RI-352 shadow RAM unused prefetched IDs."),
+            ("fetched_ids", "RI-352 shadow RAM total fetched IDs."),
+            ("contiguous_bytes", "RI-352 contiguous DMA bytes moved."),
+            ("miss_fallback_bytes", "RI-352 miss fallback bytes moved."),
         ):
             metric(f"shadow_ram_{k}", "counter", help_, sh.get(k, 0))
     act = eng.get("status_actship") or {}
     if isinstance(act, dict):
         for k, kind, help_ in (
-            ("packets_sent", "counter", "ActShip RAM packets sent."),
-            ("bytes_saved", "counter", "PCIe bytes saved via activation shipping."),
-            ("ram_routed_rows", "counter", "cold expert token-rows computed in RAM."),
-            ("shadow_fallback_rows", "counter", "cold expert token-rows routed to shadow frame."),
-            ("gpu_pull_fallback_rows", "counter", "cold expert token-rows routed to GPU weight pull."),
-            ("max_exposed_ms", "gauge", "maximum exposed cold-expert latency (ms)."),
+            ("packets_sent", "counter", "RI-350 ActShip RAM packets sent."),
+            ("bytes_saved", "counter", "RI-350 PCIe bytes saved via activation shipping."),
+            ("ram_routed_rows", "counter", "RI-350 cold expert token-rows computed in RAM."),
+            ("shadow_fallback_rows", "counter", "RI-350 cold expert token-rows routed to shadow frame."),
+            ("gpu_pull_fallback_rows", "counter", "RI-350 cold expert token-rows routed to GPU weight pull."),
+            ("max_exposed_ms", "gauge", "RI-350 maximum exposed cold-expert latency (ms)."),
         ):
             metric(f"actship_{k}", kind, help_, act.get(k, 0))
     r85 = eng.get("status_r85_all_winners") or m.get("r85_all_winners") or {}
@@ -209,10 +209,10 @@ def haro(m: dict, out: list, lab: str):
         metric("asym_pool_enabled", "gauge", "0-ULP asymmetric slot KV pool enabled.", int(bool(r85.get("asym_pool_enabled"))))
         metric("asym_pool_vram_saved_mib", "gauge", "Asymmetric slot KV pool VRAM saved MiB.", r85.get("asym_pool_vram_saved_mib", 0.0))
         metric("mmproj_resident", "gauge", "Native Vision BF16 mmproj resident.", int(bool(r85.get("mmproj_resident"))))
-        metric("vortex_4pillar_enabled", "gauge", "DFlash2 verification (VE-188) enabled.", int(bool(r85.get("vortex_4pillar_enabled"))))
+        metric("vortex_4pillar_enabled", "gauge", "4-Pillar Vortex-D (VE-188) enabled.", int(bool(r85.get("vortex_4pillar_enabled"))))
         metric("vortex_entropy_b_avg", "gauge", "VE-188-A2 mean entropy-gated block length B(H).", r85.get("vortex_entropy_b_avg", 0.0))
         metric("vortex_lop3_accept_len_avg", "gauge", "LOP3.LUT + VE-188-A1 mean prefix accept length.", r85.get("vortex_lop3_accept_len_avg", 0.0))
         metric("vortex_bonus_oob_guarded", "counter", "VE-188-A1 full-accept bonus-token OOB guards triggered.", r85.get("vortex_bonus_oob_guarded", 0))
         metric("vortex_moe_union_ratio", "gauge", "Hot-K MoE expert-union coalescing ratio.", r85.get("vortex_moe_union_ratio", 1.0))
         metric("vortex_moe_reloads_saved", "counter", "Grouped-MoE single-load Gate+Up weight reloads eliminated.", r85.get("vortex_moe_reloads_saved", 0))
-        metric("vortex_ze_mze_mode", "gauge", "fixed-PRNG-tape ZE/MZE mode (0=off,1=ZE,2=MZE).", r85.get("vortex_ze_mze_mode", 0))
+        metric("vortex_ze_mze_mode", "gauge", "RI-362 fixed-PRNG-tape ZE/MZE mode (0=off,1=ZE,2=MZE).", r85.get("vortex_ze_mze_mode", 0))

@@ -11,7 +11,7 @@ inline constexpr U64 qsa_layers=10, ring=9216, page_width=9216;
 enum class Role { RESERVED_PROD, BEST_EFFORT_EXP, STAGING };
 enum class Placement { mapped, device };
 enum class Mode { agent, micro };
-enum class Drafter { DFlash2_06, dflash2 };
+enum class Drafter { vortex_d_06, dflash2 };
 enum class Space { gpu, pinned };
 
 struct Identity {

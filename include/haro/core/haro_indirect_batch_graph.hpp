@@ -1,5 +1,5 @@
 #pragma once
-// haro_indirect_batch_graph.hpp - Slot-Indirect Fixed-Bucket Batch Graph.
+// haro_indirect_batch_graph.hpp - RI-472 Slot-Indirect Fixed-Bucket Batch Graph.
 //
 // Strictly opt-in default-OFF (--haro-indirect-batch-graph 0, HARO_INDIRECT_BATCH_GRAPH=0,
 // --haro-batch-graph-cap 0). Zero VRAM allocated and zero runtime overhead when OFF.

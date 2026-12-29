@@ -1,5 +1,5 @@
 #pragma once
-// haro_bf16_stream.hpp - r2 Zero-PyTorch Native BF16 Streamer & HSH1 Exporter (Haro v13 r3)
+// haro_bf16_stream.hpp - RI-454 r2 Zero-PyTorch Native BF16 Streamer & HSH1 Exporter (Haro v13 r3)
 // Strictly default-OFF (0 B overhead when not invoked).
 
 #include <stdint.h>

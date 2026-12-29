@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// include/haro/core/mih1_hotpin.hpp - Pure C++17 per-expert Heat-LRU residency for MIH1 (kv=5, kv=6).
+// include/haro/core/mih1_hotpin.hpp - Pure C++17 RI-554 per-expert Heat-LRU residency for MIH1 (kv=5, kv=6).
 // Zero CUDA / GPU dependencies so it can be unit-tested directly on CPU hosts with MSVC /W4 /WX.
 //
 // Design:
@@ -81,7 +81,7 @@ inline bool should_enable(
     return true;
 }
 
-/// Allow the tier hotpin setting (set automatically by --tier 12gb / --tier 8gb) to route into native MIH1 hotpin.
+/// Allow HARO_RI554=1 (set automatically by --tier 12gb / --tier 8gb) to route into native MIH1 hotpin.
 inline bool ri554_allows_mih1(bool is_mih1_magic, int mode) noexcept {
     return is_mih1_magic && (mode != 0);
 }
@@ -202,7 +202,7 @@ inline bool allow_d2d_promote_lookup(bool decode_stage_active) noexcept {
     return !decode_stage_active;
 }
 
-/// Pure host planner for the bulk DMA scratch ring (48 slots when decode_stage ON, 32 when OFF).
+/// Pure host planner for the RI-569/RI-569b bulk DMA scratch ring (48 slots when decode_stage ON, 32 when OFF).
 /// Deduplicates active cold-miss experts and enables D2D-promote reuse when decode staging is inactive.
 class Mih1DmaScratchRing {
 public:

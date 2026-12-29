@@ -128,4 +128,4 @@ inline bool check_high_c_cli(const HighCCli& c, std::string* why = nullptr) {
     if (!c.high6 && !c.mih5_approx) { ok = false; add("need_high6_or_mih5_approx"); }
     return ok;
 }
-} // namespace haro::
+} // namespace haro::ri548

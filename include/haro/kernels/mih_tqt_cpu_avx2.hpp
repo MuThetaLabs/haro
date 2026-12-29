@@ -1,5 +1,5 @@
 #pragma once
-// include/haro/kernels/mih_tqt_cpu_avx2.hpp - Bounded-Thread AVX2+F16C Zero-LUT MIH1 TQT-c2 CPU SwiGLU Co-Processor .
+// include/haro/kernels/mih_tqt_cpu_avx2.hpp - Bounded-Thread AVX2+F16C Zero-LUT MIH1 TQT-c2 CPU SwiGLU Co-Processor (RI-350).
 //
 // Exact arithmetic match to `mih_tqt_core.hpp` (TQT-c2 kv=4/5/6/8, block_size=128, s1+WHT-128 rotation).
 // Exploits orthogonality of Q = H_128 * diag(s1) / sqrt(128):

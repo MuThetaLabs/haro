@@ -11,10 +11,10 @@
 
 namespace {
 
-void test_cow_host() {
+void test_ri554_cow_host() {
     using namespace haro::ri554;
     // Live reproduction of laptop 80 W 12G (k5250/k5650: 374 MiB headroom) and 8G (k9350/k9750: 248 MiB headroom).
-    // Before fix: CoW used a hardcoded 2048 MiB reserve, so new 2 MiB VRAM chunks pushed free < .reserve.
+    // Before fix: CoW used a hardcoded 2048 MiB reserve, so new 2 MiB VRAM chunks pushed free < ri554.reserve.
     struct Case { uint64_t free_after_load_mib, keep_mib, cow_consumed_mib; };
     const Case cases[] = {
         {5624, 5250, 380},
@@ -25,12 +25,12 @@ void test_cow_host() {
     for (const auto& c : cases) {
         const uint64_t free_after = c.free_after_load_mib;
         const uint64_t reserve = c.keep_mib;
-        // Without fix: CoW default reserve (2048 MiB) permits VRAM chunk allocation past .reserve.
+        // Without fix: CoW default reserve (2048 MiB) permits VRAM chunk allocation past ri554.reserve.
         const uint64_t old_cow_res = 2048;
         CHECK(free_after > old_cow_res);
         CHECK(free_after - c.cow_consumed_mib < reserve);  // reproduces exact part->room() failure!
 
-        // With fix 1: raised CoW VRAM reserve floor stays strictly above .reserve (+256 MiB margin).
+        // With fix 1: raised CoW VRAM reserve floor stays strictly above ri554.reserve (+256 MiB margin).
         const int64_t raised = cow_reserve_floor_mib(true, int64_t(old_cow_res), int64_t(c.keep_mib));
         CHECK(raised >= int64_t(c.keep_mib) + 256);
         CHECK(int64_t(free_after - c.cow_consumed_mib) < raised);
@@ -75,7 +75,7 @@ void test_win_env() {
     CHECK(set_process_env("HARO_SPLAT_PAGE_ROUTER", nullptr, true) != 0);
 }
 
-void test_high_concurrency() {
+void test_ri548_high_c() {
     using namespace haro::ri548;
     for (int c : {32, 33, 48, 64, 128, 256, 512}) {
         HighCCli ok{};
@@ -156,14 +156,14 @@ void test_high_concurrency() {
 
 int main(int argc, char** argv) {
     if (argc != 2) {
-        std::fprintf(stderr, "usage: batch_cow_host <cow_host|win_env|high_concurrency>\n");
+        std::fprintf(stderr, "usage: ri559_p2b_host <ri554_cow_host|win_env|ri548_high_c>\n");
         return 2;
     }
     const std::string mode = argv[1];
     try {
-        if (mode == "cow_host") test_cow_host();
+        if (mode == "ri554_cow_host") test_ri554_cow_host();
         else if (mode == "win_env") test_win_env();
-        else if (mode == "high_concurrency") test_high_concurrency();
+        else if (mode == "ri548_high_c") test_ri548_high_c();
         else {
             std::fprintf(stderr, "unknown test mode: %s\n", mode.c_str());
             return 2;

@@ -14,19 +14,23 @@ namespace haro::core {
 // error before synchronizing or publishing its output.
 class HostGraphLaunch {
 public:
+    struct Direct {
+        cudaError_t operator()(cudaGraphExec_t g,cudaStream_t s) const { return cudaGraphLaunch(g,s); }
+    };
+    template<class Submit=Direct>
     HostGraphLaunch(cudaGraphExec_t graph, cudaStream_t stream, int device,
-                    bool threaded, std::function<void()> release_waits)
+                    bool threaded, std::function<void()> release_waits, Submit submit=Submit{})
         : stream_(stream), release_waits_(std::move(release_waits)) {
         if (threaded) {
             pending_.store(true);
-            worker_ = std::thread([this, graph, device] {
+            worker_ = std::thread([this, graph, device, submit] {
                 auto error = cudaSetDevice(device);
-                if (error == cudaSuccess) error = cudaGraphLaunch(graph, stream_);
+                if (error == cudaSuccess) error = submit(graph, stream_);
                 error_ = error;
                 pending_.store(false, std::memory_order_release);
             });
         } else {
-            error_ = cudaGraphLaunch(graph, stream_);
+            error_ = submit(graph, stream_);
         }
     }
     HostGraphLaunch(const HostGraphLaunch&) = delete;

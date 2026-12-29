@@ -397,7 +397,7 @@ static void ri753_fit_pair(const std::vector<std::string> & paths, const llama_m
     if (!free1 || total0 != total1 || free1 > total1) throw std::runtime_error("RI753 unstable recommendation");
     const u64 guard = std::max<u64>(extra.guard_bytes,add(page,free0 > free1 ? free0-free1 : 0));
     const u64 fixed = add(device,host);
-    const u64 policy = 12ull << 30; // M4 16 GiB serving policy, independent of the Metal recommendation
+    const u64 policy = 12ull << 30; // RI753 M4 16 GiB serving policy, independent of the Metal recommendation
     const bool device_ok = fits(std::min(free0,free1),device,guard,injection);
     const bool policy_ok = fits(policy,fixed,guard,peak);
     const bool host_ok = ggml_ri753_pressure("paired",add(add(fixed,guard),peak),true);

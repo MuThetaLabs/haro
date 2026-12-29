@@ -1,5 +1,5 @@
 #pragma once
-// shadow_ram_frame.hpp - Predictive Shadow GPU Frame Pre-Assembler (Phase 121 Sec. 3).
+// shadow_ram_frame.hpp - RI-352 Predictive Shadow GPU Frame Pre-Assembler (Phase 121 Sec. 3).
 // Header-only C++17, zero heap allocations, flat Structure-of-Arrays (SoA), opt-in default OFF.
 // Opt-in env: HARO_SHADOW_RAM_FRAME=0|1 (default 0 -> bit-exact legacy bypass).
 

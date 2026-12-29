@@ -1,5 +1,5 @@
 #pragma once
-// haro_r106_fp8_24_qmmasp.hpp - (r3):
+// haro_r106_fp8_24_qmmasp.hpp - Laptop r106 (RI-449/RI-450 r3):
 // Native Ada sm_89 FP8 e4m3 + 2:4 Sparse Tensor Core (`mma.sp::ordered_metadata.m16n8k64`)
 // with per-output-channel FP32 weight scaling and dynamic per-row FP8 e4m3 activation quantization.
 // Strictly default-OFF for 512/512 parity vs frozen r105.

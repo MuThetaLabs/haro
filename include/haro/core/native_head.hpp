@@ -13,7 +13,6 @@ struct BitplaneHeadHandle;
 
 namespace haro::core {
 struct Projection7;
-struct ProjectionFitq2;
 
 /// Opt-in native output projection. Uploads unchanged GGUF blocks once at startup and owns its
 /// activation scratch. The normal canonical head remains available for numerical A/B comparisons.
@@ -37,9 +36,7 @@ public:
     uint64_t weight_bytes() const { return bytes_; }
     void bind7(const Projection7*,uint64_t bytes);
     const Projection7* ordinary7()const{return borrowed7_;}
-    void bind_fitq2(const ProjectionFitq2*, uint64_t bytes);
-    const ProjectionFitq2* fitq2() const { return borrowed_fitq2_; }
-    bool loaded() const { return weights_ != nullptr || borrowed7_ || borrowed_fitq2_; }
+    bool loaded() const { return weights_ != nullptr || borrowed7_; }
     /// Plan v0.3 P6: the GGUF blocks, for the verify window's multi-column head.
     const void* weights() const { return weights_; }
     const void* scratch() const { return scratch_; }   ///< the activation scratch the head's GEMV reads (captured with the weights)
@@ -50,7 +47,7 @@ public:
     size_t row_bytes() const { return n_out_ > 0 ? (size_t) (bytes_ / (uint64_t) n_out_) : 0; }
     /// Exact 2-stage bit-plane LM head handle (Q8_0 / Q6_K on sm_80+; nullptr if unavailable or disabled).
     haro::kernels::BitplaneHeadHandle* bitplane() const { return bitplane_; }
-    /// sm_89 rowwise FP8 e4m3 lm_head (strictly opt-in default-OFF; skips when source < FP8 bytes).
+    /// RI-425 sm_89 rowwise FP8 e4m3 lm_head (strictly opt-in default-OFF; skips when source < FP8 bytes).
     bool fp8_active() const { return fp8_weights_ != nullptr; }
     const haro::kernels::Fp8LmHeadStats& fp8_stats() const { return fp8_stats_; }
     bool run_fp8_gemv(const float* x, float* logits, int ncols, void* stream) const;
@@ -68,7 +65,6 @@ public:
 
 private:
     const Projection7* borrowed7_=nullptr;
-    const ProjectionFitq2* borrowed_fitq2_ = nullptr;
     void* weights_ = nullptr;
     void* host_ = nullptr;   // the pinned host buffer weights_ aliases when the head did not fit in VRAM
     void* scratch_ = nullptr;
@@ -103,8 +99,6 @@ public:
     NativeEmbed() = default;
     void bind7(const Projection7* p,uint64_t bytes){borrowed7_=p;bytes_=bytes;}
     const Projection7* ordinary7()const{return borrowed7_;}
-    void bind_fitq2(const ProjectionFitq2* p, uint64_t bytes) { borrowed_fitq2_ = p; bytes_ = bytes; }
-    const ProjectionFitq2* fitq2() const { return borrowed_fitq2_; }
     ~NativeEmbed();
     NativeEmbed(const NativeEmbed&) = delete;
     NativeEmbed& operator=(const NativeEmbed&) = delete;
@@ -116,12 +110,11 @@ public:
     uint64_t bytes() const { return bytes_; }
     int type() const { return type_; }
     /// The table was placed in VRAM (HARO_EMBED_VRAM=1, or the pinned / alias fallbacks) rather than mapped.
-    bool in_vram() const { return borrowed7_ || borrowed_fitq2_ || (dev_ != nullptr && host_ == nullptr); }
+    bool in_vram() const { return borrowed7_ || (dev_ != nullptr && host_ == nullptr); }
 
 private:
     void* host_ = nullptr;
     const Projection7* borrowed7_=nullptr;
-    const ProjectionFitq2* borrowed_fitq2_ = nullptr;
     const void* dev_ = nullptr;
     uint64_t bytes_ = 0;
     size_t row_ = 0;

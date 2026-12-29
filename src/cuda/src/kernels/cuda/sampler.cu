@@ -1000,7 +1000,7 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
         n_keep = sampled_probs_warp(sel_logit, k, p, ex);
         if (n_keep > haro::core::kSpecQEntries) n_keep = haro::core::kSpecQEntries;
         if (lane == 0) {
-            // Option 1 (zero ABI change, exact TV=0): project normalized probabilities onto the
+            // RI-607 Option 1 (zero ABI change, exact TV=0): project normalized probabilities onto the
             // exact binary32 dyadic grid c_i / 2^23 (sum c_i == 2^23) so float(ex[i]) is bit-exact.
             constexpr int32_t kDyadM = 1 << 23;
             constexpr double kDyadScale = (double) kDyadM;

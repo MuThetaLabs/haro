@@ -43,7 +43,7 @@ struct ggml_metal {
 
     int debug_graph;
 
-    // opt-in prefill GPU phase profiler (HARO_METAL_PHASE_PROF=1, default off -> 0 B / 0 overhead)
+    // RI-575 opt-in prefill GPU phase profiler (HARO_METAL_PHASE_PROF=1, default off -> 0 B / 0 overhead)
     bool phase_prof;
     double phase_ms[4];           // 0=other, 1=dense, 2=moe, 3=gdn_qsa
     NSMutableArray * phase_cb_tags;

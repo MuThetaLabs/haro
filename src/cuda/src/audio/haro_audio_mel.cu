@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// r2 with mapped input and bounded linear interpolation.
+// RI-487 r2 with mapped input and bounded linear interpolation.
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <stdint.h>

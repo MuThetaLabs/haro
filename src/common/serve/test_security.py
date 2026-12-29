@@ -46,14 +46,14 @@ class HostNames(unittest.TestCase):
                 allowed_hosts_of(bad)
 
     def test_names_from_the_bind_address(self):
-        with mock.patch("serve.server.lan_addresses", return_value=["192.0.2.20"]):
+        with mock.patch("serve.server.lan_addresses", return_value=["10.0.1.20"]):
             self.assertEqual(host_names_for("127.0.0.1"), LOCAL)                 # this PC only: nothing else
             self.assertEqual(host_names_for("localhost"), LOCAL)
             names = host_names_for("0.0.0.0")                                    # other devices too
             self.assertIn(socket.gethostname().lower(), names)
             self.assertIn(socket.gethostname().lower() + ".local", names)
-            self.assertIn("192.0.2.20", names)
-            self.assertIn("198.51.100.7", host_names_for("198.51.100.7"))
+            self.assertIn("10.0.1.20", names)
+            self.assertIn("10.0.0.7", host_names_for("10.0.0.7"))
             names = host_names_for("127.0.0.1", ["haro.example.com", "*"], ["https://chat.example.net"])
             self.assertTrue({"haro.example.com", "chat.example.net"} <= names)
             self.assertNotIn("*", names)
@@ -117,7 +117,7 @@ class ListenAddress(unittest.TestCase):
 
 class HostCheck(unittest.TestCase):
     def test_accepted(self):
-        for host in ("localhost:8095", "LOCALHOST", "127.0.0.1:1", "[::1]:8095", "192.0.2.20:8095", "[fe80::1]",
+        for host in ("localhost:8095", "LOCALHOST", "127.0.0.1:1", "[::1]:8095", "10.0.1.20:8095", "[fe80::1]",
                      "app.localhost:8095", None, "", "box:8095", "a.example.org", "example.org:443"):
             self.assertTrue(host_allowed(host, LOCAL | {"box", ".example.org"}), host)
 
@@ -135,7 +135,7 @@ class OriginCheck(unittest.TestCase):
     def test_accepted(self):
         names = LOCAL | {"box"}
         self.assertTrue(origin_allowed("http://127.0.0.1:8095", "127.0.0.1:8095", names))      # Haro's own page
-        self.assertTrue(origin_allowed("http://192.0.2.20:8095", "192.0.2.20:8095", names))  # ... by LAN IP
+        self.assertTrue(origin_allowed("http://10.0.1.20:8095", "10.0.1.20:8095", names))  # ... by LAN IP
         self.assertTrue(origin_allowed("http://localhost:3000", "127.0.0.1:8095", names))      # a local app
         self.assertTrue(origin_allowed("http://[::1]:3000/", "127.0.0.1:8095", names))
         self.assertTrue(origin_allowed("https://box", "127.0.0.1:8095", names))
@@ -147,7 +147,7 @@ class OriginCheck(unittest.TestCase):
 
     def test_refused(self):
         names = LOCAL | {"box"}
-        for origin in ("http://evil.example.com", "http://1.2.3.4", "http://192.0.2.99:8095", "null", "",
+        for origin in ("http://evil.example.com", "http://1.2.3.4", "http://10.0.1.99:8095", "null", "",
                        "http://localhost.evil.com", "https://box.evil.com", "://x"):
             self.assertFalse(origin_allowed(origin, "127.0.0.1:8095", names, ["https://chat.example.com"]), origin)
 
@@ -208,7 +208,7 @@ class OverHttp(unittest.TestCase):
     def test_local_names_and_ips_pass(self):
         self.start()
         for host in (f"127.0.0.1:{self.port}", f"localhost:{self.port}", f"[::1]:{self.port}",
-                     f"192.0.2.20:{self.port}"):
+                     f"10.0.1.20:{self.port}"):
             self.assertEqual(self.req("GET", "/status", host=host)[0], 200, host)
 
     def test_no_host_header_passes(self):

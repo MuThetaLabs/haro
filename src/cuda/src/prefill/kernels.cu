@@ -516,7 +516,7 @@ __global__ void __launch_bounds__(128) gdn_conv_w_kernel(const float* __restrict
                            hist[(c0 + 2) * 3 + (int) (t + 3)], hist[(c0 + 3) * 3 + (int) (t + 3)]);
     };
     p0 = input(tb - 3); p1 = input(tb - 2); p2 = input(tb - 1);
-    // sm_89's tight 8192-pitch control spilled 20 B of stores and
+    // RI742. sm_89's tight 8192-pitch control spilled 20 B of stores and
     // 28 B of loads with four live iterations. Keep the same float4 and
     // accumulation order, only serialize the tight loop's iterations.
     constexpr int unroll742 = QPitch==8192 ? 1 : 4;
@@ -570,7 +570,7 @@ __global__ void gdn_l2_kernel(float* __restrict__ h, float eps) {
     x[threadIdx.x] = v * rsqrtf(ss + eps);
 }
 #if !defined(__HIPCC__)
-// HW_INVARIANT: one 128-channel head per CTA. Tiling changes
+// RI722. HW_INVARIANT: one 128-channel head per CTA. Tiling changes
 // neither the causal input nor the warp order of gdn_l2_kernel.
 template<int QPitch=C>
 __global__ void __launch_bounds__(128) ri722_conv_fuse_kernel(
@@ -615,7 +615,7 @@ __global__ void __launch_bounds__(128) ri722_conv_fuse_kernel(
         }
     }
 }
-//, pitched specialization. Each lane owns one column across both
+// RI742, pitched specialization. Each lane owns one column across both
 // barriers. Keep the tight kernel and its register-only path unchanged.
 __global__ void __launch_bounds__(128) ri742_conv_fuse_kernel(
         const float* __restrict__ hist, const float* __restrict__ qkv,
@@ -1140,7 +1140,7 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
         for (int r = 0; r < RPG; ++r) base[r * rs] = s[j][r];
     }
 }
-// HW_INVARIANT for this specialization. Other layouts keep their dispatch.
+// RI722: HW_INVARIANT for this specialization. Other layouts keep their dispatch.
 constexpr bool ri722_geometry = S==128 && HK==16 && HV==32 && C==8192 &&
                                  RG==4 && CB==32 && RPG==32 && NCB==4 && GDN_TB==8;
 __device__ __forceinline__ float ri722_ordered(float x, int l) {
@@ -3027,7 +3027,7 @@ __global__ void __launch_bounds__(256) rms_rope_tqt_rot128_rows_kernel(
         *reinterpret_cast<float4*>(o) = make_float4(v[0], v[1], v[2], v[3]);
     }
 }
-// One CTA owns all four streams of one token. The channel
+// RI-721. One CTA owns all four streams of one token. The channel
 // loop is deliberately serial, the eight bo loads stay outside it.
 template<bool Norm>
 __device__ __forceinline__ void ri721_write_body(
@@ -3321,6 +3321,226 @@ __device__ __forceinline__ void uc_mma(float (&d)[4], const unsigned (&a)[4], un
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 #endif
+
+// HW_INVARIANT: check the actual CUDA image before the first launch. Never
+// opt in to a different shared-memory size while a graph is being captured.
+template<int ID>
+static bool limitDense815(const void* fn,int nt,int regs,size_t total,size_t dynamic,int residency,cudaStream_t stream) {
+    static thread_local int checked=-1;
+    const int device=haro::v095::pf10().dev;
+    if (device<0) return false;
+    if (checked==device) return true;
+    cudaStreamCaptureStatus cap=cudaStreamCaptureStatusNone;
+    cudaFuncAttributes a{};
+    int current=-1,blocks=0,space=0;
+    if (cudaStreamIsCapturing(stream,&cap)!=cudaSuccess || cap!=cudaStreamCaptureStatusNone ||
+        cudaGetDevice(&current)!=cudaSuccess || current!=device ||
+        cudaDeviceGetAttribute(&space,cudaDevAttrMaxSharedMemoryPerBlockOptin,current)!=cudaSuccess ||
+        space<=0 || total>size_t(space) || dynamic>total ||
+        (dynamic && cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,int(dynamic))!=cudaSuccess) ||
+        cudaFuncGetAttributes(&a,fn)!=cudaSuccess || a.numRegs<=0 || a.numRegs>regs ||
+        a.maxThreadsPerBlock<nt || a.localSizeBytes || a.sharedSizeBytes>total-dynamic ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,fn,nt,dynamic)!=cudaSuccess ||
+        blocks<residency) return false;
+    checked=device;
+    return true;
+}
+__global__ void __launch_bounds__(256, 2) ri810_hc815(const uint16_t* __restrict__ lo16,
+                                                              const uint16_t* __restrict__ wu,
+                                                              const float* __restrict__ R, const float* __restrict__ rs,
+                                                              const float* __restrict__ w, float* __restrict__ mixed,
+                                                              uint16_t* __restrict__ mixed16,
+                                                              uint16_t* __restrict__ mixed_h,
+                                                              int64_t T) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr bool Stage742=true;
+    __shared__ __align__(16) uint16_t sA[2][UC_BM][UC_LD];
+    __shared__ __align__(16) uint16_t sB[2][HC * UC_BD][UC_LD];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 1, wn = warp & 1;
+    // blocks column-tile fastest: the blocks in flight share a token tile (its lo16 rows stay in L2, the epilogue's R
+    // reads run along rows)
+    const int64_t t0 = (int64_t) blockIdx.y * UC_BM;
+    const int d0 = blockIdx.x * UC_BD;
+    // RI742. No extra stage or barrier. Full-CTA initialization precedes the
+    // first stage wait. The same pairs of epilogue columns consume these values.
+    __shared__ __align__(16) float norm742[HC][UC_BD];
+    __shared__ float scale742[UC_BM][HC];
+    // the epilogue's R rows (128 tokens x 4 streams x 128 bytes) asked into L2 now, so they arrive under the GEMM
+    for (int i = tid; i < UC_BM * HC; i += 256) {
+        const int64_t t = t0 + i / HC;
+        if (t < T) uc_pf_l2(R + t * D + (i % HC) * N + d0);
+    }
+    auto stage = [&](int kc, int buf) {
+        for (int i = tid; i < UC_BM * (UC_KC / 8); i += 256) {
+            const int r = i / (UC_KC / 8), q = i % (UC_KC / 8);
+            const int64_t t = t0 + r < T ? t0 + r : T - 1;   // the last tile's missing rows read a real row, unused
+            uc_cp16(&sA[buf][r][q * 8], lo16 + t * LR + kc * UC_KC + q * 8);
+        }
+        for (int i = tid; i < HC * UC_BD * (UC_KC / 8); i += 256) {
+            const int r = i / (UC_KC / 8), q = i % (UC_KC / 8);
+            uc_cp16(&sB[buf][r][q * 8], wu + ((int64_t) (r / UC_BD) * N + d0 + r % UC_BD) * LR + kc * UC_KC + q * 8);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    float acc[2][HC][2][4];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int c = 0; c < HC; ++c)
+#pragma unroll
+            for (int s = 0; s < 2; ++s)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) acc[mt][c][s][i] = 0.0f;
+    constexpr int NK = LR / UC_KC;
+    stage(0, 0);
+    if constexpr (Stage742) {
+        static_assert(UC_BM==128 && UC_BD==32 && HC==4);
+        if (tid<128) norm742[tid/32][tid%32]=w[(tid/32)*N+d0+tid%32];
+#pragma unroll
+        for (int j=0;j<2;++j) {
+            const int u=tid+256*j;
+            const int64_t row=t0+u/4;
+            scale742[u/4][u%4]=row<T ? rs[row*HC+u%4] : 0.f;
+        }
+    }
+
+    for (int kc = 0; kc < NK; ++kc) {
+        const int buf = kc & 1;
+        if (kc + 1 < NK) {
+            stage(kc + 1, buf ^ 1);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int ks = 0; ks < UC_KC / 16; ++ks) {
+            unsigned a[2][4];
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt) uc_ldm4(a[mt], &sA[buf][wm * 32 + mt * 16 + (lane & 15)][ks * 16 + (lane >> 4) * 8]);
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                unsigned b[4];   // b[0..1]: columns 0-7 of this warp's 16, b[2..3]: 8-15 (k 0-7, 8-15 each)
+                uc_ldm4(b, &sB[buf][c * UC_BD + wn * 16 + (lane & 7) + ((lane >> 4) << 3)][ks * 16 + ((lane >> 3) & 1) * 8]);
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    uc_mma(acc[mt][c][0], a[mt], b[0], b[1]);
+                    uc_mma(acc[mt][c][1], a[mt], b[2], b[3]);
+                }
+            }
+        }
+        __syncthreads();   // every read of `buf` before stage(kc + 2) refills it
+    }
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int64_t t = t0 + wm * 32 + mt * 16 + (lane >> 2) + h * 8;
+            if (t >= T) continue;
+#pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const int d = d0 + wn * 16 + s * 8 + (lane & 3) * 2;
+                float sm[2] = {0.0f, 0.0f};
+#pragma unroll
+                for (int c = 0; c < HC; ++c) {
+                    const float2 r2 = *reinterpret_cast<const float2*>(R + t * D + c * N + d);
+                    const float2 w2 = Stage742
+                        ? *reinterpret_cast<const float2*>(&norm742[c][d-d0])
+                        : *reinterpret_cast<const float2*>(w+c*N+d);
+                    const float rsc = Stage742 ? scale742[t-t0][c] : rs[t*HC+c];
+                    const float x0 = r2.x * rsc * w2.x, x1 = r2.y * rsc * w2.y;   // gr_mix_r_kernel's order
+                    sm[0] = fmaf(x0, sigm(acc[mt][c][s][h * 2 + 0]), sm[0]);
+                    sm[1] = fmaf(x1, sigm(acc[mt][c][s][h * 2 + 1]), sm[1]);
+                }
+                sm[0] /= (float) HC;
+                sm[1] /= (float) HC;
+                *reinterpret_cast<float2*>(mixed + t * N + d) = make_float2(sm[0], sm[1]);
+                if (mixed16)
+                    *reinterpret_cast<uint32_t*>(mixed16 + t * N + d) =
+                        (uint32_t) act16(sm[0]) | ((uint32_t) act16(sm[1]) << 16);
+                if (mixed_h)
+                    *reinterpret_cast<uint32_t*>(mixed_h + t * N + d) = (uint32_t) hf(sm[0]) | ((uint32_t) hf(sm[1]) << 16);
+            }
+        }
+#endif
+}
+
+// HW_INVARIANT: one m16n8 output and K=32 per group. Warps 0 and 1
+// stage X, warp 2 expands the eight Q8_0 blocks and warp 3 consumes
+// the previous bank. 3072 raw bytes plus 768 B of row padding.
+struct alignas(16) OutTile815 {
+    uint16_t a[16][40];
+    uint16_t b[8][40];
+};
+static_assert(2*sizeof(OutTile815)==3840);
+__global__ void __launch_bounds__(128,4) ri810_q8out815(
+    const uint16_t* __restrict__ x,const unsigned char* __restrict__ packed,
+    float* __restrict__ y,int64_t rows,int k,int n,int64_t ld) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__>=800
+    __shared__ OutTile815 sm[2];
+    const int t=threadIdx.x, lane=t&31;
+    const int64_t row=int64_t(blockIdx.x)*16;
+    const int col=int(blockIdx.y)*8;
+    float a0=0.f,a1=0.f,a2=0.f,a3=0.f;
+    const int blocks=k/32;
+    #pragma unroll 1
+    for (int i=0;i<=blocks;++i) {
+        if (t<96 && i<blocks) {
+            OutTile815& dst=sm[i&1];
+            if (t<64) {
+                const int r=t>>2, u=(t&3)*8;
+                const auto* from=x+(row+r<rows ? row+r : rows-1)*ld+32*i+u;
+                *reinterpret_cast<uint4*>(&dst.a[r][u])=*reinterpret_cast<const uint4*>(from);
+            } else {
+                const int r=lane>>2, u=(lane&3)*8;
+                const auto* b=packed+(size_t(col+r)*blocks+i)*34;
+                const float d=__half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(b)));
+                #pragma unroll
+                for (int j=0;j<8;++j) {
+                    const float f=float(reinterpret_cast<const int8_t*>(b+2)[u+j])*d;
+                    dst.b[r][u+j]=__half_as_ushort(__float2half_rn(f));
+                }
+            }
+        } else if (t>=96 && i) {
+            const OutTile815& cur=sm[(i-1)&1];
+            const int r=lane>>2, j=2*(lane&3);
+            #pragma unroll
+            for (int v=0;v<32;v+=16) {
+                const auto* x0=reinterpret_cast<const unsigned*>(&cur.a[r][v+j]);
+                const auto* x1=reinterpret_cast<const unsigned*>(&cur.a[r+8][v+j]);
+                const auto* b=reinterpret_cast<const unsigned*>(&cur.b[r][v+j]);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(a0),"+f"(a1),"+f"(a2),"+f"(a3)
+                    : "r"(x0[0]),"r"(x1[0]),"r"(x0[4]),"r"(x1[4]),"r"(b[0]),"r"(b[4]));
+            }
+        }
+        __syncthreads();
+    }
+    if (t>=96) {
+        const int64_t r=row+(lane>>2);
+        const int c=col+2*(lane&3);
+        if (r<rows) *reinterpret_cast<float2*>(y+r*n+c)=make_float2(a0,a1);
+        if (r+8<rows) *reinterpret_cast<float2*>(y+(r+8)*n+c)=make_float2(a2,a3);
+    }
+#endif
+}
+} // private prefill kernels
+bool ri810_output815(const uint16_t* x,const void* w,float* y,int64_t m,int64_t k,int64_t n,int64_t ld,void* stream) {
+    if (!x || !w || !y || m<1 || k<=0 || k>INT32_MAX || k%32 || n<=0 || n%8 ||
+        n/8>65535 || (m-1)/16>=INT32_MAX || ld<k || (ld&7) ||
+        (uintptr_t(w)&1u) || (uintptr_t(x)&15u) || (uintptr_t(y)&7u)) return false;
+    // HW_INVARIANT: grid.y is a 16-bit CTA coordinate. The address
+    // extents come from the same checked, borrowed Y and BO views.
+    auto cs=static_cast<cudaStream_t>(stream);
+    if (!limitDense815<1>(reinterpret_cast<const void*>(ri810_q8out815),128,96,8192,0,1,cs))
+        return false;
+    ri810_q8out815<<<dim3(unsigned(1+(m-1)/16),unsigned(n/8)),128,0,cs>>>(
+        x,static_cast<const unsigned char*>(w),y,m,int(k),int(n),ld);
+    check("ri810_q8out815");
+    return true;
+}
+namespace {
 template<bool Stage742>
 __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* __restrict__ lo16,
                                                               const uint16_t* __restrict__ wu,
@@ -3337,7 +3557,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
     // reads run along rows)
     const int64_t t0 = (int64_t) blockIdx.y * UC_BM;
     const int d0 = blockIdx.x * UC_BD;
-    // No extra stage or barrier. Full-CTA initialization precedes the
+    // RI742. No extra stage or barrier. Full-CTA initialization precedes the
     // first stage wait. The same pairs of epilogue columns consume these values.
     __shared__ __align__(16) float norm742[HC][UC_BD];
     __shared__ float scale742[UC_BM][HC];
@@ -3555,6 +3775,13 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     }
     if (ok_dev[dev] != 1) return false;
     const dim3 grid(N/UC_BD,unsigned(1+(T-1)/UC_BM));
+    if (haro::v095::pf10().hc() && haro::v095::stats815().hc_site) {
+        if (!limitDense815<0>(reinterpret_cast<const void*>(ri810_hc815),256,128,43520,0,2,
+                              static_cast<cudaStream_t>(stream))) return false;
+        ri810_hc815<<<grid,256,0,(cudaStream_t)stream>>>(lo16,w_up,R,rs,w_norm,mixed,mixed16,mixed_h,T);
+        check("ri810_hc815");
+        return true;
+    }
     if (haro::v095::ri708().upmix742)
         gr_upmix_cuda_kernel<true><<<grid,256,0,(cudaStream_t)stream>>>(
             lo16,w_up,R,rs,w_norm,mixed,mixed16,mixed_h,T);
@@ -3687,7 +3914,7 @@ __global__ void gdn_pf_f32_to_bf16_kernel(const float* __restrict__ src, uint16_
         else { u += 0x7fffu + ((u >> 16) & 1u); dst[i] = (uint16_t) (u >> 16); }
     }
 }
-// Q8-128 GDN prefill unpack/pack kernels (per-column-128 int8 + FP16 scale = 532,480 B/layer; full FP32 inside chunk!)
+// RI-351a Q8-128 GDN prefill unpack/pack kernels (per-column-128 int8 + FP16 scale = 532,480 B/layer; full FP32 inside chunk!)
 __global__ void __launch_bounds__(128) gdn_pf_q8_to_f32_kernel(const uint8_t* __restrict__ src, float* __restrict__ dst) {
     const int hc = (int) blockIdx.x;   // head * S + col in [0, HV * S)
     const int r = (int) threadIdx.x;   // 0..127

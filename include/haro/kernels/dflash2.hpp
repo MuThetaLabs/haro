@@ -114,10 +114,10 @@ void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_st
 /// out[r][:n_embd] = the mean of the hc streams of row r of R ([rows][hc][n_embd]) written to out + r * out_stride (a tap slot).
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream);
 
-/// Native VXDF v5 (DFlash2 v0.5): adds learned slot_embed[row % block_sz][0..N-1] onto h[row][0..N-1].
+/// Native VXDF v5 (Vortex-D v0.5): adds learned slot_embed[row % block_sz][0..N-1] onto h[row][0..N-1].
 void df2_add_slot_embed(float* h, const float* slot_embed, int rows, int block_sz, int N, void* stream);
 
-/// DFlash2 v0.6: exact full-logit partial logsumexp(logits[row, 0..n-1] / cal_temp) across 16 blocks per row.
+/// Vortex-D v0.6: exact full-logit partial logsumexp(logits[row, 0..n-1] / cal_temp) across 16 blocks per row.
 /// Writes `lse_parts[row * 32 + 0..15]` (partial max) and `lse_parts[row * 32 + 16..31]` (partial sum_exp).
 constexpr int kVxdfLseBlocks = 16;
 void df2_vxdf_full_lse(const float* logits, int n, int rows, float cal_temp, float* lse_parts, void* stream);
@@ -135,7 +135,7 @@ void df2_vxdf_select(const float* fn_rows, const float* topval, const int32_t* t
                      float* out_topval = nullptr);
 
 /// FP16-Act x Exact-Int-Weight TC MMA (MERGE_BACK, sm_80+ CUDA, +0 B VRAM, cos >= 0.999999 vs FP32):
-/// Eliminates per-32 INT8 activation quantization across all 5 DFlash2 layers!
+/// Eliminates per-32 INT8 activation quantization across all 5 Vortex-D layers!
 /// Pre-stages __half activations directly into unused xqp_/xqc_ buffers (0 smem staging, 0 loop barriers, W=4/8 launch geometry).
 bool df2_gemm_fp16tc_supported();
 void df2_f32_to_f16(const float* in_f32, void* out_f16, int count, void* stream);
@@ -159,7 +159,7 @@ void df2_attention_f16(const float* q, const float* kring, const float* vring, c
                        const int64_t* tag = nullptr, const int32_t* epoch = nullptr, int n_head = 32, int n_kv = 8,
                        bool causal = false, int block_rows = kDf2Rows, bool ring_fp16 = false);
 
-/// DFlash2 T=2 confidence-gated parallel remasking (inline PTX lop3.b32 0xCA / 0xF8).
+/// Laptop r104 (RI-457): Vortex-D T=2 confidence-gated parallel remasking (inline PTX lop3.b32 0xCA / 0xF8).
 void df2_vortex_t2_remask_lop3(const int32_t* pass1_tok,
                                const float* pass1_prob,
                                int32_t mask_token,
@@ -179,7 +179,7 @@ void df2_vortex_t2_merge_lop3(const int32_t* t2_meta,
                               int ndraft,
                               void* stream);
 
-/// (Option B): Parallel Top-2 Branch Tree-16 selector (inline PTX lop3.b32 0xCA / 0xF8).
+/// Laptop r105 (RI-457 Option B): Parallel Top-2 Branch Tree-16 selector (inline PTX lop3.b32 0xCA / 0xF8).
 void df2_vortex_tree2_select_lop3(const int32_t* tok1,
                                   const float* prob1,
                                   const int32_t* tok2,

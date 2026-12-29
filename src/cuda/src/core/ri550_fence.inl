@@ -103,4 +103,4 @@ bool Submission::finish() {
     lock_.unlock();
     return true;
 }
-} // namespace haro::
+} // namespace haro::ri550

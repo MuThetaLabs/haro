@@ -821,7 +821,7 @@ struct common_params {
 
     bool is_gen_docs = false; // whether we are running inside llama-gen-docs
     std::shared_ptr<void> ri739_bridge; // owns the private VXDF staging directory through draft load
-    // Only the selected one-slot M4 Lite profile requires a paired quote.
+    // RI753. Only the selected one-slot M4 Lite profile requires a paired quote.
     bool ri753_auto = false;
     uint64_t ri753_vision = 0;
     uint64_t ri753_vision_device = 0;

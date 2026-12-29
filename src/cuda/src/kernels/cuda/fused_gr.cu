@@ -10,6 +10,7 @@
 #include "haro/core/geometry.hpp"
 #include "haro/core/bw_dense_defaults.hpp"
 #include "haro/kernels/fused_gr.hpp"
+#include "haro/kernels/haro_splat_kv.hpp"
 #include "haro/kernels/bf16_bits.hpp"
 #include "haro/kernels/verify_kernels.hpp"
 #include "haro/kernels/gfx_arch.hpp"
@@ -3750,9 +3751,95 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_tc_kernel(GrMulti m, float
 constexpr int UP8_COLS = 8;
 constexpr int UP8_BLOCKS = N / UP8_COLS;   // 320 CTAs (full wave saturation on 110-SM Blackwell & 82-SM 3090!)
 
-template <int T>
+// No pointers to the by-value slice survive capture. The lease names the full
+// caller allocation. A failed guard always leaves the ordinary TC path intact.
+static bool gr_lease770(const FusedGrArgs* a,int n,const float* part) {
+    const auto& b=lease770();
+    if (!b.base || !a || !part || !Scope770::active() || n<1 ||
+        N!=2048 || HC!=4 || LR!=256 || PR!=260 || Q8_NKC!=8 || Q8_CPS!=2 ||
+        !a[0].q8_down || !a[0].q8_up) return false;
+    const uintptr_t p=uintptr_t(part), base=uintptr_t(b.base);
+    const size_t need=size_t(n)*8640;
+    if ((p&15) || base>UINTPTR_MAX-b.bytes || p<base || p-base>b.bytes ||
+        need>b.bytes-(p-base)) return false;
+    const auto clear=[&](const void* x,size_t len) {
+        const uintptr_t v=uintptr_t(x);
+        return !v || (v<=UINTPTR_MAX-len && (v+len<=p || p+need<=v));
+    };
+    for (int k=0;k<n;++k) {
+        const auto& r=a[k];
+        if (!r.R || r.R!=r.R_out || !r.rs || !r.mixed || r.eps!=a[0].eps ||
+            r.q8_down!=a[0].q8_down || r.q8_up!=a[0].q8_up ||
+            r.q8_inject!=a[0].q8_inject || r.w_inject!=a[0].w_inject ||
+            r.rs!=a[0].rs+size_t(k)*4 ||
+            ((r.q8_inject || r.w_inject) && (!r.inject_out || r.inject_out!=a[0].inject_out+size_t(k)*4)) ||
+            ((r.q8_inject || r.w_inject) && (r.inject_out==r.inj_prev || r.inject_out==r.rs)) ||
+            !clear(r.R,32768) || !clear(r.rs,16) || !clear(r.inject_out,16) ||
+            !clear(r.inj_prev,16) || !clear(r.bo_prev,8192) || !clear(r.mixed,8192) ||
+            !clear(r.q8_mixed,64*36) || !clear(r.q8_cnt,64*4) || !clear(r.w_norm,8192) ||
+            !clear(r.q8_down,256*256*34) || !clear(r.q8_up,8192*8*34) ||
+            !clear(r.q8_inject,4*256*34) || !clear(r.w_inject,4*8192*2)) return false;
+    }
+    return true;
+}
+__global__ void __launch_bounds__(256) gr_prep770_kernel(
+        float* slab,float* rs,float* injection,float eps,int n) {
+    // HW_INVARIANT: compiled 2048 x 4, two 1024 partials, LR=256.
+    __shared__ float norm[4];
+    const int t=int(blockIdx.x), r=int(threadIdx.x);
+    const float* ssg=slab+2080*n;
+    auto* q=reinterpret_cast<signed char*>(slab+2088*n);
+    float* d=slab+2152*n;
+    if (r<4) {
+        float ss=0.f;
+#pragma unroll
+        for (int j=0;j<2;++j) ss+=ssg[t*8+2*r+j];
+        norm[r]=rs[4*t+r]=rsqrtf(ss/2048.f+eps);
+    }
+    __syncthreads();
+    float sum=0.f;
+#pragma unroll
+    for (int c=0;c<4;++c) {
+        float p=0.f;
+#pragma unroll
+        for (int j=0;j<2;++j) p+=slab[(8*t+2*c+j)*260+r];
+        sum=fmaf(norm[c],p,sum);
+    }
+    const float x=sum/4.f;
+    const float xv=x/(1.f+__expf(-x));
+    float amax=fabsf(xv);
+#pragma unroll
+    for (int o=16;o;o>>=1) amax=fmaxf(amax,__shfl_xor_sync(0xffffffffu,amax,o));
+    const float dx=amax*(1.f/127.f);
+    const float inv=dx>0.f ? 1.f/dx : 0.f;
+    const int v=dx>0.f ? __float2int_rn(xv*inv) : 0;
+    q[t*256+r]=static_cast<signed char>(max(-127,min(127,v)));
+    if (!(r&31)) d[8*t+r/32]=dx;
+    if (injection && r<4) {
+        float y=0.f;
+#pragma unroll
+        for (int c=0;c<4;++c) {
+            float p=0.f;
+#pragma unroll
+            for (int j=0;j<2;++j) p+=slab[(8*t+2*c+j)*260+256+r];
+            y=fmaf(norm[c],p,y);
+        }
+        injection[4*t+r]=y;
+    }
+}
+static void produce770(const FusedGrArgs& a,int n,float* part,cudaStream_t st) {
+    const auto lease=lease770();
+    float* inj=(a.w_inject || a.q8_inject) ? a.inject_out : nullptr;
+    record770({770,uintptr_t(part),uintptr_t(part+2080*n),uintptr_t(part+2088*n),
+        uintptr_t(part+2152*n),uintptr_t(n),uintptr_t(a.q8_down),uintptr_t(a.q8_up),
+        uintptr_t(a.w_inject),uintptr_t(a.q8_inject),uintptr_t(a.rs),uintptr_t(inj),
+        uintptr_t(a.R),uintptr_t(a.mixed),uintptr_t(a.q8_mixed),uintptr_t(a.q8_cnt),uintptr_t(st)});
+    count770(lease.layer,lease.half,n);
+    gr_prep770_kernel<<<n,256,0,st>>>(part,a.rs,inj,a.eps,n);
+}
+template <int T, bool Prepared770=false>
 __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const float* __restrict__ part,
-                                                              const float* __restrict__ ssg) {
+                                                              const float* __restrict__ ssg, const float* rs770) {
 #if HARO_GR_Q8_TC_SM80
     constexpr int NB_UP = LR / 32;                          // 10 Q8_0 blocks for LR=320
     constexpr int STREAM_BYTES = UP8_COLS * NB_UP * Q8B;    // 8 * 340 = 2,720 contiguous bytes per stream (% 16 == 0!)
@@ -3767,6 +3854,14 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const f
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int d0 = blockIdx.x * UP8_COLS;
 
+    if constexpr (Prepared770) {
+        const uint4* packed=reinterpret_cast<const uint4*>(part+2088*T);
+        const float* scales=part+2152*T;
+        for (int i=t;i<16*T;i+=THREADS)
+            reinterpret_cast<uint4*>(lo_q[i/16])[i%16]=packed[i];
+        for (int i=t;i<8*T;i+=THREADS) lo_d[i/8][i%8]=scales[i];
+        for (int i=t;i<4*T;i+=THREADS) rsS[i/4][i%4]=rs770[i];
+    } else {
     if (t < T * HC) {
         const int k = t / HC, c = t - k * HC;
         float ss = 0.0f;
@@ -3778,6 +3873,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const f
     }
 
     // Overlap 100% 16-byte aligned uint4 weight loads (all 4 streams) with rsS computation before first sync!
+    }
     {
         const int lc = warp & 3;
         const int lhalf = warp >> 2;
@@ -3785,6 +3881,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const f
         for (int u = lhalf * 32 + lane; u < STREAM_U4; u += 64) s_w[lc][u] = __ldg(src4 + u);
     }
     __syncthreads();
+    if constexpr (!Prepared770) {
 
     // Direct register reduction of part -> SiLU(sum / HC) -> warp-level per-32 Q8 quantization into lo_q/lo_d!
     for (int kb = warp; kb < T * NB_UP; kb += WARPS) {
@@ -3822,6 +3919,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const f
             sum = fmaf(rsS[k][c], p, sum);
         }
         m.a[k].inject_out[ir] = sum;
+    }
     }
     __syncthreads();
 
@@ -4069,9 +4167,9 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_wide_kernel(GrWideQ8 
     }
 }
 
-template <int NTILES>
+template <int NTILES, bool Prepared770=false>
 __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_wide_kernel(GrWideQ8 m, const float* __restrict__ part,
-                                                                   const float* __restrict__ ssg) {
+                                                                   const float* __restrict__ ssg, const float* rs770) {
 #if HARO_GR_Q8_TC_SM80
     constexpr int MT = NTILES * 8;
     constexpr int NB_UP = LR / 32;                          // 10 Q8_0 blocks for LR=320
@@ -4088,6 +4186,14 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_wide_kernel(GrWideQ8 m, c
     const int d0 = blockIdx.x * UP8_COLS;
     const int T = m.T;
 
+    if constexpr (Prepared770) {
+        const uint4* packed=reinterpret_cast<const uint4*>(part+2088*T);
+        const float* scales=part+2152*T;
+        for (int i=t;i<16*T;i+=THREADS)
+            reinterpret_cast<uint4*>(lo_q[i/16])[i%16]=packed[i];
+        for (int i=t;i<8*T;i+=THREADS) lo_d[i/8][i%8]=scales[i];
+        for (int i=t;i<4*T;i+=THREADS) rsS[i/4][i%4]=rs770[i];
+    } else {
     for (int idx = t; idx < T * HC; idx += THREADS) {
         const int k = idx / HC, c = idx - k * HC;
         float ss = 0.0f;
@@ -4098,6 +4204,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_wide_kernel(GrWideQ8 m, c
         if (blockIdx.x == 0) m.rs0[(size_t) k * HC + c] = r;
     }
 
+    }
     {
         const int lc = warp & 3;
         const int lhalf = warp >> 2;
@@ -4105,6 +4212,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_wide_kernel(GrWideQ8 m, c
         for (int u = lhalf * 32 + lane; u < STREAM_U4; u += 64) s_w[lc][u] = __ldg(src4 + u);
     }
     __syncthreads();
+    if constexpr (!Prepared770) {
 
     for (int kb = warp; kb < T * NB_UP; kb += WARPS) {
         const int k = kb / NB_UP;
@@ -4143,6 +4251,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_wide_kernel(GrWideQ8 m, c
             }
             m.inject_out0[(size_t) k * HC + ir] = sum;
         }
+    }
     }
     __syncthreads();
 
@@ -4307,6 +4416,7 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     const int tc_default = hc_q8_tc_mode();
     const int tc_mode = (T>=4 && tc_default>0 && haro::v095::q8_on()) ? 2 : tc_default;
     if (tc_mode >= 1 && (LR % 32 == 0) && ((Q8_KC / 32) % 2 == 0) && ((LR / 32) % 2 == 0)) {
+        const bool once770=tc_mode==1 && gr_lease770(m.a,T,part);
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
         if (tc_mode >= 2) {
             gr_down_q8_tc_kernel<T><<<dim3(LR / 16 + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
@@ -4314,7 +4424,10 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
             gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
         }
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
-        gr_up_q8_tc_kernel<T><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+        if (once770) {
+            produce770(m.a[0],T,part,st);
+            gr_up_q8_tc_kernel<T,true><<<UP8_BLOCKS, THREADS, 0, st>>>(m,part,ssg,m.a[0].rs);
+        } else gr_up_q8_tc_kernel<T><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg,nullptr);
         return;
     }
     // Default on sm_80+ CUDA: exact-FP32 gr_down_q8_fast<T, 4, true> (fastest at T=1..8) + BF16 Tensor Core
@@ -4413,6 +4526,36 @@ void launch_q8(const GrMulti& m, float* scratch, cudaStream_t st, unsigned long 
 }
 
 }  // namespace
+bool hcResources770() {
+#if HARO_GR_Q8_TC_SM80
+
+    const auto inspect=[](const char* label,const void* kernel,int threads,int limit) {
+        cudaFuncAttributes at{};
+        int resident=0;
+        if (cudaFuncGetAttributes(&at,kernel)!=cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident,kernel,threads,0)!=cudaSuccess)
+            return false;
+        std::fprintf(stderr,"RI770_RESOURCE kernel=%s regs=%d smem=%zu local=%zu blocks=%d threads=%d limit=%d\n",
+            label,at.numRegs,at.sharedSizeBytes,at.localSizeBytes,resident,threads,limit);
+        return at.localSizeBytes==0 && at.numRegs>0 && at.numRegs<=limit &&
+               at.maxThreadsPerBlock>=threads && resident>0;
+    };
+    return inspect("prep",(const void*)gr_prep770_kernel,256,64) &&
+           inspect("up1",(const void*)gr_up_q8_tc_kernel<1,true>,256,64) &&
+           inspect("up2",(const void*)gr_up_q8_tc_kernel<2,true>,256,64) &&
+           inspect("up3",(const void*)gr_up_q8_tc_kernel<3,true>,256,64) &&
+           inspect("up4",(const void*)gr_up_q8_tc_kernel<4,true>,256,64) &&
+           inspect("up5",(const void*)gr_up_q8_tc_kernel<5,true>,256,64) &&
+           inspect("up6",(const void*)gr_up_q8_tc_kernel<6,true>,256,64) &&
+           inspect("up7",(const void*)gr_up_q8_tc_kernel<7,true>,256,64) &&
+           inspect("up8",(const void*)gr_up_q8_tc_kernel<8,true>,256,64) &&
+           inspect("wide2",(const void*)gr_up_q8_tc_wide_kernel<2,true>,256,64) &&
+           inspect("wide3",(const void*)gr_up_q8_tc_wide_kernel<3,true>,256,64) &&
+           inspect("wide4",(const void*)gr_up_q8_tc_wide_kernel<4,true>,256,64);
+#else
+    return false;
+#endif
+}
 
 #if HARO_GR_FAST_BUILD
 int g_gr_fast = -1;   // fused_gr_set_fast (the bench); -1 = HARO_GR_FAST, else the card's default
@@ -4874,15 +5017,20 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             cudaStream_t st = (cudaStream_t) stream;
             float* part = xn_scratch;
             float* ssg = xn_scratch + (size_t) n_tok * Q8_NKC * PR;
+            const bool once770=gr_lease770(a,n_tok,part);
             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
             gr_down_q8_fast_wide_kernel<4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(wm, part, ssg);
             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+            if (once770) produce770(a[0],n_tok,part,st);
             if (n_tok <= 16) {
-                gr_up_q8_tc_wide_kernel<2><<<UP8_BLOCKS, THREADS, 0, st>>>(wm, part, ssg);
+                if (once770) gr_up_q8_tc_wide_kernel<2,true><<<UP8_BLOCKS, THREADS, 0, st>>>(wm,part,ssg,wm.rs0);
+                else gr_up_q8_tc_wide_kernel<2><<<UP8_BLOCKS, THREADS, 0, st>>>(wm, part, ssg,nullptr);
             } else if (n_tok <= 24) {
-                gr_up_q8_tc_wide_kernel<3><<<UP8_BLOCKS, THREADS, 0, st>>>(wm, part, ssg);
+                if (once770) gr_up_q8_tc_wide_kernel<3,true><<<UP8_BLOCKS, THREADS, 0, st>>>(wm,part,ssg,wm.rs0);
+                else gr_up_q8_tc_wide_kernel<3><<<UP8_BLOCKS, THREADS, 0, st>>>(wm, part, ssg,nullptr);
             } else {
-                gr_up_q8_tc_wide_kernel<4><<<UP8_BLOCKS, THREADS, 0, st>>>(wm, part, ssg);
+                if (once770) gr_up_q8_tc_wide_kernel<4,true><<<UP8_BLOCKS, THREADS, 0, st>>>(wm,part,ssg,wm.rs0);
+                else gr_up_q8_tc_wide_kernel<4><<<UP8_BLOCKS, THREADS, 0, st>>>(wm, part, ssg,nullptr);
             }
             const cudaError_t eq = cudaGetLastError();
             if (eq != cudaSuccess) {

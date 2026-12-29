@@ -1,4 +1,5 @@
 // include/haro/kernels/fused_gr.hpp - plan v0.3 P3: the hyper-connection read in TWO kernels, with the
+#include <cstddef>
 // previous half's write folded in.
 //
 // The native path spends six kernels per `gr_read` (norm, down MMVF, silu, up MMVF, gate+mean, inject MMVF) and
@@ -72,6 +73,19 @@ constexpr int kFusedGrMaxT = 8;
 /// strictly its own, so the slices are bitwise the one read); `a` and `xn_scratch` hold up to kFusedGrWideT tokens.
 constexpr int kFusedGrWideT = kWindowMaxT;
 /// Returns true when it also wrote the q8_1 images (every token's q8_mixed set and this read supports it).
+bool hcResources770();
+// Only the VERIFY owner may lease the dead xn_ slab to the HC producer.
+struct Lease770 {
+    float* base=nullptr;
+    size_t bytes=0;
+    int layer=-1, half=-1;
+};
+inline Lease770& lease770() { static thread_local Lease770 value{}; return value; }
+struct LeaseScope770 {
+    Lease770 saved;
+    explicit LeaseScope770(Lease770 next):saved(lease770()) { lease770()=next; }
+    ~LeaseScope770() { lease770()=saved; }
+};
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                          unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0);
 

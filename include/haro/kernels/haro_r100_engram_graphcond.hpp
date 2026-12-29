@@ -1,7 +1,7 @@
 #pragma once
 // haro_r100_engram_graphcond.hpp - Laptop r100 Century Build:
-// Live CUDA 12.4+/13.0 cudaGraphCondTypeWhile micro-loop launcher (0-spill sm_89)
-// Live HENG v1 INT8 Host-RAM Engram + 2 MiB L2-resident LOP3.LUT Bloom format
+//   - Live RI-424 CUDA 12.4+/13.0 cudaGraphCondTypeWhile micro-loop launcher (0-spill sm_89)
+//   - Live RI-420/428 HENG v1 INT8 Host-RAM Engram + 2 MiB L2-resident LOP3.LUT Bloom format
 
 #include <cstdint>
 #include <cstddef>
@@ -48,7 +48,7 @@ struct HengFileHeaderV2 {
 };
 static_assert(sizeof(HengFileHeaderV2) == 64, "HengFileHeaderV2 must be 64 bytes");
 
-// Unified Tri-Modal LOP3.LUT VAD runtime (strictly default-OFF, 0 B when off).
+// Haro v13 (RI-359 / RI-458): Unified Tri-Modal LOP3.LUT VAD runtime (strictly default-OFF, 0 B when off).
 void haro_ri359_trimodal_vad_set_enabled(bool on) noexcept;
 bool haro_ri359_trimodal_vad_enabled() noexcept;
 uint32_t* haro_ri359_trimodal_vad_mapped_host_ptr() noexcept;
@@ -65,7 +65,7 @@ bool haro_ri359_visual_vad_launch(
     uint32_t* d_out_arbiter_flag = nullptr) noexcept;
 void haro_ri359_trimodal_vad_release() noexcept;
 
-// Persistent device state for CUDA 13.0 cudaGraphCondTypeWhile speculative loop.
+// Persistent device state for RI-424 CUDA 13.0 cudaGraphCondTypeWhile speculative loop.
 struct GraphCondWhileState {
     int32_t* d_iter = nullptr;
     uint32_t* d_steps_done = nullptr;

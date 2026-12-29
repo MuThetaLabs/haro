@@ -210,7 +210,7 @@ struct Vortex4Runtime {
         return B;
     }
 
-    // Real Shared-Tape ZE (mode=1) / MZE (mode=2) Draft Sampler + Exact kSpecQStride Distribution Builder.
+    // Real RI-362 Shared-Tape ZE (mode=1) / MZE (mode=2) Draft Sampler + Exact kSpecQStride Distribution Builder.
     // Builds top-16 calibrated q_j at target temperature, samples d_j on SplitMix64 tape keyed by (seed, pos0+j),
     // updates drafts[j] / dprob[j], and packs q_j into out_qbuf for lossless GPU sample_tokens_spec verification!
     bool prepare_ze_mze_draft_q(
@@ -263,10 +263,10 @@ struct Vortex4Runtime {
             }
             const double vmax = vals[0];
             double ex[16];
-            // (v1.2.1 Option A, rebased onto dyadic TV=0 grid):
+            // RI-624 (v1.2.1 Option A, rebased onto RI-607 dyadic TV=0 grid):
             // align non-greedy draft filter order with sampler.cu:921-966
             // (top_p nucleus cut -> min_p logit threshold -> temperature softmax;
-            // greedy T<=0 exits at L230; exact c_k/2^23 projection follows below).
+            // greedy T<=0 exits at L230; RI-607 exact c_k/2^23 projection follows below).
             int n_keep = m;
             if (top_p > 0.0f && top_p < 1.0f && n_keep > 1) {
                 double raw_sum = 0.0;
@@ -300,7 +300,7 @@ struct Vortex4Runtime {
             }
             double kept_sum = 0.0;
             for (int k = 0; k < n_keep; ++k) kept_sum += (std::isfinite(ex[k]) && ex[k] > 0.0) ? ex[k] : 0.0;
-            // Option 1 (zero ABI change, exact TV=0): project normalized probabilities onto the
+            // RI-607 Option 1 (zero ABI change, exact TV=0): project normalized probabilities onto the
             // exact binary32 dyadic grid c_k / 2^23 (sum c_k == 2^23). Every qf[k] = float(c_k * 2^-23)
             // is bit-exact in both float and double, so sum(double(qf[k])) == 1.0 identically and the
             // drafter samples from the EXACT same distribution that the verifier reads.

@@ -1,4 +1,4 @@
-// tests/core/haro_vxdf_test.cpp - Clean-room real VXDF v5 (DFlash2) loader, Q6_0 exactness,
+// tests/core/haro_vxdf_test.cpp - Clean-room real VXDF v5 (Vortex-D v0.5 / Eolo-v0.5) loader, Q6_0 exactness,
 // Mode L / T1 / T_OPT greedy tree verifier, 0-byte shared 248K lm_head binding, CUDA-Graph vs eager parity,
 // and RTX 3090 250.00 W draft latency benchmark.
 #include "haro/core/dflash2.hpp"
@@ -285,7 +285,7 @@ bool test_fp16tc_gemm_accuracy(double& cos_q4_out, double& cos_q8_out) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const std::string vxdf_path = (argc > 1) ? std::string(argv[1]) : std::string("models/qwen4_dflash2_5l.vxdf");
+    const std::string vxdf_path = (argc > 1) ? std::string(argv[1]) : std::string("models/qwen4_vortexd_v05_5l.vxdf");
     const std::string out_json  = (argc > 2) ? std::string(argv[2]) : std::string();
 
     if (!test_q6_to_q8_exactness()) return 1;

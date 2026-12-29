@@ -1,4 +1,4 @@
-// haro_r106_fp8_24_qmmasp_cuda.cu - (r3):
+// haro_r106_fp8_24_qmmasp_cuda.cu - Laptop r106 (RI-449/RI-450 r3):
 // Native Ada sm_89 FP8 e4m3 + 2:4 Sparse Tensor Core (mma.sp::ordered_metadata.m16n8k64)
 // + M=1 direct-DRAM 2:4 GEMV (lop3.b32 0xC0) + dynamic per-row FP8 e4m3 activation quantization.
 // Zero spills, zero stack/local/LDL/STL.

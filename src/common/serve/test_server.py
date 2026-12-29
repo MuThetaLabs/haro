@@ -702,8 +702,8 @@ class ListenProblem(unittest.TestCase):
         self.assertNotIn("already in use", text)
         self.assertIn("forbidden", text)
         self.assertIn("different --port", text)
-        text = listen_problem("203.0.113.9", 8080, OSError(errno.EADDRNOTAVAIL, "cannot assign"))
-        self.assertIn("203.0.113.9 is not an address of this PC", text)
+        text = listen_problem("10.9.9.9", 8080, OSError(errno.EADDRNOTAVAIL, "cannot assign"))
+        self.assertIn("10.9.9.9 is not an address of this PC", text)
         self.assertNotIn("already in use", text)
 
     def test_denied_text_follows_the_platform_0213_f12(self):

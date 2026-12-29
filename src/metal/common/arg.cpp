@@ -1061,7 +1061,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         const bool m4 = apple_auto && bytes == (16ull << 30) &&
             sysctlbyname("machdep.cpu.brand_string",brand,&len,nullptr,0) == 0 &&
             std::strcmp(brand,"Apple M4") == 0;
-        // Projector placement is a charge at admission, not a text eligibility requirement.
+        // RI749. Projector placement is a charge at admission, not a text eligibility requirement.
         const bool candidate = m4 && overlay && *overlay && params.n_parallel <= 1 &&
             params.kv_unified_per_slot <= 0;
         uint64_t h[17] = {};
@@ -1085,7 +1085,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         if (lite && ctx > 0) {
             if (params.n_parallel <= 0) params.n_parallel = 1;
             params.ri753_auto = true;
-            // probe points, not ceilings. An explicit draft zero inherits target ub.
+            // RI753 probe points, not ceilings. An explicit draft zero inherits target ub.
             if (!has("batch")) params.n_batch = has("ubatch") ? std::max<int>(256, params.n_ubatch) : 256;
             if (!has("ubatch")) params.n_ubatch = std::min<int>(256, params.n_batch);
             if (!has("draft_ubatch") && draft.n_ubatch == 0) draft.n_ubatch = 128;
@@ -1099,7 +1099,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             const char * res = plan.read("HARO_MIH1_RES_BUDGET_MIB");
             const char * json_path = plan.read("HARO_MIH1_RES_EXPERTS_JSON");
             if ((res && std::atoi(res) > 0) || (json_path && *json_path))
-                throw std::invalid_argument("Cannot price an extra residual overlay in the Lite base quote");
+                throw std::invalid_argument("RI753 cannot price an extra residual overlay in the Lite base quote");
             if (!has("confidence")) draft.p_min = 0.35f;
             if (!has("key")) params.cache_type_k = GGML_TYPE_Q8_0;
             if (!has("value")) params.cache_type_v = GGML_TYPE_Q4_0;
@@ -2917,7 +2917,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params &, const std::string & value) { ri739_args.set("HARO_SPLAT_KV_RATIO", value); }));
     add_opt(common_arg({"--splat-salience"}, "F", "Retained fraction strictly between zero and one",
         [](common_params &, const std::string & value) { ri739_args.set("HARO_SPLAT_KV_SAL_FRAC", value); }));
-    add_opt(common_arg({"--metal-cb-drain"}, "0|1", "Synchronize target and draft at diagnostic boundaries (default 0)",
+    add_opt(common_arg({"--metal-cb-drain"}, "0|1", "Synchronize target and draft at RI753 diagnostic boundaries (default 0)",
         [](common_params &, const std::string & value) {
             if (value != "0" && value != "1") throw std::invalid_argument("expected --metal-cb-drain 0 or 1");
             ri739_args.set("RI753_DRAIN", value);
@@ -2962,10 +2962,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("HARO_SPLAT_SPILL"));
     add_opt(common_arg(
-        {"--haro-spec-turbo"},
-        "enable DFlash2 Turbo adaptive confidence-pruned neural drafting + Copy-Ptr + Engram (opt-in, default: off)",
+        {"--vortexd-v21"},
+        "enable Vortex-D Turbo adaptive confidence-pruned neural drafting + Copy-Ptr + Engram (opt-in, default: off)",
         [](common_params & /*params*/) {
-            setenv("HARO_SPEC_TURBO", "1", 1);
+            setenv("HARO_VORTEXD_V21", "1", 1);
             setenv("HARO_DFLASH2_BLOCK_MAX", "8", 0);
         }
     ));

@@ -1,5 +1,5 @@
 #pragma once
-// haro_r101_bvh_cull.hpp - 2-Level Hierarchical Macro-Block BVH LOP3.LUT 0x3A Cull.
+// haro_r101_bvh_cull.hpp - RI-427 2-Level Hierarchical Macro-Block BVH LOP3.LUT 0x3A Cull.
 //
 // Strictly opt-in default-OFF (--haro-bvh-cull 0|1 / HARO_BVH_CULL=0|1):
 //   - Zero CUDA calls, zero allocations, and 512/512 bit-exact parity when OFF.

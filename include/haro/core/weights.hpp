@@ -48,9 +48,7 @@ enum class WeightKind : int {
     F16InF32 = 3,   ///< an f16 value promoted to f32: a real f32->f16 conversion, not a truncation
 };
 
-class OrdinaryFitq2;
 struct Projection7;
-struct ProjectionFitq2;
 struct WeightRef {
     const void* data = nullptr;   ///< device pointer inside the arena
     uint64_t bytes = 0;
@@ -97,7 +95,6 @@ struct WeightRef {
     // Optional native GGUF projection, owned by NativeDense. All references in
     // one table share its scratch and must execute on one ordered session stream.
     const Projection7* ordinary7 = nullptr; // stable for the lifetime of captured graphs
-    const ProjectionFitq2* fitq2_proj = nullptr; // stable FITQ 2.0 projection/int8row pointer
     const void* native_data = nullptr;
     void* native_q8_1 = nullptr;
     int native_type = -1;
@@ -166,7 +163,6 @@ public:
 private:
     friend class NativeDense;
     friend class Ordinary7;
-    friend class OrdinaryFitq2;
     std::map<std::string, WeightRef> table_;
     LoadReport report_;
     std::string pack_dir_;

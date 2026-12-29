@@ -1,11 +1,11 @@
 #pragma once
-// haro_l2_pin_window.hpp - 64 MB L2 Hardware Pinning + .L2::evict_first PTX Helpers.
+// haro_l2_pin_window.hpp - RI-421 64 MB L2 Hardware Pinning + .L2::evict_first PTX Helpers.
 //
 // Drop-in C++17 / CUDA header implementing:
 //   - Strictly opt-in default-OFF (--haro-l2-pin-mib N, HARO_L2_PIN_MIB=N, default 0 = OFF):
 //     zero CUDA driver attribute calls and zero policy changes when disabled (512/512 parity!).
 //   - Priority-ordered multi-region L2 persistence budget planner for hot state
-//     (Hot KV / GDN recurrent state / Shadow-LRU directory / DFlash2 weights) clamped cleanly to
+//     (Hot KV / GDN recurrent state / Shadow-LRU directory / Vortex-D weights) clamped cleanly to
 //     (--haro-l2-pin-mib, prop.persistingL2CacheMaxSize, prop.accessPolicyMaxWindowSize).
 //   - RAII `L2PinWindowGuard` wrapping cudaStreamSetAttribute(cudaStreamAttributeAccessPolicyWindow)
 //     with cudaAccessPropertyPersisting / cudaAccessPropertyStreaming and automatic reset on exit.
@@ -127,7 +127,7 @@ enum class L2HotRegionKind : uint8_t {
     kHotKvWindow = 0u,
     kGdnRecurrentState = 1u,
     kShadowLruDir = 2u,
-    kNeuralDraftWeights = 3u,
+    kVortexDWeights = 3u,
     kPlatonicExperts = 4u,
 };
 

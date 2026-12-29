@@ -59,7 +59,7 @@ bool parse_vxdf_v5_file(const std::string& path, VxdfV5File& out, std::string& e
         return false;
     }
 
-    // HEADER_STRUCT = "<4s17I2d4f4Q5B39s76x" (exact match to the VXDF encoder!)
+    // HEADER_STRUCT = "<4s17I2d4f4Q5B39s76x" (exact match to vortexd_v5_vxdf.py!)
     const uint32_t magic = rd_u32(hdr + 0);
     if (magic != kVxdfMagic) {
         err = "vxdf v5: bad magic (expected 'VXDF')";
@@ -297,7 +297,7 @@ VxdfTreeSpec build_vxdf_tree(TreeMode mode, int32_t anchor_tok, int n_drafts,
             tr.depth[idx] = (uint8_t) idx;
             tr.ancestor_mask[idx] = (uint16_t) (tr.ancestor_mask[idx - 1] | (1u << idx));
             tr.cum_prob[idx] = tr.cum_prob[idx - 1] * std::clamp(prob1[i], 1e-6f, 1.0f);
-            tr.origin[idx] = NodeOrigin::NeuralDraft;
+            tr.origin[idx] = NodeOrigin::VortexD;
         }
         return tr;
     }
@@ -329,7 +329,7 @@ VxdfTreeSpec build_vxdf_tree(TreeMode mode, int32_t anchor_tok, int n_drafts,
             tr.depth[idx] = (uint8_t) idx;
             tr.ancestor_mask[idx] = (uint16_t) (tr.ancestor_mask[idx - 1] | (1u << idx));
             tr.cum_prob[idx] = tr.cum_prob[idx - 1] * eff_p1[i];
-            tr.origin[idx] = NodeOrigin::NeuralDraft;
+            tr.origin[idx] = NodeOrigin::VortexD;
         }
         if (do_branch && tr.n_nodes < cap) {
             const int idx = tr.n_nodes++;
@@ -338,7 +338,7 @@ VxdfTreeSpec build_vxdf_tree(TreeMode mode, int32_t anchor_tok, int n_drafts,
             tr.depth[idx] = 1;
             tr.ancestor_mask[idx] = (uint16_t) (1u | (1u << idx));
             tr.cum_prob[idx] = eff_p2[0];
-            tr.origin[idx] = NodeOrigin::NeuralDraft;
+            tr.origin[idx] = NodeOrigin::VortexD;
         }
         return tr;
     }
@@ -400,7 +400,7 @@ VxdfTreeSpec build_vxdf_tree(TreeMode mode, int32_t anchor_tok, int n_drafts,
     int best_sp_d = conf_trim ? 0 : nd;
     float best_score = conf_trim ? (1.0f / (trim_base + trim_slope * 1.0f)) : -1.0f;
     std::vector<int> best_leaves;
-    // Observe the original enumeration only. S scales both the cost and
+    // RI738. Observe the original enumeration only. S scales both the cost and
     // comparison margin, so reuse the production float decision exactly.
     const bool observe=shadow && shadow->result && (shadow->kv==4 || shadow->kv==5) &&
         conf_trim && cap<=8 && trim_base==7.5f && trim_slope==1.05f;
@@ -463,7 +463,7 @@ VxdfTreeSpec build_vxdf_tree(TreeMode mode, int32_t anchor_tok, int n_drafts,
         tr.depth[idx] = (uint8_t) idx;
         tr.ancestor_mask[idx] = (uint16_t) (tr.ancestor_mask[idx - 1] | (1u << idx));
         tr.cum_prob[idx] = surv[i + 1];
-        tr.origin[idx] = NodeOrigin::NeuralDraft;
+        tr.origin[idx] = NodeOrigin::VortexD;
     }
     std::sort(best_leaves.begin(), best_leaves.end());
     for (int pk : best_leaves) {
@@ -474,7 +474,7 @@ VxdfTreeSpec build_vxdf_tree(TreeMode mode, int32_t anchor_tok, int n_drafts,
         tr.depth[idx] = (uint8_t) (pk + 1);
         tr.ancestor_mask[idx] = (uint16_t) (tr.ancestor_mask[pk] | (1u << idx));
         tr.cum_prob[idx] = surv[pk] * eff_p2[pk];
-        tr.origin[idx] = NodeOrigin::NeuralDraft;
+        tr.origin[idx] = NodeOrigin::VortexD;
     }
     if (observe) {
         const double z=shadow->kv==5 ? 12938.0/7845.0 : 229333.0/140226.0;

@@ -331,4 +331,4 @@ struct Plan {
         return validate(t,cap,ids[0],vocab);
     }
 };
-} // namespace haro::
+} // namespace haro::ri510

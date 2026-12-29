@@ -1,5 +1,5 @@
 #pragma once
-// actship_ram_coproc.hpp - Activation-Shipped Host-RAM Cold-Expert Co-Processor (Phase 121 Sec. 3).
+// actship_ram_coproc.hpp - RI-350 Activation-Shipped Host-RAM Cold-Expert Co-Processor (Phase 121 Sec. 3).
 // Header-only C++17, zero heap allocations, fixed-layout wire packet, opt-in default OFF.
 // Opt-in env: HARO_ACTSHIP_RAM=0|1 (default 0 -> bit-exact legacy bypass).
 
@@ -25,8 +25,8 @@ enum class ActCodec : uint8_t {
 };
 
 enum class ColdExpertMode : uint8_t {
-    kModeActShipRam = 0,     // ship activations GPU->CPU->GPU, compute SwiGLU in RAM
-    kModeShadowFrame = 1,    // pack into contiguous double-buffered shadow DMA frame
+    kModeActShipRam = 0,     // RI-350: ship activations GPU->CPU->GPU, compute SwiGLU in RAM
+    kModeShadowFrame = 1,    // RI-352: pack into contiguous double-buffered shadow DMA frame
     kModeWeightPull = 2,     // Fallback: ordinary cold weight pull
 };
 
@@ -109,7 +109,7 @@ struct ColdTransferParams {
     double queue_ms = 0.0;                   // host queue wait + contention
     double convert_ms = 0.0;                 // codec pack/unpack overhead
     double hot_gpu_ms = 0.0;                 // hot resident GPU compute window to hide behind
-    bool shadow_frame_feasible = false;      // OverfetchPlan.enabled
+    bool shadow_frame_feasible = false;      // RI-352 OverfetchPlan.enabled
 };
 
 struct ColdTransferDecision {

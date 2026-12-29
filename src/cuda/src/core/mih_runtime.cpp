@@ -6,8 +6,6 @@
 #include "haro/artifact/mih7.hpp"
 #include "haro/core/mih7_hotpin.hpp"
 #include "haro/core/mih7_ordinary.hpp"
-#include "haro/core/fitq2_ordinary.hpp"
-#include "haro/core/fitq2_hotpin.hpp"
 #endif
 #include "haro/core/expert_cache.hpp"
 #include "haro/kernels/haro_r99_fp8_lmhead.hpp"
@@ -232,23 +230,12 @@ MihRuntime::~MihRuntime() {
 
 #if defined(HARO_MIH5_CUDA)
 #include "mih7_runtime.inl"
-#include "fitq2_runtime.inl"
 #endif
 void MihRuntime::close() {
 #if defined(HARO_MIH5_CUDA)
     if(seven_ && contiguous_base_vram_) {cudaFree(contiguous_base_vram_);contiguous_base_vram_=nullptr;}
     delete seven_;seven_=nullptr;
     delete partial6_;partial6_=nullptr;
-    if (fitq2_vram_slab_) { cudaFree(fitq2_vram_slab_); fitq2_vram_slab_ = nullptr; }
-    if (fitq2_host_slab_) { cudaFreeHost(fitq2_host_slab_); fitq2_host_slab_ = nullptr; }
-    if (fitq2_gu_in_signs_slab_) { cudaFree(fitq2_gu_in_signs_slab_); fitq2_gu_in_signs_slab_ = nullptr; }
-    fitq2_gu_in_signs_dev_.clear();
-    if (fitq2_descs_dev_) { cudaFree(fitq2_descs_dev_); fitq2_descs_dev_ = nullptr; }
-    if (fitq2_ws_verify_) { cudaFree(fitq2_ws_verify_); fitq2_ws_verify_ = nullptr; }
-    if (fitq2_ws_prefill_) { cudaFree(fitq2_ws_prefill_); fitq2_ws_prefill_ = nullptr; }
-    fitq2_ws_verify_bytes_ = 0;
-    fitq2_ws_prefill_bytes_ = 0;
-    fitq2_active_ = false;
 #endif
     hotpin_fence_.drain();
     cnd_pool_.stop();
@@ -977,11 +964,11 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
             stats_.base_vram_bytes = hdr.base_slab_bytes;
             cache_base_dev_ = contiguous_base_vram_;
             if (reader_.is_per_layer_kv()) {
-                // (Gate #143): require complete L*E (10,240 for Qwen4-35B-A3B) monotonic non-overlapping slot table.
+                // RI-653 (Gate #143): require complete L*E (10,240 for Qwen4-35B-A3B) monotonic non-overlapping slot table.
                 const uint64_t expected_slots = static_cast<uint64_t>(L) * static_cast<uint64_t>(E);
                 if (E == 0u || L == 0u || expected_slots != total_exp_u64) {
                     free_staging();
-                    err = "MIH1: per-layer mixed-KV slot table dimension mismatch";
+                    err = "MIH1 (RI-653): per-layer mixed-KV slot table dimension mismatch";
                     close();
                     return false;
                 }
@@ -991,7 +978,7 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
                 for (uint32_t l = 0u; l < L; ++l) {
                     if (base_layer_dev_[l] == nullptr) {
                         free_staging();
-                        err = "MIH1: per-layer mixed-KV missing device base for layer " + std::to_string(l);
+                        err = "MIH1 (RI-653): per-layer mixed-KV missing device base for layer " + std::to_string(l);
                         close();
                         return false;
                     }
@@ -1001,7 +988,7 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
                         (l_addr - base_addr) > hdr.base_slab_bytes ||
                         static_cast<uint64_t>(E) * eb > (hdr.base_slab_bytes - (l_addr - base_addr))) {
                         free_staging();
-                        err = "MIH1: per-layer mixed-KV non-monotonic or out-of-slab offset at layer " + std::to_string(l);
+                        err = "MIH1 (RI-653): per-layer mixed-KV non-monotonic or out-of-slab offset at layer " + std::to_string(l);
                         close();
                         return false;
                     }
@@ -1016,14 +1003,14 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
             contiguous_base_vram_ = nullptr;
             if (reader_.is_per_layer_kv()) {
                 free_staging();
-                err = "MIH1: per-layer mixed-KV requires fully resident base VRAM allocation; refusing silent uniform/partial fallback";
+                err = "MIH1 (RI-653): per-layer mixed-KV requires fully resident base VRAM allocation; refusing silent uniform/partial fallback";
                 close();
                 return false;
             }
         }
     }
 
-    // Fallback: global per-expert Heat-LRU (auto-enabled on partial-VRAM MIH1; zero edits to 24 GiB all-VRAM fast path!)
+    // Fallback: RI-554 global per-expert Heat-LRU (auto-enabled on partial-VRAM MIH1; zero edits to 24 GiB all-VRAM fast path!)
     // OR legacy whole-layer spillover when --haro-mih1-hotpin 0 / HARO_MIH1_HOTPIN=0.
     hotpin_cfg_.apply_env_fallback();
     std::vector<std::vector<int32_t>> hotpin_initial_order;
@@ -1088,7 +1075,7 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
             }
         }
 
-        // 3. Size flat global VRAM expert slab across all L * E experts (+ optional 32-slot DMA scratch ring)
+        // 3. Size flat global VRAM expert slab across all L * E experts (+ optional RI-569 32-slot DMA scratch ring)
         const uint64_t eb = hdr.base_expert_bytes;
         size_t fb_raw = 0u, tb_raw = 0u;
         const bool quote738=hotpin_cfg_.text_floor_bytes!=0;
@@ -1096,8 +1083,8 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
         const uint64_t fb_hp = quote738 ? uint64_t(fb_raw) : static_cast<uint64_t>(mih_device_free_bytes());
         const uint64_t tb_hp = static_cast<uint64_t>(tb_raw > 0u ? tb_raw : fb_hp);
         if (quote738 && (!valid738 || !fb_hp || fb_hp>tb_hp || tb_hp!=hotpin_cfg_.text_total_bytes ||
-                         hdr.kv!=6 || L!=40 || E!=256 || eb!=1228800 || reader_.is_per_layer_kv())) {
-            free_staging(); err="RI738 invalid Pro device snapshot or wire"; close(); return false;
+                         L!=40 || E!=256 || (hotpin_cfg_.balanced778 ? (hdr.kv!=5 || eb!=1032192) : (hdr.kv!=6 || eb!=1228800)) || reader_.is_per_layer_kv())) {
+            free_staging(); err="RI738 invalid tier device snapshot or wire"; close(); return false;
         }
         const uint64_t base_hp_keep_mib = (hotpin_cfg_.keep_free_mib > 0)
                                               ? static_cast<uint64_t>(hotpin_cfg_.keep_free_mib)
@@ -1959,7 +1946,7 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
         }
     }
 
-    // 4. Laptop r98 Sealed Pack: L2 Hardware Pinning + Threshold-Gated Unbound Context.
+    // 4. Laptop r98 Sealed Pack: RI-421 L2 Hardware Pinning + RI-419 Threshold-Gated Unbound Context.
     // Strictly default-OFF: zero CUDA calls and zero policy changes when l2_pin_mib == 0 / threshold == 0.
     l2_pin_cfg_.apply_env_fallback();
     if (l2_pin_cfg_.enabled()) {
@@ -1981,8 +1968,8 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
                      unbound_gate_.stats().mode_name());
     }
 
-    // 4a. Haro v13 / Laptop r100 Sealed Packs: Live HENG v1 & Mimir v3.1 HENG v2 (2+3-gram) Engram+Bloom,
-    // Live CUDA 13.0 GraphCond, Live NVML PowerRouter, and 8-Hop IoProf (ALL strictly default-OFF).
+    // 4a. Haro v13 / Laptop r100 Sealed Packs: Live RI-420/428 HENG v1 & Mimir v3.1 HENG v2 (2+3-gram) Engram+Bloom,
+    //     Live RI-424 CUDA 13.0 GraphCond, Live NVML RI-431 PowerRouter, and 8-Hop RI-432 IoProf (ALL strictly default-OFF).
     engram_bloom_cfg_.apply_env_fallback();
     engram_bloom_.configure(engram_bloom_cfg_);
     if (engram_bloom_cfg_.enabled()) {
@@ -2126,7 +2113,7 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
             }
         }
     }
-    // Laptop r103: fused Residual+RMSNorm toggle (strictly default-OFF).
+    // Laptop r103: RI-442 fused Residual+RMSNorm toggle (strictly default-OFF).
     if (!fused_res_rmsnorm_req_ && umf_v2::env_flag_on("HARO_FUSED_RES_RMSNORM")) {
         fused_res_rmsnorm_req_ = true;
     }
@@ -2175,7 +2162,7 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
             std::fprintf(stderr, "haro bvh-cull: warning: init failed\n");
         }
     }
-    // 4c. 40-Layer Hot-Path Waveguide 4-Hop Async Prefetch (strictly default-OFF).
+    // 4c. Laptop r102 RI-445 40-Layer Hot-Path Waveguide 4-Hop Async Prefetch (strictly default-OFF).
     wg_cfg_.apply_env_fallback();
     if (!wg_cfg_.dump_path.empty()) {
         wg_dump_fp_ = std::fopen(wg_cfg_.dump_path.c_str(), "wb");
@@ -2272,7 +2259,7 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
         layer_disp_[l] = d;
     }
 
-    // 4z. Compute-Near-Data Split-MoE (zero HARO_* env vars; auto-per-tier defaults).
+    // 4z. RI-586/RI-590 Compute-Near-Data Split-MoE (zero HARO_* env vars; auto-per-tier defaults).
     // Complete bypass on all-VRAM tiers (`contiguous_base_vram_ != nullptr`: 0 threads, 0 RAM, 0 graph change).
     if (contiguous_base_vram_ == nullptr && hotpin_global_ && mih1_hotpin_.n_host()>0 && stats_.base_host_layers > 0 && active_tier_ == artifact::kMihTierBase) {
         size_t fb_cnd = 0u, tb_cnd = 0u;
@@ -2448,9 +2435,9 @@ bool MihRuntime::open(const std::string& path, uint32_t requested_tier, int64_t 
         }
 
         if (hotpin_global_) {
-            // Global flat-slab MIH1 Heat-LRU is already initialized from plan (no legacy per-layer tracker).
+            // Global flat-slab RI-554 MIH1 Heat-LRU is already initialized from plan (no legacy per-layer tracker).
         } else if (hotpin_active_) {
-            // Unified r97 Hot-Pin + Shadow-LRU pool: all hotpin_slots_per_layer_ slots across ALL L layers
+            // Unified r97 Hot-Pin + RI-366b Shadow-LRU pool: all hotpin_slots_per_layer_ slots across ALL L layers
             // are managed directly through slot_off_d_ with 0 duplicate VRAM slab and 0 remap kernel overhead!
             heat_cfg_.enabled = true;
             heat_cfg_.n_layers = L;

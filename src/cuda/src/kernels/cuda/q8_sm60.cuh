@@ -105,6 +105,52 @@ __global__ void kernel(const int8_t* __restrict__ qs, const half* __restrict__ d
         }
     }
 }
+// HW_INVARIANT: a registered 4096x2048 projection, 8 output rows per block.
+// All 256 lanes cross each shared-memory barrier, including panel recycle.
+template<int N>
+__global__ void __launch_bounds__(256) kStripe778(
+        const int8_t* __restrict__ qs,const half* __restrict__ d,
+        const Q81Block* __restrict__ x,float* __restrict__ y) {
+    extern __shared__ int4 panel778[];
+    float* sd=reinterpret_cast<float*>(panel778+N*128);
+    const int tid=int(threadIdx.x), lane=tid&31, row=8*int(blockIdx.x)+(tid>>5);
+    const int4* w=reinterpret_cast<const int4*>(qs)+row*256;
+    float acc[N]={};
+#pragma unroll 1
+    for (int h=0;h<2;++h) {
+        if (h) __syncthreads();
+        for (int b=tid;b<N*64;b+=256) {
+            const auto& xb=x[(b>>6)*128+h*64+(b&63)];
+            const int* src=reinterpret_cast<const int*>(xb.qs);
+            int* dst=reinterpret_cast<int*>(panel778)+b*8;
+#pragma unroll
+            for (int i=0;i<8;++i) dst[i]=src[i];
+            sd[b]=__low2float(xb.ds);
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int c=lane;c<128;c+=32) {
+            const int4 wv=__ldg(w+128*h+c);
+            const float dw=__half2float(d[row*128+64*h+(c>>1)]);
+#pragma unroll
+            for (int j=0;j<N;++j) {
+                const int4 xv=panel778[j*128+c];
+                int s=HARO_DP4A(wv.x,xv.x,0);
+                s=HARO_DP4A(wv.y,xv.y,s);
+                s=HARO_DP4A(wv.z,xv.z,s);
+                s=HARO_DP4A(wv.w,xv.w,s);
+                acc[j]+=dw*sd[j*64+(c>>1)]*float(s);
+            }
+        }
+    }
+#pragma unroll
+    for (int j=0;j<N;++j) {
+        float v=acc[j];
+#pragma unroll
+        for (int off=16;off;off>>=1) v+=__shfl_xor_sync(0xffffffffu,v,off,32);
+        if (!lane) y[j*2048+row]=v;
+    }
+}
 
 // One workgroup per SM would leave too few rows in flight on a 48-SM die; four per SM is what Pascal measured best,
 // and six per SM measured best on Volta's 80 SMs (HARO_Q8_SM60_BPS overrides it).

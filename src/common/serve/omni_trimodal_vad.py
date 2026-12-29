@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""omni_trimodal_vad.py - Unified Tri-Modal LOP3.LUT VAD & Text Arbiter.
+"""omni_trimodal_vad.py - RI-359 / RI-458 Unified Tri-Modal LOP3.LUT VAD & Text Arbiter.
 
 Drop-in upgrade module compatible with `haro-v12-4machine-omni-demo-kit-r2-hf3/serve/`.
 Strictly default-OFF (`HARO_TRIMODAL_VAD=0`, `0 B` default-OFF memory).
@@ -127,7 +127,7 @@ def _longest_common_prefix_len(a: str, b: str) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Adaptive Text VAD (+ + )
+# Adaptive Text VAD (RI-248 + RI-256 + RI-322)
 # ---------------------------------------------------------------------------
 @dataclass
 class TextVadState:

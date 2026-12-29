@@ -473,7 +473,7 @@ kernel void kernel_mul_mm_id_mih1_grouped_f32(
 //    - nr1 >= 5 MMA path (2x 32-row halves, all 4 SIMDs active)
 //    - Optional fused RES2-LM additive residual when FC_mih1_has_res2 && rslot >= 0
 // =============================================================================
-// One workgroup owns one expert tile. Keep the original storage
+// RI739. One workgroup owns one expert tile. Keep the original storage
 // precision, scale clamp, group order, dot order and simd_sum tree.
 template <typename S, int Rows>
 inline void ri739_verify_tile(

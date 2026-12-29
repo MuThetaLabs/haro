@@ -1,7 +1,10 @@
+#include "haro/core/ri812_policy.hpp"
 #include "haro/core/tree_layout.hpp"
 #include "haro/core/v095_policy.hpp"
 #include "haro/core/continuation_contract.hpp"
 #include <atomic>
+#include <utility>
+#include <array>
 #include "haro/kernels/haro_splat_kv.hpp"
 
 #include <cuda.h>   // VM r59: driver VMM types for haro_cow
@@ -21,7 +24,15 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_set>   // VM r59 (haro_cow)
+#include <chrono>
+#include <memory>
+#include <map>
+#include <limits>
 
+#if defined(__linux__)
+#include <fstream>
+#include <sys/resource.h>
+#endif
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -40,8 +51,8 @@
 #undef far
 #endif
 #endif
-#include "haro_coda.cuh"   // CoDA + L2::evict_first
-#include "haro_lop3_kv_scorer.cuh"   // VM r108..r111 fused LOP3 KV page scorer
+#include "haro_coda.cuh"   // VM r106/r109 RI-358b CoDA + RI-380B L2::evict_first
+#include "haro_lop3_kv_scorer.cuh"   // VM r108..r111 RI-373 fused LOP3 KV page scorer
 
 #include <type_traits>
 namespace haro::kernels {
@@ -1012,7 +1023,7 @@ __global__ void splat_attn_decode_merge_kernel(
 
 /// Grid: (T, n_kv), Block: (256 = 8 warps = 8 GQA heads)
 /// Each warp computes ONE GQA head for query `t` at position `p0 + t` with ZERO __syncthreads() in the attention loop!
-// One observation per launch on the selected device, read at DONE.
+// RI-692. One observation per launch on the selected device, read at DONE.
 __device__ unsigned ri692_pf_scans, ri692_pf_used, ri692_pf_older, ri692_pf_fault;
 template<bool AllK>
 __global__ void splat_attn_prefill_kernel(
@@ -1787,7 +1798,7 @@ __global__ void splat_sparse_attend_kernel(
         accum_logit_v(lg, v8);
     }
 
-    // C2. Exact FP16 hot_sink + hot_ring (split across 8 warps, respecting DFlash2 tree_meta!)
+    // C2. Exact FP16 hot_sink + hot_ring (split across 8 warps, respecting Vortex-D tree_meta!)
     const int32_t pos = step_dev[row * step_stride + kStepPos];
     const int32_t cold_end = d_counts[2];
     const auto span = haro::tree::SplatTile(tree_meta).span(row,pos);
@@ -1876,6 +1887,8 @@ struct CascSrc {
 
 struct PrGlobalStage {
     void* base = nullptr;
+    uint64_t epoch746=0;
+    uint8_t* retries746=nullptr;
     size_t bytes = 0;
     int max_hkv = 0;
     float* cand_val = nullptr;      // [kSplatPrMaxBatch, max_hkv, 8, kSplatDecodeSplits * kSplatPrPerHeadTopK]
@@ -1894,7 +1907,7 @@ struct PrGlobalStage {
     CascSrc* src_ptrs = nullptr;    // VM r75/r106: zero-copy VRAM + CoDA + zero-dup-fill page pointers
     int32_t* sel_shadow = nullptr;  // HARO_SPLAT_SELECT_SHADOW=1 - the old select kernel's output, same layout as sel_ids
     float* att_shadow = nullptr;    // HARO_SPLAT_ATTEND_SHADOW=1 - the old attend kernel's partials, same layout as att_scratch
-    int32_t* core_ids = nullptr;    // (--splat-copy-draft 1, else nullptr / 0 B): [kSplatPrMaxBatch, max_hkv, 36] pre-halo IDs
+    int32_t* core_ids = nullptr;    // RI-560 (--splat-copy-draft 1, else nullptr / 0 B): [kSplatPrMaxBatch, max_hkv, 36] pre-halo IDs
 };
 
 static constexpr int kSplatPrAttSplits = 8;
@@ -1924,6 +1937,26 @@ static bool haro_splat_attend_v3_on() {
 // chains: latency-bound.  More splits shorten the chains and fill the SMs; the merge then adds more partials, so the
 // outputs differ in rounding from the 8-split kernel (not bit-exact: before any keep).
 static constexpr int kSplatPrAttSplitsMax = 32;
+static int haro_splat_attend_splits();
+static int splits812() {
+    const int n=haro::w9::policy().ns;
+    return n ? n : haro_splat_attend_splits();
+}
+static size_t primary812(int hkv) {
+    // HW_INVARIANT: 16 rows, eight Q warps/KV head, 256 outputs plus m and l.
+    const size_t units=size_t(kSplatPrMaxBatch)*8*258;
+    const size_t h=size_t(std::max(2,hkv));
+    const size_t count=size_t(std::max(kSplatPrAttSplitsMax,haro::w9::policy().ns));
+    if (h>SIZE_MAX/units || count>(SIZE_MAX-255)/(units*h)/sizeof(float))
+        throw std::overflow_error("W9 primary scratch");
+    return units*h*count;
+}
+static thread_local int selected812=0;
+struct SplitScope812 {
+    int prior;
+    explicit SplitScope812(int ns):prior(selected812) {selected812=ns;}
+    ~SplitScope812(){ selected812=prior; }
+};
 static int haro_splat_attend_inflight() {   // (A14a'): HARO_SPLAT_ATTEND_INFLIGHT = 8 16; bit-exact either way
     static const int g = [] {
         const char* v = std::getenv("HARO_SPLAT_ATTEND_INFLIGHT");
@@ -1943,10 +1976,27 @@ static int haro_splat_attend_splits() {
 }
 
 static PrGlobalStage g_pr_stage;
+// HW_INVARIANT: the unused second attention image has 16 x 16 heads, 32 splits.
+static constexpr size_t kShadow785=16u*16u*32u*258u*sizeof(float);
+static_assert(kShadow785==8454144);
+static uint64_t epoch746=0; // serialized stage setup, never changed at replay
 
 static void ensure_pr_stage_into(PrGlobalStage& g_pr_stage, int n_head_kv) {
+    if (haro::w9::policy().ns) {
+        if (n_head_kv!=2 || splits812()>haro::w9::policy().max_x ||
+            (g_pr_stage.base && g_pr_stage.max_hkv<n_head_kv))
+            throw std::invalid_argument("W9 stage geometry or attempted resize");
+        if (!g_pr_stage.base) {
+            size_t f812=0,t812=0;
+            if (cudaMemGetInfo(&f812,&t812)!=cudaSuccess ||
+                f812<=haro::w9::plus(primary812(n_head_kv)*sizeof(float),haro::w9::quote.floor))
+                throw std::runtime_error("W9 stage headroom");
+        }
+    }
     if (g_pr_stage.base != nullptr && g_pr_stage.max_hkv >= n_head_kv) return;
     if (g_pr_stage.base != nullptr) {
+        if (keyed770())
+            throw std::runtime_error("RI746 drain and rebuild verification graphs before resizing stage");
         cudaFree(g_pr_stage.base);
         g_pr_stage = PrGlobalStage{};
     }
@@ -1957,17 +2007,36 @@ static void ensure_pr_stage_into(PrGlobalStage& g_pr_stage, int n_head_kv) {
     const size_t tcand_n = (size_t) kSplatPrMaxBatch * (size_t) hkv * 8ull * (size_t) kSplatTreeL1Splits * (size_t) kSplatTreeL1PerHeadTopK;
     const size_t tsel_n = (size_t) kSplatPrMaxBatch * (size_t) hkv * (size_t) (kSplatTreeMaxSelSuper + 1);
     const size_t att_sc_n = (size_t) kSplatPrMaxBatch * (size_t) hkv * 8ull * (size_t) kSplatPrAttSplitsMax * 258ull;   // up to 32 splits
+    const size_t primary_n812=primary812(hkv);
     const size_t dup_n = (size_t) kSplatPrMaxBatch * (size_t) hkv * (size_t) kSplatPrMaxSelPages;
     const size_t core_n = haro_splat_ri560_copy_draft_enabled()
         ? (size_t) kSplatPrMaxBatch * (size_t) hkv * 36ull : 0ull;
-    const size_t tot = align256(cand_n * sizeof(float)) +
+    const size_t diag746=policy746().profile ? align256(att_sc_n/258) : 0;
+    const size_t tot = diag746 + align256(cand_n * sizeof(float)) +
                        align256(cand_n * sizeof(int32_t)) +
                        align256(sel_n * sizeof(int32_t)) +
                        align256(kv_plane_b) * 2ull +
                        align256(tcand_n * sizeof(float)) +
                        align256(tcand_n * sizeof(int32_t)) +
                        align256(tsel_n * sizeof(int32_t)) +
-                       align256(att_sc_n * sizeof(float)) +
+                       ([&]() -> size_t {
+            const size_t extent812=align256(primary_n812*sizeof(float));
+            if (!haro::w9::policy().ns) return extent812;
+            // Full, independent check before each allocation (including auxiliary lanes).
+            const size_t fixed812=diag746+align256(cand_n*sizeof(float))+align256(cand_n*sizeof(int32_t))+
+                2*align256(sel_n*sizeof(int32_t))+2*align256(kv_plane_b)+align256(tcand_n*sizeof(float))+
+                align256(tcand_n*sizeof(int32_t))+align256(tsel_n*sizeof(int32_t))+align256(dup_n*sizeof(int32_t))+
+                align256(att_sc_n*sizeof(float))+align256(dup_n*sizeof(CascSrc))+
+                (core_n?align256(core_n*sizeof(int32_t)):0ull)+256ull;
+            const auto& q812=haro::w9::quote;
+            const auto protect812=haro::w9::plus(q812.reserve()-q812.split,
+                haro::w9::policy().slots && !q812.done ? haro::w9::cost(haro::w9::policy().slots)+64 : 0);
+            size_t f812=0,t812=0;
+            if (cudaMemGetInfo(&f812,&t812)!=cudaSuccess ||
+                f812<=haro::w9::plus(protect812,haro::w9::plus(fixed812,extent812)))
+                throw std::runtime_error("W9 split allocation exceeds free space");
+            return extent812;
+        }()) +
                        align256(dup_n * sizeof(int32_t)) +
                        align256(sel_n * sizeof(int32_t)) +   // sel_shadow
                        align256(att_sc_n * sizeof(float)) +
@@ -1994,12 +2063,15 @@ static void ensure_pr_stage_into(PrGlobalStage& g_pr_stage, int n_head_kv) {
     g_pr_stage.tree_cand_val = static_cast<float*>(take(tcand_n * sizeof(float)));
     g_pr_stage.tree_cand_id = static_cast<int32_t*>(take(tcand_n * sizeof(int32_t)));
     g_pr_stage.tree_sel_ids = static_cast<int32_t*>(take(tsel_n * sizeof(int32_t)));
-    g_pr_stage.att_scratch = static_cast<float*>(take(att_sc_n * sizeof(float)));
+    g_pr_stage.att_scratch = static_cast<float*>(take(primary_n812 * sizeof(float)));
+    if (haro::w9::policy().ns) haro::w9::quote.split=0; // paid on this allocation
     g_pr_stage.dup_src = static_cast<int32_t*>(take(dup_n * sizeof(int32_t)));
     g_pr_stage.sel_shadow = static_cast<int32_t*>(take(sel_n * sizeof(int32_t)));
     g_pr_stage.att_shadow = static_cast<float*>(take(att_sc_n * sizeof(float)));
     g_pr_stage.src_ptrs = static_cast<CascSrc*>(take(dup_n * sizeof(CascSrc)));
     g_pr_stage.core_ids = core_n ? static_cast<int32_t*>(take(core_n * sizeof(int32_t))) : nullptr;
+    if (diag746) g_pr_stage.retries746=static_cast<uint8_t*>(take(diag746));
+    g_pr_stage.epoch746=++epoch746;
 }
 static void ensure_pr_global_stage(int n_head_kv) { ensure_pr_stage_into(g_pr_stage, n_head_kv); }
 
@@ -2397,7 +2469,7 @@ __global__ void splat_pr_compress_pages_kernel(
         warp_pack_q4_0(k_hi, pr_max_k + idx_off);
     }
     if constexpr (UseV2) {
-        // v2_i4: 2-iter power iteration principal axis u + clamped {r_para, r_perp} <= 6.0f.
+        // RI-582 v2_i4: 2-iter power iteration principal axis u + clamped {r_para, r_perp} <= 6.0f.
         // Reuses s_knov_sq[256] and s_knov[64]; adds only s_u[256] (1 KiB smem), 0 spills.
         __shared__ float s_u[256];
         __shared__ int s_best_j;
@@ -3573,7 +3645,7 @@ __global__ void splat_pr_select_pages_kernel(
                     }
                 }
                 if (bh < 0) break;
-                // opt-in (default 0.0f = exact unmodified path): early-stop at k in {16,32,48}
+                // RI-612 opt-in (default 0.0f = exact unmodified path): early-stop at k in {16,32,48}
                 if (certified_tail_eps > 0.0f && ri612_has_s0 && (n_core == 16 || n_core == 32 || n_core == 48)) {
                     const int n_rem = (n_pages > n_core) ? (n_pages - n_core) : 0;
                     const float tail_ub = (n_rem > 0) ? (expf(bv - ri612_s0) * (float) n_rem) : 0.0f;
@@ -3644,7 +3716,9 @@ __device__ __forceinline__ uint32_t splat_sel_desc_bits(float f) {
 
 static constexpr int kSplatSelV2MaxBitmapBytes = 40960;   // pages below 327,680 (21M tokens); above: the old kernel
 
-__global__ void __launch_bounds__(256) splat_pr_select_pages_v2_kernel(
+struct Bitmap812 { int words,active; };
+template<bool Lazy778, bool Late782=false, bool Mask812=false>
+__global__ void __launch_bounds__(256, Lazy778 ? 1 : 2) splat_pr_select_pages_v2_kernel(
     const float* __restrict__ cand_val,
     const int32_t* __restrict__ cand_id,
     const int32_t* __restrict__ d_counts,
@@ -3653,16 +3727,19 @@ __global__ void __launch_bounds__(256) splat_pr_select_pages_v2_kernel(
     const float* __restrict__ pr_surp_stats,
     int n_rows, int n_kv, int topk_pages, bool halo,
     int gdn_spill_pages, float gdn_spill_z, bool pr_fair_head,
-    int bitmap_words,
+    typename std::conditional<Mask812,Bitmap812,int>::type bitmap812,
     int32_t* __restrict__ sel_ids,
     int32_t* __restrict__ core_ids = nullptr,
     int32_t core_owner = 0,
     uint64_t core_gen = 0ull,
-    float certified_tail_eps = 0.0f)
+    float certified_tail_eps = 0.0f, int anchors782=0, int extra782=0, unsigned long long* counters800=nullptr)
 {
     extern __shared__ uint32_t s_bits[];
     const int row = (int) blockIdx.x;
     const int tid = (int) threadIdx.x;
+    int bitmap_words;
+    if constexpr (Mask812) bitmap_words=bitmap812.words;
+    else bitmap_words=bitmap812;
     if (row >= n_rows) return;
 
     const int n_pages = d_counts[0];
@@ -3683,13 +3760,22 @@ __global__ void __launch_bounds__(256) splat_pr_select_pages_v2_kernel(
 
     __shared__ int32_t s_head_top[16][kPerHeadMax];
     __shared__ float s_head_val[16][kPerHeadMax];
-    __shared__ unsigned long long s_key[512];
+    union Phase782 {
+        unsigned long long keys[512];
+        struct { int32_t saved[128], votes[128]; } repair;
+    };
+    static_assert(sizeof(Phase782)==4096 && kSplatPrMaxSelPages==128);
+    __shared__ Phase782 scratch782;
     __shared__ int32_t s_core[kSplatPrMaxSelPages];
     __shared__ int32_t s_sel[kSplatPrMaxSelPages];
     __shared__ int s_nsel;
 
     // 32-lane warp-parallel Top-12/16 selection in registers
     const int n_kv_c = min(2, n_kv);
+    // A short pass may publish only a full core. On a miss replay the
+    // immutable candidate rows from rank zero with the original tie order.
+    for (int pass=Lazy778?0:1;pass<2;++pass) {
+    const bool initial=pass==0;
     for (int h_kv = 0; h_kv < n_kv_c; ++h_kv) {
         const int rh = row * n_kv + h_kv;
         const size_t h_base = ((size_t) rh * 8ull + (size_t) warp) * (size_t) kHeadCand;
@@ -3698,11 +3784,17 @@ __global__ void __launch_bounds__(256) splat_pr_select_pages_v2_kernel(
         #pragma unroll
         for (int j = 0; j < 12; ++j) {
             const int idx = lane + j * 32;
+            if constexpr (Mask812) {
+                const bool live812=idx<4*bitmap812.active;
+                lv[j]=live812?cand_val[h_base+idx]:-1e30f;
+                lid[j]=live812?cand_id[h_base+idx]:-1;
+            } else {
             lv[j] = cand_val[h_base + idx];
             lid[j] = cand_id[h_base + idx];
+            }
         }
         const int gh = h_kv * 8 + warp;
-        for (int k = 0; k < per_head; ++k) {
+        for (int k = 0; k < (initial?3:per_head); ++k) {
             float bv = -1e30f;
             int bi = -1;
             #pragma unroll
@@ -3719,9 +3811,15 @@ __global__ void __launch_bounds__(256) splat_pr_select_pages_v2_kernel(
                     best_lane = ol;
                 }
             }
-            int win_id = (lane == best_lane && bi >= 0) ? lid[bi] : -1;
+            int win_id=-1;
+            {
+                #pragma unroll
+                for (int j=0;j<12;++j) if (lane==best_lane && bi==j) {
+                    win_id=lid[j];
+                    lid[j]=-1;
+                }
+            }
             float win_v = (lane == best_lane && bi >= 0) ? bv : -1e30f;
-            if (lane == best_lane && bi >= 0) lid[bi] = -1;
             win_id = __shfl_sync(0xffffffffu, win_id, best_lane);
             win_v = __shfl_sync(0xffffffffu, win_v, best_lane);
             if (lane == 0) {
@@ -3741,6 +3839,7 @@ __global__ void __launch_bounds__(256) splat_pr_select_pages_v2_kernel(
     const int per_span = per_head - k_lo;
     const int n_cand = total_h * per_span;   // <= 16 x 32
     const int n_sort = n_cand <= 256 ? 256 : 512;
+    if (!initial) {
     for (int i = tid; i < n_sort; i += (int) blockDim.x) {
         unsigned long long key = ~0ull;
         if (i < n_cand) {
@@ -3753,7 +3852,7 @@ __global__ void __launch_bounds__(256) splat_pr_select_pages_v2_kernel(
                       (unsigned long long) (uint32_t) (gh * kPerHeadMax + k);
             }
         }
-        s_key[i] = key;
+        scratch782.keys[i] = key;
     }
     __syncthreads();
     for (int ks = 2; ks <= n_sort; ks <<= 1) {   // bitonic sort, ascending
@@ -3761,18 +3860,19 @@ __global__ void __launch_bounds__(256) splat_pr_select_pages_v2_kernel(
             for (int q = tid; q < (n_sort >> 1); q += (int) blockDim.x) {
                 const int i = 2 * q - (q & (j - 1));
                 const int p = i + j;
-                const unsigned long long a = s_key[i], b = s_key[p];
+                const unsigned long long a = scratch782.keys[i], b = scratch782.keys[p];
                 if ((a > b) == ((i & ks) == 0)) {
-                    s_key[i] = b;
-                    s_key[p] = a;
+                    scratch782.keys[i] = b;
+                    scratch782.keys[p] = a;
                 }
             }
             __syncthreads();
         }
     }
 
+    }
     if (tid == 0) {
-        const int max_final = min(kSplatPrMaxSelPages, halo ? max(32, topk_pages * 2) : topk_pages);
+        int max_final = min(kSplatPrMaxSelPages, halo ? max(32, topk_pages * 2) : topk_pages);
         const int core_cap = min(min(topk_pages, max_final), n_pages);
         const int bm_pages = bitmap_words << 5;
         int n_core = 0;
@@ -3791,8 +3891,10 @@ __global__ void __launch_bounds__(256) splat_pr_select_pages_v2_kernel(
             s_sel[n_sel++] = pg;
             return true;
         };
-        int32_t valid_spill[kSplatGdnSpillCap];
-        float valid_spill_z[kSplatGdnSpillCap];
+        // Unique fair spills are precisely the prefix of s_core.
+        // Prepend unique, range-checked spills in place, before any other core.
+        int32_t* valid_spill=s_core;
+        unsigned strong_spill782=0u;
         int n_valid_spill = 0;
         if (pr_spill_pages != nullptr && pr_spill_vals != nullptr && pr_surp_stats != nullptr && gdn_spill_pages > 0) {
             const float cnt_s = fmaxf(1.0f, pr_surp_stats[2]);
@@ -3806,7 +3908,7 @@ __global__ void __launch_bounds__(256) splat_pr_select_pages_v2_kernel(
                 const float z_s = (pr_spill_vals[idx] - mu_s) / (sd_s + 1e-4f);
                 if (z_s >= gdn_spill_z) {
                     valid_spill[n_valid_spill] = pg;
-                    valid_spill_z[n_valid_spill] = z_s;
+                    if (n_valid_spill<4 && z_s>=4.0f) strong_spill782|=1u<<n_valid_spill;
                     ++n_valid_spill;
                 }
             };
@@ -3833,7 +3935,7 @@ __global__ void __launch_bounds__(256) splat_pr_select_pages_v2_kernel(
             for (int k = 0; k < 3 && n_core < core_cap; ++k) {
                 for (int gh = 0; gh < total_h && n_core < core_cap; ++gh) {
                     const int32_t pg = s_head_top[gh][k];
-                    s_head_top[gh][k] = -1;
+                    if constexpr (!Late782) s_head_top[gh][k] = -1;
                     if (pg >= 0 && add_sel(pg)) {
                         s_core[n_core++] = pg;
                     }
@@ -3843,14 +3945,14 @@ __global__ void __launch_bounds__(256) splat_pr_select_pages_v2_kernel(
         // global / Phase B margin greedy: the sorted pool, in order
         float ri612_s0 = 0.0f, ri612_mass = 0.0f;
         bool ri612_has_s0 = false;
-        for (int i = 0; i < n_cand && n_core < core_cap; ++i) {
-            const unsigned long long key = s_key[i];
+        for (int i = 0; !initial && i < n_cand && n_core < core_cap; ++i) {
+            const unsigned long long key = scratch782.keys[i];
             if (key == ~0ull) break;
             const int idx = (int) (uint32_t) (key & 0xffffffffull);
             const int gh = idx / kPerHeadMax;
             const int k = idx - gh * kPerHeadMax;
             const float bv = s_head_val[gh][k];
-            // opt-in (default 0.0f = exact unmodified path): early-stop at k in {16,32,48}
+            // RI-612 opt-in (default 0.0f = exact unmodified path): early-stop at k in {16,32,48}
             if (certified_tail_eps > 0.0f && ri612_has_s0 && (n_core == 16 || n_core == 32 || n_core == 48)) {
                 const int n_rem = (n_pages > n_core) ? (n_pages - n_core) : 0;
                 const float tail_ub = (n_rem > 0) ? (expf(bv - ri612_s0) * (float) n_rem) : 0.0f;
@@ -3863,6 +3965,8 @@ __global__ void __launch_bounds__(256) splat_pr_select_pages_v2_kernel(
                 s_core[n_core++] = pg;
             }
         }
+        if (initial && n_core<core_cap) s_nsel=-1;
+        else {
         if (core_ids != nullptr && row == 0) {
             const int nc = (n_core < 32) ? n_core : 32;
             core_ids[0] = nc;
@@ -3876,7 +3980,7 @@ __global__ void __launch_bounds__(256) splat_pr_select_pages_v2_kernel(
             for (int k = 0; k < n_valid_spill && n_sel < max_final; ++k) {
                 add_sel(valid_spill[k] - 1);
                 add_sel(valid_spill[k] + 1);
-                if (!pr_fair_head && k < 4 && valid_spill_z[k] >= 4.0f) {
+                if (!pr_fair_head && k<4 && (strong_spill782 & (1u<<k))) {
                     add_sel(valid_spill[k] - 2);
                     add_sel(valid_spill[k] + 2);
                 }
@@ -3886,9 +3990,63 @@ __global__ void __launch_bounds__(256) splat_pr_select_pages_v2_kernel(
                 add_sel(s_core[k] + 1);
             }
         }
+        if constexpr (Late782) {
+            // Only the fair V2 path instantiates this. Margin readers have
+            // finished. The caller proves all valid pages fit the bitmap.
+            if (halo && pr_fair_head && topk_pages>=16 && n_pages<=bm_pages) {
+                const int old=n_sel;
+                auto present=[&](int p) {
+                    return p<0 || p>=n_pages || (s_bits[p>>5]&(1u<<(p&31)))!=0;
+                };
+                for (int i=0;i<old;++i) scratch782.repair.saved[i]=s_sel[i];
+                for (int i=0;i<n_core;++i) {
+                    const int p=s_core[i];
+                    int votes=-1;
+                    if (!present(p-1) || !present(p+1)) {
+                        votes=0;
+                        for (int h=0;h<total_h;++h) votes+=int(s_head_top[h][0]==p);
+                    }
+                    scratch782.repair.votes[i]=votes;
+                }
+                // Replacement starts with every original core. Additive
+                // mode keeps the complete stock list and has two slots total.
+                if (extra782==0) {
+                    for (int i=n_core;i<old;++i) {
+                        const int p=s_sel[i];
+                        s_bits[p>>5]&=~(1u<<(p&31));
+                    }
+                    n_sel=n_core;
+                }
+                max_final=old+min(kSplatPrMaxSelPages-old,min(extra782,2*min(anchors782,n_core)));
+                for (int t=0;t<min(anchors782,n_core);++t) {
+                    int best=-1, high=-1;
+                    for (int i=0;i<n_core;++i) {
+                        const int votes=scratch782.repair.votes[i];
+                        if (votes>high) { high=votes; best=i; }
+                    }
+                    if (best<0) break;
+                    scratch782.repair.votes[best]=-1;
+                    const int p=s_core[best];
+                    const bool left=!present(p-1), right=!present(p+1);
+                    if (int(left)+int(right)>max_final-n_sel) continue;
+                    if (left) add_sel(p-1);
+                    if (right) add_sel(p+1);
+                }
+                if (!extra782) {
+                    for (int i=n_core;i<old && n_sel<old;++i) add_sel(scratch782.repair.saved[i]);
+                }
+            }
+        }
         s_nsel = n_sel;
+        }
     }
     __syncthreads();
+        if constexpr (Lazy778) {
+            if(initial && tid==0 && counters800) atomicAdd(counters800+(s_nsel>=0?1:2),1ull);
+        }
+    if (!initial || s_nsel>=0) break;
+    __syncthreads();
+    }
     // ascending: each page's rank among the selected pages (all distinct)
     const int n_sel = s_nsel;
     for (int i = tid; i < n_sel; i += (int) blockDim.x) {
@@ -3938,7 +4096,7 @@ __global__ void splat_pr_select_compare_kernel(const int32_t* __restrict__ a, co
     }
 }
 
-// -L2: opt-in streaming L2::evict_first load helper for cold Host-RAM Splat-KV gather loops.
+// RI-419-L2: opt-in streaming L2::evict_first load helper for cold Host-RAM Splat-KV gather loops.
 // Reuses haro_coda::make_evict_first_policy() (PTX 7.4+ createpolicy.fractional.L2::evict_first.b64).
 static std::atomic<bool> g_ri419_splat_evict_first{false};
 
@@ -4104,7 +4262,7 @@ __global__ void splat_pr_gather_dup_fill_kernel(
 }
 
 // ============================================================================
-// Cross-hot_cap Remap Copy + Double-Buffered Splat Shadow Frame
+// RI-351a Cross-hot_cap Remap Copy + RI-352 Double-Buffered Splat Shadow Frame
 // ============================================================================
 inline constexpr int kSplatShadowCap = 64;
 
@@ -4562,7 +4720,7 @@ __global__ void splat_pr_attend_exact_kernel(
         accum_kv(k8, v8, true);
     }
 
-    // 2. Exact FP16 hot_sink + hot_ring (respecting DFlash2 tree_meta!)
+    // 2. Exact FP16 hot_sink + hot_ring (respecting Vortex-D tree_meta!)
     const int32_t pos = step_dev[row * step_stride + kStepPos];
     const int32_t cold_end = d_counts[2];
     const auto span = tile.span(row, pos);
@@ -4718,7 +4876,7 @@ __global__ void splat_pr_attend_split_kernel(
         accum_kv(k8, v8, true);
     }
 
-    // 2. Exact FP16 hot_sink + hot_ring (split across kSplatPrAttSplits splits, respecting DFlash2 tree_meta!)
+    // 2. Exact FP16 hot_sink + hot_ring (split across kSplatPrAttSplits splits, respecting Vortex-D tree_meta!)
     const int32_t pos = step_dev[row * step_stride + kStepPos];
     const int32_t cold_end = d_counts[2];
     const auto span = tile.span(row, pos);
@@ -4829,7 +4987,7 @@ __device__ __forceinline__ void splat_f16_unpack(const SplatF16Lane& r, float ou
     out[6] = __low2float(h3);  out[7] = __high2float(h3);
 }
 
-// key >= sink. For the signed fast path prove start+delta fits.
+// RI718. key >= sink. For the signed fast path prove start+delta fits.
 // Use the absolute key on longer displacements or near INT32_MAX.
 __device__ __forceinline__ int ri718_slot(int first,int delta,int sink,int cap,int start) {
     if (cap<=0 || sink<0 || first<sink || delta<0) { asm volatile("trap;"); return 0; }
@@ -5370,7 +5528,7 @@ __global__ void splat_pr_attend_compare_kernel(const float* __restrict__ a, cons
     if (blockIdx.x == 0 && threadIdx.x == 0) atomicAdd(&g_att_shadow_words, (unsigned long long) n);
 }
 
-// (R77 ): Opt-in branch-free deferred-check ScaleShift (HARO_SCALESHIFT_Q4=1, default OFF).
+// (R77 RI-335): Opt-in branch-free deferred-check ScaleShift (HARO_SCALESHIFT_Q4=1, default OFF).
 // Removes inner-loop fmaxf + 2nd MUFU.EX2 + 21 FMULs/token on Q4_0 / Q3_0 routed cold pages using
 // sticky NaN-safe oor |= !(score_log2 >= -24 && score_log2 <= 48) checked ONCE after the routed loop,
 // with exact in-warp online softmax replay on any OOR needle or sum-bound fail!
@@ -5405,6 +5563,278 @@ __device__ __forceinline__ float splat_ss_ex2(float a) {
     return b;
 }
 
+__global__ void __launch_bounds__(256,2) split812(int NS,
+    const float* __restrict__ q_f32,
+    const uint16_t* __restrict__ hot_sink_k, const uint16_t* __restrict__ hot_sink_v,
+    const uint16_t* __restrict__ hot_ring_k, const uint16_t* __restrict__ hot_ring_v,
+    const uint8_t* __restrict__ stage_k, const uint8_t* __restrict__ stage_v,
+    const int32_t* __restrict__ sel_ids,
+    const int32_t* __restrict__ d_counts,
+    const int32_t* __restrict__ step_dev, int step_stride,
+    haro::tree::SplatTile tile,
+    int n_rows, int n_head, int n_kv,
+    int sink_len, int hot_cap, bool use_q3, bool cold_nope,
+    float* __restrict__ att_scratch)
+{
+    constexpr int G = 4, GHT=4;
+    constexpr bool ColdPairs=false;
+    constexpr float kLog2E = 1.4426950408889634f;
+    constexpr float kOriginLog2 = 16.0f;
+    constexpr float kOriginNat = 16.0f * 0.6931471805599453f;
+
+    const int split = (int) blockIdx.x;
+    const int rh = (int) blockIdx.y;
+    const int row = rh / n_kv;
+    const int h_kv = rh - row * n_kv;
+    const int warp = (int) threadIdx.x >> 5;
+    const int lane = (int) threadIdx.x & 31;
+    const int gqa = n_head / n_kv;
+    if (row >= n_rows || h_kv >= n_kv || warp >= gqa) return;
+
+    const int qh = h_kv * gqa + warp;
+    const int blk = lane >> 2;
+    const int sub = lane & 3;
+    const int d0 = (blk << 5) + (sub << 2);
+    const int d1 = d0 + 16;
+    const float inv_sqrt_d = 1.0f / 16.0f;
+    const float cold_inv_sqrt = cold_nope ? (inv_sqrt_d * 1.41421356f) : inv_sqrt_d;
+    const float cold_inv_log2 = cold_inv_sqrt * kLog2E;
+    const float cold_q_mask = (cold_nope && blk < 4) ? 0.0f : 1.0f;
+
+    const float* q_ptr = q_f32 + ((size_t) row * (size_t) n_head + (size_t) qh) * 256ull;
+    float q_reg[8], acc[8];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        q_reg[i] = q_ptr[d0 + i];
+        q_reg[i + 4] = q_ptr[d1 + i];
+        acc[i] = 0.0f;
+        acc[i + 4] = 0.0f;
+    }
+    float m_state = -1e30f;
+    float l_state = 0.0f;
+
+    auto dot_part = [&](const float k8[8], bool is_cold) -> float {
+        float dot = 0.0f;
+        const float qm = is_cold ? cold_q_mask : 1.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) dot = fmaf(q_reg[i] * qm, k8[i], dot);
+        return dot;
+    };
+    auto update = [&](float dot, const float v8[8], bool is_cold) {
+        const float lg = dot * (is_cold ? cold_inv_sqrt : inv_sqrt_d);
+        const float m_new = fmaxf(m_state, lg);
+        const float alpha = __expf(m_state - m_new);
+        const float beta = __expf(lg - m_new);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[i] = fmaf(acc[i], alpha, beta * v8[i]);
+        l_state = fmaf(l_state, alpha, beta);
+        m_state = m_new;
+    };
+    auto accum_kv = [&](const float k8[8], const float v8[8], bool is_cold) {
+        float dot = dot_part(k8, is_cold);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        update(dot, v8, is_cold);
+    };
+
+    // 1. Routed exact Q4_0 / Q3_0 pages staged in VRAM: Branch-Free Deferred-Check RI-335 ScaleShift
+    const int n_sel = sel_ids[(size_t) rh * (size_t) (kSplatPrMaxSelPages + 1)];
+    const int n_routed_tok = n_sel * 64;
+    const int64_t r_per=(int64_t(n_routed_tok)+NS-1)/NS;
+    const int r_lo=int(min(int64_t(n_routed_tok),int64_t(split)*r_per));
+    const int r_hi=int(min(int64_t(n_routed_tok),(int64_t(split)+1)*r_per));
+    const size_t page_b = use_q3 ? 7168ull : 9216ull;
+    const size_t vec_b = use_q3 ? 112ull : 144ull;
+    const uint8_t* sk_base = stage_k + (size_t) rh * (size_t) kSplatPrMaxSelPages * page_b;
+    const uint8_t* sv_base = stage_v + (size_t) rh * (size_t) kSplatPrMaxSelPages * page_b;
+
+    if (r_lo < r_hi) {
+        unsigned oor = 0u;
+        int t = r_lo;
+        if (!use_q3) {
+            for (; t + G <= r_hi; t += G) {
+                SplatQ4Lane rk[G], rv[G];
+                #pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    rk[g] = splat_q4_fetch(sk_base + (size_t) (t + g) * vec_b, blk, sub);
+                    rv[g] = splat_q4_fetch(sv_base + (size_t) (t + g) * vec_b, blk, sub);
+                }
+                float dt[G];
+                #pragma unroll
+                for (int g = 0; g < G; ++g) dt[g] = splat_q4_dot_raw_ss(rk[g], q_reg, cold_q_mask);
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    #pragma unroll
+                    for (int g = 0; g < G; ++g) dt[g] += __shfl_xor_sync(0xffffffffu, dt[g], off);
+                }
+                #pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    const float s_log2 = dt[g] * cold_inv_log2;
+                    oor |= (unsigned) (!(s_log2 >= -24.0f && s_log2 <= 48.0f));
+                    const float w = splat_ss_ex2(s_log2 - kOriginLog2);
+                    const float sw = w * __half2float(__ushort_as_half(rv[g].d_bits));
+                    const uint32_t vp = rv[g].packed;
+                    acc[0] = fmaf(sw, (float) ((int) (vp & 0x0Fu) - 8), acc[0]);
+                    acc[1] = fmaf(sw, (float) ((int) ((vp >> 8) & 0x0Fu) - 8), acc[1]);
+                    acc[2] = fmaf(sw, (float) ((int) ((vp >> 16) & 0x0Fu) - 8), acc[2]);
+                    acc[3] = fmaf(sw, (float) ((int) ((vp >> 24) & 0x0Fu) - 8), acc[3]);
+                    acc[4] = fmaf(sw, (float) ((int) ((vp >> 4) & 0x0Fu) - 8), acc[4]);
+                    acc[5] = fmaf(sw, (float) ((int) ((vp >> 12) & 0x0Fu) - 8), acc[5]);
+                    acc[6] = fmaf(sw, (float) ((int) ((vp >> 20) & 0x0Fu) - 8), acc[6]);
+                    acc[7] = fmaf(sw, (float) ((int) ((vp >> 28) & 0x0Fu) - 8), acc[7]);
+                    l_state += w;
+                }
+            }
+        }
+        for (; t < r_hi; ++t) {
+            float dot = 0.0f;
+            float v8[8];
+            if (use_q3) {
+                float k8[8];
+                load_splat_q3_8(sk_base + (size_t) t * vec_b, blk, sub, k8);
+                load_splat_q3_8(sv_base + (size_t) t * vec_b, blk, sub, v8);
+                dot = dot_part(k8, true);
+            } else {
+                SplatQ4Lane rkl = splat_q4_fetch(sk_base + (size_t) t * vec_b, blk, sub);
+                SplatQ4Lane rvl = splat_q4_fetch(sv_base + (size_t) t * vec_b, blk, sub);
+                dot = splat_q4_dot_raw_ss(rkl, q_reg, cold_q_mask);
+                splat_q4_unpack(rvl, v8);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+            const float s_log2 = dot * cold_inv_log2;
+            oor |= (unsigned) (!(s_log2 >= -24.0f && s_log2 <= 48.0f));
+            const float w = splat_ss_ex2(s_log2 - kOriginLog2);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] = fmaf(w, v8[i], acc[i]);
+            l_state += w;
+        }
+        // Deferred single post-loop check: exact in-warp online replay on any OOR needle or sum-bound fail!
+        if (__any_sync(0xffffffffu, (oor != 0u) || !(l_state >= 0x1p-41f && l_state <= 0x1p58f))) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
+            m_state = -1e30f;
+            l_state = 0.0f;
+            for (int rt = r_lo; rt < r_hi; ++rt) {
+                float k8[8], v8[8];
+                if (use_q3) {
+                    load_splat_q3_8(sk_base + (size_t) rt * vec_b, blk, sub, k8);
+                    load_splat_q3_8(sv_base + (size_t) rt * vec_b, blk, sub, v8);
+                } else {
+                    load_splat_signed_8(sk_base + (size_t) rt * vec_b, blk, sub, true, k8);
+                    load_splat_signed_8(sv_base + (size_t) rt * vec_b, blk, sub, true, v8);
+                }
+                accum_kv(k8, v8, true);
+            }
+        } else {
+            m_state = kOriginNat;
+        }
+    }
+
+    // 2. Exact FP16 hot sink + hot ring (bit-identical online merge with m_state = kOriginNat or replayed m_state)
+    const int32_t pos = step_dev[row * step_stride + kStepPos];
+    const int32_t cold_end = d_counts[2];
+    const auto span = tile.span(row, pos);
+    const int eff_end = span.end;
+    const int sink_lim = min(eff_end + 1, sink_len);
+    const int hot_lo = max(sink_len, cold_end);
+    const int n_ring = max(0, eff_end - hot_lo + 1);
+    const int n_hot_base = sink_lim + n_ring;
+    // RI740. The paired producer adds all hot keys later. The singleton owns its full span.
+    // Retain the SS origin, cold replay and empty statistics above.
+    const int n_hot_tot = (ColdPairs && row < (n_rows & ~1)) ? 0 : n_hot_base + span.extra;
+
+    const int64_t h_per=(int64_t(n_hot_tot)+NS-1)/NS;
+    const int h_lo=int(min(int64_t(n_hot_tot),int64_t(split)*h_per));
+    const int h_hi=int(min(int64_t(n_hot_tot),(int64_t(split)+1)*h_per));
+    if (hot_cap<=0 || hot_lo<sink_len) { asm volatile("trap;"); return; }
+    const int ring_start = (hot_lo - sink_len) % hot_cap;
+    auto hot_ptrs = [&](int hi, const uint16_t*& kp, const uint16_t*& vp) {
+        if (hi < sink_lim) {
+            const size_t off = ((size_t) hi * (size_t) n_kv + (size_t) h_kv) * 256ull;
+            kp = hot_sink_k + off; vp = hot_sink_v + off;
+        } else if (hi < n_hot_base) {
+            const int slot = ri718_slot(hot_lo,hi-sink_lim,sink_len,hot_cap,ring_start);
+            const size_t off = ((size_t) slot * (size_t) n_kv + (size_t) h_kv) * 256ull;
+            kp = hot_ring_k + off; vp = hot_ring_v + off;
+        } else {
+            const int self_p = span.at(hi-n_hot_base);
+            if (self_p < sink_len) {
+                const size_t off = ((size_t) self_p * (size_t) n_kv + (size_t) h_kv) * 256ull;
+                kp = hot_sink_k + off; vp = hot_sink_v + off;
+            } else {
+                const int slot = (self_p - sink_len) % hot_cap;
+                const size_t off = ((size_t) slot * (size_t) n_kv + (size_t) h_kv) * 256ull;
+                kp = hot_ring_k + off; vp = hot_ring_v + off;
+            }
+        }
+    };
+    constexpr int GH = GHT;
+    int hi = h_lo;
+    for (; hi + GH <= h_hi; hi += GH) {
+        SplatF16Lane rk[GH], rv[GH];
+        #pragma unroll
+        for (int g = 0; g < GH; ++g) {
+            const uint16_t* kp;
+            const uint16_t* vp;
+            hot_ptrs(hi + g, kp, vp);
+            rk[g] = splat_f16_fetch(kp, blk, sub);
+            rv[g] = splat_f16_fetch(vp, blk, sub);
+        }
+        float dt[GH];
+        #pragma unroll
+        for (int g = 0; g < GH; ++g) {
+            float k8[8];
+            splat_f16_unpack(rk[g], k8);
+            dt[g] = dot_part(k8, false);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            #pragma unroll
+            for (int g = 0; g < GH; ++g) dt[g] += __shfl_xor_sync(0xffffffffu, dt[g], off);
+        }
+        #pragma unroll
+        for (int g = 0; g < GH; ++g) {
+            float v8[8];
+            splat_f16_unpack(rv[g], v8);
+            update(dt[g], v8, false);
+        }
+    }
+    for (; hi < h_hi; ++hi) {
+        const uint16_t* kp;
+        const uint16_t* vp;
+        hot_ptrs(hi, kp, vp);
+        float k8[8], v8[8];
+        load_fp16_8(kp, blk, sub, k8);
+        load_fp16_8(vp, blk, sub, v8);
+        accum_kv(k8, v8, false);
+    }
+
+    float* head = att_scratch + ((size_t) row * (size_t) n_head + (size_t) qh) * NS * 258ull;
+    if (NS == 32) {
+        float* dst = head + (size_t) split * 256ull;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            dst[d0 + i] = acc[i];
+            dst[d1 + i] = acc[i + 4];
+        }
+        if (lane == 0) {
+            head[NS * 256ull + (size_t) split * 2ull] = m_state;
+            head[NS * 256ull + (size_t) split * 2ull + 1ull] = l_state;
+        }
+    } else {
+        float* dst = head + (size_t) split * 258ull;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            dst[d0 + i] = acc[i];
+            dst[d1 + i] = acc[i + 4];
+        }
+        if (lane == 0) {
+            dst[256] = m_state;
+            dst[257] = l_state;
+        }
+    }
+}
 template <int NS, int GT = 8, int GHT = 4, bool ColdPairs=false>
 __global__ void __launch_bounds__(256) splat_pr_attend_split_v2_ss_kernel(
     const float* __restrict__ q_f32,
@@ -5479,7 +5909,7 @@ __global__ void __launch_bounds__(256) splat_pr_attend_split_v2_ss_kernel(
         update(dot, v8, is_cold);
     };
 
-    // 1. Routed exact Q4_0 / Q3_0 pages staged in VRAM: Branch-Free Deferred-Check ScaleShift
+    // 1. Routed exact Q4_0 / Q3_0 pages staged in VRAM: Branch-Free Deferred-Check RI-335 ScaleShift
     const int n_sel = sel_ids[(size_t) rh * (size_t) (kSplatPrMaxSelPages + 1)];
     const int n_routed_tok = n_sel * 64;
     const int r_per = (n_routed_tok + NS - 1) / NS;
@@ -5582,7 +6012,7 @@ __global__ void __launch_bounds__(256) splat_pr_attend_split_v2_ss_kernel(
     const int hot_lo = max(sink_len, cold_end);
     const int n_ring = max(0, eff_end - hot_lo + 1);
     const int n_hot_base = sink_lim + n_ring;
-    // The paired producer adds all hot keys later. The singleton owns its full span.
+    // RI740. The paired producer adds all hot keys later. The singleton owns its full span.
     // Retain the SS origin, cold replay and empty statistics above.
     const int n_hot_tot = (ColdPairs && row < (n_rows & ~1)) ? 0 : n_hot_base + span.extra;
 
@@ -5689,7 +6119,7 @@ static void splat_pr_attend_v2_launch(int inflight, dim3 grid, cudaStream_t cs, 
         static bool logged = false;
         if (!logged) {
             logged = true;
-            std::fprintf(stderr, "haro splat-kv: ScaleShift Q4 active (branch-free deferred-check ScaleShift, NS=%d)\n", NS);
+            std::fprintf(stderr, "haro splat-kv: ScaleShift Q4 active (RI-335 branch-free deferred-check ScaleShift, NS=%d)\n", NS);
         }
         splat_pr_attend_split_v2_ss_kernel<NS, 4, 4, ColdPairs><<<grid, 256u, 0, cs>>>(q, snk, snv, rk, rv, sk, sv, sel, cnt, step,
                                                                             step_stride, tm, nb, n_head, n_kv, sink_len,
@@ -5793,6 +6223,40 @@ __global__ void splat_pr_attend_merge_kernel(
 
 // : Build chunk-level L2-resident spillover page list (<= 18 pages, strictly causal < d_counts[0])
 // once per prefill chunk so interior QSA tokens rehearse high-surprise anomalies into GDN+QSA state!
+__global__ void __launch_bounds__(256,2) merge812(int NS,
+    const float* __restrict__ att_scratch,
+    int n_rows, int n_head,
+    float* __restrict__ out_f32)
+{
+    const int row = (int) blockIdx.x;
+    const int qh = (int) blockIdx.y;
+    const int d = (int) threadIdx.x;
+    if (row >= n_rows || qh >= n_head || d >= 256) return;
+
+    const float* base = att_scratch + ((size_t) row * (size_t) n_head + (size_t) qh) * (size_t) NS * 258ull;
+    // Companion of split_v2. NS=8 and NS=16 retain their existing layout.
+    constexpr size_t stride=258,stats_stride=258;
+    const float* stats=base+256;
+    float m_max = -1e30f;
+    #pragma unroll 1
+    for (int s = 0; s < NS; ++s) {
+        if (stats[(size_t) s * stats_stride + 1] > 0.0f) {
+            m_max = fmaxf(m_max, stats[(size_t) s * stats_stride]);
+        }
+    }
+    float l_sum = 0.0f, o_val = 0.0f;
+    #pragma unroll 1
+    for (int s = 0; s < NS; ++s) {
+        const float ls = stats[(size_t) s * stats_stride + 1];
+        if (ls > 0.0f) {
+            const float ew = __expf(stats[(size_t) s * stats_stride] - m_max);
+            l_sum += ls * ew;
+            o_val += base[(size_t) s * stride + (size_t) d] * ew;
+        }
+    }
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    out_f32[((size_t) row * (size_t) n_head + (size_t) qh) * 256ull + (size_t) d] = o_val * inv_l;
+}
 static constexpr int kSplatPrPfSpillMaxPages = 18;
 
 __global__ void splat_pr_stage_prefill_spill_kernel(
@@ -6603,7 +7067,7 @@ __global__ void __launch_bounds__(128, 4) splat_pr_prefill_interior_v4_kernel(
     }
 }
 
-// Exactly two real adjacent rows, no tail padding. Each warp owns
+// RI716. Exactly two real adjacent rows, no tail padding. Each warp owns
 // four heads of one query. Only immutable half vectors cross warp boundaries.
 __global__ void __launch_bounds__(128, 4) splat_pr_prefill_interior_pair_kernel(
     const float* __restrict__ q_f32,
@@ -7295,7 +7759,7 @@ static const Ri716Limits& ri716_limits() {
 static bool ri716_span(const void* ptr,uint64_t count,size_t pitch) {
     return ptr && pitch && count<=(UINTPTR_MAX-reinterpret_cast<uintptr_t>(ptr))/pitch;
 }
-// Native CUDA only. HW_INVARIANT: PTX m16n8k16, two 8-head GQA
+// RI723. Native CUDA only. HW_INVARIANT: PTX m16n8k16, two 8-head GQA
 // groups of dimension 256. One CTA consumes one group's two adjacent rows.
 #if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
 struct alignas(16) R723Tile {
@@ -7591,7 +8055,7 @@ template<bool Q3> static const R723Limit& r723_limit() {
     return last;
 }
 
-// Only K and V alias, and only across retired generations.
+// RI734. Only K and V alias, and only across retired generations.
 struct alignas(16) R734Rows {
     uint32_t q[16][132];
     float score[16][32];
@@ -7629,6 +8093,212 @@ __device__ __forceinline__ void r734_union(uint32_t panel[][132],const uint16_t*
             *reinterpret_cast<uint4*>(panel[j]+4*(t&31))=a;
         }
     }
+}
+
+
+// HW_INVARIANT: check the actual CUDA image before the first launch. Never
+// opt in to a different shared-memory size while a graph is being captured.
+template<int ID>
+static bool limitOct815(const void* fn,int nt,int regs,size_t total,size_t dynamic,int residency,cudaStream_t stream) {
+    static thread_local int checked=-1;
+    const int device=haro::v095::pf10().dev;
+    if (device<0) return false;
+    if (checked==device) return true;
+    cudaStreamCaptureStatus cap=cudaStreamCaptureStatusNone;
+    cudaFuncAttributes a{};
+    int current=-1,blocks=0,space=0;
+    if (cudaStreamIsCapturing(stream,&cap)!=cudaSuccess || cap!=cudaStreamCaptureStatusNone ||
+        cudaGetDevice(&current)!=cudaSuccess || current!=device ||
+        cudaDeviceGetAttribute(&space,cudaDevAttrMaxSharedMemoryPerBlockOptin,current)!=cudaSuccess ||
+        space<=0 || total>size_t(space) || dynamic>total ||
+        (dynamic && cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,int(dynamic))!=cudaSuccess) ||
+        cudaFuncGetAttributes(&a,fn)!=cudaSuccess || a.numRegs<=0 || a.numRegs>regs ||
+        a.maxThreadsPerBlock<nt || a.localSizeBytes || a.sharedSizeBytes>total-dynamic ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,fn,nt,dynamic)!=cudaSuccess ||
+        blocks<residency) return false;
+    checked=device;
+    return true;
+}
+
+struct alignas(16) Panel815 { R734Rows rows[4]; uint32_t panel[38][132]; };
+static_assert(sizeof(Panel815)==67936,"HW_INVARIANT: four 11968 B rows plus 38x528 B union");
+template<bool Q3,bool RN>
+__device__ __forceinline__ void ri810_union815(uint32_t panel[][132],const uint16_t* hot,
+        const uint8_t* stage,size_t base,int slot0,int cap,int tile,int h,int width,
+        bool ring,bool spill,unsigned& bad) {
+    const int t=int(threadIdx.x);
+    if (t>=256) return;
+    if (spill && width) {
+        if (t<192) *reinterpret_cast<uint4*>(panel[32+(t>>5)]+4*(t&31))=make_uint4(0,0,0,0);
+        // Every live spill ordinal contains 32 whole keys. The halo is zero.
+        r723_decode<Q3,RN>(stage+base+size_t(tile+(t>>3))*(Q3?112:144),t&7,
+                           panel[t>>3]+16*(t&7),bad);
+    } else {
+        #pragma unroll 1
+        for (int j=t>>5;j<38;j+=8) {
+            uint4 a=make_uint4(0,0,0,0);
+            if (j<width) {
+                const int at=ring ? r723_slot(slot0,tile+j,cap) : tile+j;
+                a=r723_vec(hot+(size_t(at)*2+h)*256+8*(t&31),bad);
+            }
+            *reinterpret_cast<uint4*>(panel[j]+4*(t&31))=a;
+        }
+    }
+}
+template<bool Q3,bool RN>
+__global__ void __launch_bounds__(512,1) ri810_oct815(
+        const float* __restrict__ q,const uint16_t* sk,const uint16_t* sv,
+        const uint16_t* rk,const uint16_t* rv,const uint8_t* ck,const uint8_t* cv,
+        const int32_t* ids,const int32_t* counts,int p0,int sink,int cap,
+        int sealed,int budget,bool nope,float* __restrict__ out,
+        unsigned* fault) {
+    extern __shared__ __align__(16) unsigned char dynamic815[];
+    Panel815& sm=*reinterpret_cast<Panel815*>(dynamic815);
+    const int group=int(threadIdx.x)>>7;
+    R734Rows& s=sm.rows[group];
+    const int tid=int(threadIdx.x)&127, w=tid>>5, lane=tid&31, g=lane>>2, v=lane&3;
+    const int first=int(blockIdx.x)*8+group*2, h=int(blockIdx.y), p=p0+first;
+    const int32_t* const sel=ids ? ids+h*(kSplatPrMaxSelPages+1) : nullptr;
+    const int count=sel ? sel[0] : 0;
+    const int pages=counts[0];
+    const bool valid=pages>=0 && int64_t(pages)*64+sink==sealed && counts[2]==sealed &&
+                     count>=0 && count<=budget && count<=kSplatPrPfSpillMaxPages;
+    unsigned bad=valid?0u:1u;
+    const int cold=valid ? count*64 : 0;
+    #pragma unroll
+    for (int i=tid;i<16*64;i+=128) {
+        const int r=i>>6, j=i&63;
+        const size_t ix=(size_t(first+(r>>3))*16+8*h+(r&7))*64+j;
+        const float4 a=reinterpret_cast<const float4*>(q)[ix];
+        const float x=r723_range(a.x,bad), y=r723_range(a.y,bad);
+        const float z=r723_range(a.z,bad), t=r723_range(a.w,bad);
+        s.q[r][2*j]=r734_pack<RN>(x,y); s.q[r][2*j+1]=r734_pack<RN>(z,t);
+    }
+    if (tid<16) { s.hi[tid]=-CUDART_INF_F; s.den[tid]=0.f; }
+    float4 o[8];                  // 32 FP32 outputs per thread
+    #pragma unroll
+    for (int j=0;j<8;++j) o[j]=make_float4(0,0,0,0);
+    __syncthreads();
+
+
+    const int pair0=p-group*2;
+    const int low=max(sealed,pair0-2048);
+    const int upper=max(sealed,pair0+6-2048);
+    const int slot0=(low-sink)%cap;
+    const size_t base=size_t(h)*kSplatPrMaxSelPages*64u*(Q3?112:144);
+    #pragma unroll 1
+    for (int region=0;region<3;++region) {
+        const bool spill=region==1,ring=region==2;
+        const int delta=ring ? upper-low : 0;
+        const int lo=max(sealed,p-2048);
+        const int shift815=ring ? lo-low : 0;
+        const int len=spill?cold:(ring?max(0,p+2-lo):min(sink,p+2));
+        const int outer=spill?cold:(ring?max(0,pair0+8-upper):min(sink,pair0+8));
+        #pragma unroll 1
+        for (int tile=0;tile<outer;tile+=min(32,outer-tile)) {
+            int key=ring ? lo+tile : tile;
+            bool extent=true;
+            if (spill) {
+                const int ordinal=tile>>6;
+                const int id=sel[ordinal+1];
+                extent=id>=0 && id<pages && (!ordinal || sel[ordinal]<id) &&
+                       int64_t(sink)+(int64_t(id)+1)*64<=p0;
+                if (extent) key=sink+id*64+(tile&63);
+                else bad|=1u;
+            }
+            const int live=extent ? max(0,min(32,len-tile)) : 0;
+            const int width=extent ? delta+min(32,outer-tile) : 0;
+            ri810_union815<Q3,RN>(sm.panel,ring?rk:sk,ck,base,slot0,cap,tile,h,width,ring,spill,bad);
+            __syncthreads(); // K ready
+            const uint32_t* buf=sm.panel[shift815+8*w+g];
+            if (live) {
+                float4 dot=make_float4(0,0,0,0);
+                #pragma unroll 1
+                for (int u=0;u<128;u+=8) {
+                    const int j=u+v;
+                    const bool masked=spill && nope && u<64;
+                    const unsigned x=masked ? 0u : buf[j];
+                    const unsigned y=masked ? 0u : buf[j+4];
+                    r723_mma(dot,s.q[g][j],s.q[g+8][j],s.q[g][j+4],s.q[g+8][j+4],x,y);
+                }
+                const float scale=(spill && nope ? 1.41421356f : 1.f)*0.0625f;
+                #pragma unroll
+                for (int a=0;a<2;++a) {
+                    #pragma unroll
+                    for (int b=0;b<2;++b) {
+                        const int r=g+8*a, n=8*w+2*v+b;
+                        // Compare against the available span before forming an absolute key.
+                        const bool keep=n<live && n<=p+a-key && (ring ? n>=max(sealed,p+a-2048)-key :
+                                        (spill ? key>=sink && n<sealed-key : n<sink-key));
+                        const float z=(a ? (b?dot.w:dot.z) : (b?dot.y:dot.x))*scale;
+                        if (!isfinite(z)) bad|=8u;
+                        s.score[r][r723_bank(r,n)]=keep && isfinite(z) ? z : -CUDART_INF_F;
+                    }
+                }
+            }
+            __syncthreads(); // scores ready, all K reads complete
+            ri810_union815<Q3,RN>(sm.panel,ring?rv:sv,cv,base,slot0,cap,tile,h,width,ring,spill,bad);
+            if (live) {
+                #pragma unroll 1
+                for (int r=w;r<16;r+=4) {
+                    const float z=s.score[r][r723_bank(r,lane)];
+                    float mx=z;
+                    #pragma unroll
+                    for (int b=16;b;b>>=1) mx=fmaxf(mx,__shfl_xor_sync(0xffffffffu,mx,b));
+                    const bool any=mx!=-CUDART_INF_F;
+                    const float old=__shfl_sync(0xffffffffu,lane==0?s.hi[r]:0.f,0);
+                    const float now=fmaxf(old,mx);
+                    const float alpha=!any ? 1.f : (old==-CUDART_INF_F ? 0.f : expf(old-now));
+                    float b=z==-CUDART_INF_F ? 0.f : expf(z-now);
+                    float sum=b;
+                    #pragma unroll
+                    for (int i=16;i;i>>=1) sum+=__shfl_xor_sync(0xffffffffu,sum,i);
+                    const float other=__shfl_xor_sync(0xffffffffu,b,1);
+                    if (!(lane&1)) s.prob[r][lane>>1]=r734_pack<RN>(b*16384.f,other*16384.f);
+                    if (!lane) {
+                        s.den[r]=fmaf(s.den[r],alpha,sum);
+                        s.hi[r]=now; s.alpha[r]=alpha;
+                    }
+                }
+            }
+            __syncthreads(); // V, P and alpha ready
+            if (live) {
+                const float a0=s.alpha[g],a1=s.alpha[g+8];
+                #pragma unroll
+                for (int j=0;j<8;++j) {
+                    o[j].x*=a0; o[j].y*=a0; o[j].z*=a1; o[j].w*=a1;
+                }
+                #pragma unroll 1
+                for (int x=0;x<2;++x) {
+                    const auto* vb0=sm.panel+shift815+16*x;
+                    const int i=8*x+v;
+                    const unsigned a=s.prob[g][i], b=s.prob[g+8][i],
+                                   c=s.prob[g][i+4], e=s.prob[g+8][i+4];
+                    #pragma unroll
+                    for (int j=0;j<8;++j) {
+                        const int col=64*w+8*j+g;
+                        r723_mma(o[j],a,b,c,e,r734_v(vb0,2*v,col),r734_v(vb0,2*v+8,col));
+                    }
+                }
+            }
+            __syncthreads(); // retire V before reuse, including idle groups
+        }
+    }
+    #pragma unroll
+    for (int a=0;a<2;++a) {
+        const float l=s.den[g+8*a];
+        const bool finite=l>0.f && isfinite(l);
+        if (!finite) bad|=16u;
+        #pragma unroll
+        for (int j=0;j<8;++j) {
+            const size_t d=(size_t(first+a)*16+8*h+g)*256+64*w+8*j+2*v;
+            const float x=finite ? __fdiv_rn((a?o[j].z:o[j].x)*(1.f/16384.f),l) : 0.f;
+            const float y=finite ? __fdiv_rn((a?o[j].w:o[j].y)*(1.f/16384.f),l) : 0.f;
+            if (!isfinite(x) || !isfinite(y)) bad|=16u;
+            *reinterpret_cast<float2*>(out+d)=make_float2(isfinite(x)?x:0.f,isfinite(y)?y:0.f);
+        }
+    }
+    if (bad) atomicOr(fault,bad);   // device only, sticky until the request fence
 }
 
 template<bool Q3,bool RN>
@@ -8386,6 +9056,20 @@ static void r734_interior(int even,cudaStream_t cs,const float* q,const uint16_t
     constexpr int k=2*int(Q3)+int(RN);
     // HW_INVARIANT: 256 threads for a four-query CTA, 128 for a two-query CTA.
     if (quad) {
+        const bool trial815=haro::v095::pf10().oct() && haro::v095::stats815().in_request;
+        if (trial815 && quad%8==0) {
+            if (!limitOct815<k>(reinterpret_cast<const void*>(ri810_oct815<Q3,RN>),512,128,
+                                 sizeof(Panel815),sizeof(Panel815),1,cs)) {
+                haro::v095::stats815().note(haro::v095::Oct815,true,false,0,true);
+                throw std::runtime_error("RI815 8Q resource veto");
+            }
+            ri810_oct815<Q3,RN><<<dim3(quad/8,2),512,sizeof(Panel815),cs>>>(
+                q,sk,sv,rk,rv,ck,cv,ids,counts,p0,sink,cap,sealed,budget,nope,out,meter.fault723);
+            splat_check("RI815 octet");
+            haro::v095::stats815().note(haro::v095::Oct815,true,true,quad);
+            if (RN) ++meter.rn734;
+        } else {
+            if (trial815) haro::v095::stats815().note(haro::v095::Oct815,false,false,0);
         if (!r734_limit<k>(ri734_quad<Q3,RN>,"4q",Q3?3:4,RN,256,sizeof(R734Quad)))
             throw std::runtime_error("RI734 4q resource gate");
         ri734_quad<Q3,RN><<<dim3(quad/4,2),256,0,cs>>>(q,sk,sv,rk,rv,ck,cv,ids,counts,p0,sink,
@@ -8393,6 +9077,7 @@ static void r734_interior(int even,cudaStream_t cs,const float* q,const uint16_t
         splat_check("RI734 quad");
         ++meter.quad734;
         if (RN) ++meter.rn734;
+        }
     }
     if (even==quad) return;
     const size_t skip=size_t(quad)*4096;
@@ -8453,13 +9138,13 @@ static void splat_pr_prefill_interior_launch(dim3 grid, cudaStream_t cs,
     const uint8_t* stage_k, const uint8_t* stage_v, const int32_t* sel_ids, const int32_t* d_counts,
     int64_t p0, int64_t T, int n_head, int n_kv, int sink_len, int hot_cap, bool use_q3, bool cold_nope, float* out_f32,
     int which /* 0: the switch; 1:'s kernel; 2: v2; 3: v3; 4: v4; 5: v4 with 2 heads a warp (self-test bench); 6: v5;
- 7: v5a, 8 heads a warp; 8: paired v4 */,
+                 7: v5a, 8 heads a warp; 8: RI716 paired v4 */,
     Ri716Meter* meter=nullptr, int64_t sealed=-1,bool final_head=false,int stage_cap=0) {
     int ver = which <= 0 ? haro_splat_pf_interior_version() : which;
     if (T==0) return;
     const auto& policy=haro::v095::ri708();
     const bool requested=which==8 || (which==0 && policy.pair_on());
-    // v4/2 means the existing HPW=2 (launcher ID 5), not the
+    // RI718. v4/2 means the existing HPW=2 (launcher ID 5), not the
     // two-query shared-memory kernel. Only --qsa-pair-interior 1 selects that.
     const bool old_v42=policy.v42_control || (policy.tail_split && !policy.quad734);
     if (which==0 && !requested && old_v42 &&
@@ -8650,6 +9335,7 @@ static void splat_pr_prefill_interior_launch(dim3 grid, cudaStream_t cs,
 }
 
 }  // namespace
+uint64_t stage_key746() { return epoch746; }
 
 // ============================================================================
 // Public C++ API Implementation
@@ -8993,7 +9679,7 @@ bool init_locked(Global& G) {
     G.host_floor_mib = (hf != nullptr && hf[0] != '\0') ? std::max<int64_t>(1024, (int64_t) std::atoll(hf)) : 4096;
     const char* sc = std::getenv("HARO_SPLAT_COW_HOST_SLAB_CHUNKS");
     if (sc != nullptr && sc[0] != '\0') G.host_slab_chunks = std::max(1, std::min(64, std::atoi(sc)));
-    // Probe partial cuMemMap of a 2-chunk host slab (offset 0 and offset a.G).
+    // RI-628: Probe partial cuMemMap of a 2-chunk host slab (offset 0 and offset a.G).
     // Linux sm_86 CUDA 13.0.1 and Windows WDDM CUDA 13.2 can succeed on 1-chunk probes yet
     // return CUresult 801 (CUDA_ERROR_NOT_SUPPORTED) on partial cuMemMap of multi-chunk host handles.
     if (G.host_slab_chunks > 1) {
@@ -9037,6 +9723,82 @@ bool init_locked(Global& G) {
 
 // Startup-only policy. Existing non-Wave allocations keep the VRAM-first rule.
 static bool host_only_flight=false;
+// Called under Global::mu. Already mapped host slabs and VRAM backing are paid.
+// Charge the unshared worst case, plus a temporary private copy and slab rounding.
+static bool exposure800(Global& g,uint64_t want) {
+    if (g.stores.empty()) return !want;
+    const uint64_t gran=g.a.G;
+    if(!gran || g.n_vram<0 || g.host_slab_chunks<1) return false;
+    uint64_t positions=0,paid=uint64_t(g.n_vram);
+    for(const Store* p:g.stores) {
+        if(!p || !p->d_uid || !p->d_pid || p->pid_broken || p->uid_broken ||
+           p->map.size()>UINT64_MAX-positions || p->h_uid.size()!=p->map.size()) return false;
+        positions+=p->map.size();
+    }
+    for(const auto* s:g.host_slabs) {
+        if(!s || s->n_slots<1 || uint64_t(s->n_slots)>UINT64_MAX-paid) return false;
+        paid+=uint64_t(s->n_slots);
+    }
+    const uint64_t rounding=uint64_t(g.host_slab_chunks);
+    if(positions>UINT64_MAX-rounding) return false;
+    const uint64_t handles=(std::max)(want,positions>paid?positions-paid+rounding:rounding);
+    const auto& cost=plan770().host800;
+    if(handles>(UINT64_MAX-cost[5])/gran) return false;
+    const uint64_t due=handles*gran+cost[5]; // includes externally priced handles and temporary reservations
+    const auto floor=(std::max)(int64_t(4096),g.host_floor_mib); // required host reserve, MiB
+    const int64_t available=mem_available_mib();
+    if(available<floor || uint64_t(available-floor)<(due>>20)+!!(due&1048575u)) return false;
+#if defined(__linux__)
+    // HW_INVARIANT: process VMA limit and resource limits. No 1:1 CUDA-to-VMA assumption.
+    if(!cost[0] || !cost[4] || !cost[5] || uint64_t(floor)>(UINT64_MAX-due)>>20) return false;
+    uint64_t budget=0;
+    std::ifstream limit("/proc/sys/vm/max_map_count"),maps("/proc/self/maps"),status("/proc/self/status");
+    if(!(limit>>budget) || !maps || !status) return false;
+    std::string line;
+    while(std::getline(maps,line)) { if(!budget) return false; --budget; }
+    if(!maps.eof()) return false;
+    const uint64_t units[]={handles,positions,uint64_t(g.stores.size()),1,1};
+    for(unsigned j=0;j<5;++j) {
+        if(units[j] && cost[j]>budget/units[j]) return false;
+        budget-=cost[j]*units[j];
+    }
+    unsigned long long virt=0,locked=0;
+    bool haveAS=false,haveLock=false;
+    while(std::getline(status,line)) {
+        if(std::sscanf(line.c_str(),"VmSize: %llu kB",&virt)==1) haveAS=true;
+        if(std::sscanf(line.c_str(),"VmLck: %llu kB",&locked)==1) haveLock=true;
+    }
+    auto room=[due](int resource,uint64_t kib) {
+        struct rlimit r{};
+        return !getrlimit(resource,&r) && (r.rlim_cur==RLIM_INFINITY ||
+            (r.rlim_cur>=due && kib<=(uint64_t(r.rlim_cur)-due)/1024));
+    };
+    if(!haveAS || !haveLock || !room(RLIMIT_AS,virt) || !room(RLIMIT_MEMLOCK,locked)) return false;
+    std::ifstream cg("/proc/self/cgroup");
+    std::string path;
+    while(std::getline(cg,line)) if(line.rfind("0::/",0)==0) path=line.substr(3);
+    if(path.empty() || path.find("..")!=std::string::npos) return false;
+    while(!path.empty()) {
+        const std::string dir="/sys/fs/cgroup"+path;
+        std::ifstream maxfile(dir+"/memory.max");
+        std::string value;
+        if(!(maxfile>>value)) {
+            if(path!="/") return false;
+        } else if(value!="max") {
+            uint64_t bytes=0,current=0;
+            for(char ch:value) {
+                if(ch<'0'||ch>'9'||bytes>(UINT64_MAX-unsigned(ch-'0'))/10) return false;
+                bytes=10*bytes+unsigned(ch-'0');
+            }
+            std::ifstream used(dir+"/memory.current");
+            if(!(used>>current) || current>bytes || bytes-current<due+(uint64_t(floor)<<20)) return false;
+        }
+        if(path=="/") break;
+        path.resize((std::max)(size_t(1),path.find_last_of('/')));
+    }
+#endif
+    return true;
+}
 Chunk* new_chunk_locked(Global& G, int64_t projected) {
     Api& a = G.a;
     size_t fr = 0, tot = 0;
@@ -9080,6 +9842,9 @@ Chunk* new_chunk_locked(Global& G, int64_t projected) {
                 if (want > G.host_slab_chunks || want == prev_want || want < 1) continue;
                 prev_want = want;
                 const int64_t want_mib = (int64_t) want * chunk_mib;
+            if (plan770().managed800 && !exposure800(G,uint64_t(want))) {
+                last_rc=-1; last_want_mib=want_mib; continue;
+            }
                 if (G.avail_mib >= 0 && G.avail_mib - want_mib < G.host_floor_mib) {
                     last_rc = -1; // host_floor_mib guard tripped
                     last_want_mib = want_mib;
@@ -9290,13 +10055,320 @@ int chunk_shift() {
 
 }  // namespace haro_cow
 
+bool hostBudget800() {
+    auto& g=haro_cow::gl();
+    std::lock_guard<std::mutex> lk(g.mu);
+    return haro_cow::exposure800(g,0);
+}
 void haro_splat_kv_r7f_policy(bool solo, bool auto_coda) {
     r7f_solo = solo;
     r7f_auto_coda = auto_coda;
 }
 // Contiguous VRAM backing is stable across graph replay. VMM uses the live
 // per-chunk UID (both planes) instead of a captured startup count.
+namespace {
+using haro_coda::PinnedView770;
+using haro_coda::Key770;
+using haro_coda::Pending770;
+static_assert(kSplatPrMaxBatch*2*kSplatPrMaxSelPages==haro_coda::kMaxPending);
+struct Pool770 {
+    PinnedView770 view{};
+    void* base=nullptr;
+    uint64_t bytes=0, stores=0;
+    cudaEvent_t fence=nullptr;
+    bool busy=false;
+    std::map<const HaroSplatKvState*,uint64_t> owners;
+};
+static Pool770 pin770;
+static bool fatal770=false;
+struct Totals778 {
+    unsigned long long r=0,k=0,z=0,tc=0,down=0,q4=0,k10=0,tc_bytes=0;
+    unsigned bits() const {
+        return (r?2u:0u)|(k?16u:0u)|(z?32u:0u)|(tc?64u:0u)|((down||q4)?256u:0u);
+    }
+};
+struct Counts782 {
+    unsigned long long pid=0, pin=0, coarse=0, all=0, halo=0, noop=0;
+};
+static Counts782 played782{};
+static Totals778 played778;
+// Frozen startup resource attributes. Every replay compares the complete list.
+static std::vector<uintptr_t> resources778;
+static uint64_t hc770[2]={},pinCalls770=0;
+static uint64_t payload770(uint64_t n) {
+    return n*18461ull+12+4096*44+64;
+}
+static bool room770(uint64_t b,uint64_t fb,uint64_t keep,uint64_t due) {
+    keep=(std::max<uint64_t>)(keep,335544320);
+    return fb>keep && fb-keep>due && fb-keep-due>b;
+}
+static PinnedView770 pinned770(const HaroSplatKvState& st) {
+    if (!st.pin_desc770 || !pin770.base || st.private_flight) return {};
+    auto v=pin770.view;
+    v.desc=st.pin_desc770; v.stamp=st.pin_epoch770; v.pages=uint32_t(st.pr_max_pages);
+    return v;
+}
+static void require770(cudaError_t rc) {
+    if (rc!=cudaSuccess) { fatal770=true; throw std::runtime_error(cudaGetErrorString(rc)); }
+}
+// Every store owns a distinct congruence class. A namespace is never recycled
+// while an executable references it. Exhaustion fails closed with uid=0.
+__global__ void rotate770(PinnedView770 v,uint64_t increment,uint64_t initial) {
+    if (threadIdx.x || blockIdx.x) return;
+    const uint64_t old=initial ? 0 : v.desc[0];
+    v.desc[0]=initial ? initial : old && old<=UINT64_MAX-increment ? old+increment : 0;
+    v.desc[1]=0;
+    if (!v.desc[0]) asm volatile("trap;");
+}
+__global__ void stamps770(PinnedView770 v,const int32_t* counts,int length,bool publish,uint64_t step) {
+    // Stream order: revoke, all K/V writers, publish, advance. d_counts[0]
+    // supplies the current offset even when the same graph is replayed.
+    if (threadIdx.x || blockIdx.x) return;
+    const uint32_t first=counts ? uint32_t(counts[0]) : 0;
+    if (!v.desc[0] || first>v.pages || unsigned(length)>v.pages-first) {
+        asm volatile("trap;"); return;
+    }
+    if (publish && v.desc[1]>UINT64_MAX-unsigned(length)) {
+        // Single bank is fenced. Retire all full keys and batch marks before
+        // restarting with a fresh disjoint namespace and sealed prefix.
+        for (unsigned i=0;i<v.ways*(1u+v.mask);++i) { v.tags[i]={}; v.mark[i]=0; }
+        v.meta[0]=v.meta[1]=v.meta[2]=0;
+        if (v.desc[0]>UINT64_MAX-step) { v.desc[0]=0; asm volatile("trap;"); return; }
+        v.desc[0]+=step; v.desc[1]=0;
+        for (unsigned i=0;i<v.pages;++i) v.stamp[i]=i<first ? ++v.desc[1] : 0;
+    }
+    if (!publish) {
+        // Previous high water can lie beyond the rewritten range on rollback.
+        for (unsigned i=first;i<v.pages && (i<first+unsigned(length) || v.stamp[i]);++i)
+            v.stamp[i]=0;
+    } else {
+        for (unsigned i=0;i<unsigned(length);++i) v.stamp[first+i]=++v.desc[1];
+    }
+}
+static void waitBank770(cudaStream_t stream) {
+    if (pin770.fence) require770(cudaStreamWaitEvent(stream,pin770.fence,0));
+}
+static void sealBank770(cudaStream_t stream) {
+    if (pin770.fence) require770(cudaEventRecord(pin770.fence,stream));
+}
+static void rotateStore770(const HaroSplatKvState& st,cudaStream_t cs) {
+    if (!st.pin_desc770) return;
+    const auto v=pinned770(st);
+    if (!v.desc) throw std::runtime_error("RI770 untracked store");
+    waitBank770(cs);
+    require770(cudaMemsetAsync(v.stamp,0,size_t(v.pages)*8,cs));
+    rotate770<<<1,1,0,cs>>>(v,pin770.stores,0);
+    require770(cudaPeekAtLastError());
+    sealBank770(cs);
+}
+static void reportPin770() {
+    if (!pin770.base) return;
+    unsigned long long stats[8]{};
+    require770(cudaMemcpy(stats,pin770.view.stats,sizeof(stats),cudaMemcpyDeviceToHost));
+    std::fprintf(stderr,"RI770_PIN U=%llu H=%llu duplicates=%llu stale_rejects=%llu evictions=%llu failed_admissions=%llu transfer_bytes=%llu commits=%llu\n",
+        stats[0],stats[1],stats[2],stats[3],stats[4],stats[5],stats[6],stats[7]);
+}
+} // namespace
+static unsigned long long* routeCounts800=nullptr;
+bool failed770() { return fatal770; }
+void disableLegacy770() {
+    auto& state=haro_coda::state();
+    std::lock_guard<std::mutex> lock(state.mu);
+    state.force_off770=true;
+    state.enabled=false;
+}
+static uint64_t pendingReservation770=0;
+uint64_t quote770(uint64_t stores,uint64_t pages,uint64_t fb,uint64_t keep,uint64_t due) {
+    const uint64_t n=plan770().slots;
+    if (!stores || !pages || pages>UINT32_MAX || n<uint64_t(plan770().ways782()) || n>INT32_MAX || (n&(n-1))) return 0;
+    const uint64_t base=payload770(n), per=16+8*pages;
+    if (stores>(UINT64_MAX-base)/per) return 0;
+    const auto b=base+stores*per;
+    std::fprintf(stderr,"RI770_QUOTE N=%llu stores=%llu P=%llu B=%llu free=%llu reserve=%llu due=%llu\n",
+        (unsigned long long)n,(unsigned long long)stores,(unsigned long long)pages,(unsigned long long)b,
+        (unsigned long long)fb,(unsigned long long)keep,(unsigned long long)due);
+    if (!room770(b,fb,keep,due)) return 0;
+    pendingReservation770=b+(std::max<uint64_t>)(keep,335544320)+due;
+    return b;
+}
+static void reportDecisions800();
+bool prepare770(const std::vector<HaroSplatKvState*>& stores,uint64_t keep,uint64_t due) {
+    if (pin770.base || !plan770().pin() || std::getenv("HARO_SPLAT_ATTEND_SHADOW") ||
+        std::getenv("HARO_SPLAT_SELECT_SHADOW")) return false;
+    const uint64_t n=plan770().slots;
+    uint64_t b=payload770(n);
+    std::vector<HaroSplatKvState*> selected;
+    for (auto* st:stores) {
+        if (!st || !st->enabled || !st->cfg.page_router_host || st->pr_shadow || st->private_flight) return false;
+        if (st->pr_cow || st->pr_pages_vram) {
+            if (st->pr_host_pinned && st->pr_pages_vram) return false;
+            continue; // separate legacy backends retain their original PID policy
+        }
+        const uint64_t pages=uint64_t(st->pr_max_pages);
+        if (!st->pr_host_pinned || !st->pr_host_k_dev || !st->pr_host_v_dev || !st->d_counts ||
+            st->n_head_kv!=2 || st->head_dim!=256 || !pages || pages>INT32_MAX ||
+            st->pr_use_q3 || st->pr_host_page_bytes!=9216 || (uintptr_t(st->pr_host_k_dev)&15) ||
+            uintptr_t(st->pr_host_k_dev)>UINTPTR_MAX-4*pages*9216 ||
+            uintptr_t(st->pr_host_v_dev)!=uintptr_t(st->pr_host_k_dev)+2*pages*9216 ||
+            st->pin_desc770 || b>UINT64_MAX-(16+8*pages)) return false;
+        for (auto* other:selected)
+            if (other==st || (uintptr_t(other->pr_host_k_dev)<uintptr_t(st->pr_host_k_dev)+4*pages*9216 &&
+                uintptr_t(st->pr_host_k_dev)<uintptr_t(other->pr_host_k_dev)+4*uint64_t(other->pr_max_pages)*9216)) return false;
+        b+=16+8*pages;
+        selected.push_back(st);
+    }
+    size_t fb=0,total=0;
+    if (selected.empty() || cudaMemGetInfo(&fb,&total)!=cudaSuccess || !room770(b,fb,keep,due)) return false;
+    if (cudaMalloc(&pin770.base,b)!=cudaSuccess) return false;
+    pin770.bytes=b; pin770.stores=selected.size();
+    auto* cur=static_cast<uint8_t*>(pin770.base);
+    auto take=[&](uint64_t len) { auto* p=cur; cur+=len; return p; };
+    require770(cudaMemset(cur,0,b));
+    require770(cudaEventCreateWithFlags(&pin770.fence,cudaEventDisableTiming));
+    auto& v=pin770.view;
+    v.ways=uint32_t(plan770().ways782());
+    if (n<v.ways || n%v.ways) throw std::runtime_error("RI782 capacity mismatch");
+    v.mask=uint32_t(n/v.ways-1);
+    v.k=take(n*9216); v.v=take(n*9216);
+    v.tags=reinterpret_cast<Key770*>(take(n*24));
+    v.queue=reinterpret_cast<Pending770*>(take(4096*40));
+    v.stats=reinterpret_cast<unsigned long long*>(take(64));
+    for (auto* st:selected) {
+        st->pin_desc770=reinterpret_cast<uint64_t*>(take(16));
+        st->pin_epoch770=reinterpret_cast<uint64_t*>(take(8*st->pr_max_pages));
+        st->pin_binding770=pin770.owners.size()+1;
+        pin770.owners.emplace(st,st->pin_binding770);
+        rotate770<<<1,1>>>(pinned770(*st),pin770.stores,st->pin_binding770);
+        if (st->host_cold_end>st->cfg.sink_len)
+            stamps770<<<1,1>>>(pinned770(*st),nullptr,int((st->host_cold_end-st->cfg.sink_len)/64),true,pin770.stores);
+    }
+    v.mark=reinterpret_cast<uint32_t*>(take(n*4));
+    v.rr=reinterpret_cast<uint32_t*>(take(n));
+    v.plan=reinterpret_cast<int32_t*>(take(4096*4));
+    v.meta=reinterpret_cast<uint32_t*>(take(12));
+    require770(cudaDeviceSynchronize());
+    if (cur!=static_cast<uint8_t*>(pin770.base)+b) return false;
+    std::fprintf(stderr,"RI770_POOL bytes=%llu stores=%zu slots=%llu backend=flat_q4\n",
+        (unsigned long long)b,selected.size(),(unsigned long long)n);
+    return true;
+}
+bool splatResources812() {
+    const auto& x=haro::w9::policy();
+    if (x.ns && !haro_scaleshift_q4_on()) return false;
+    if ((x.share || x.fuse) && (!haro_lop3_kv::is_enabled() || !haro_lop3_kv::is_two_bit_bilinear())) return false;
+    if (x.fuse && (!haro_lop3_kv::is_coda_sticky() || haro_lop3_kv::timer_active())) return false;
+    if (x.share && !resource778("share812truetrue",reinterpret_cast<const void*>(haro_lop3_kv::haro_lop3_kv_leaf_2bit_0xEB_kernel<true,true,true>),
+        64,2304,2,256,0,false,false,nullptr)) return false;
+    if (x.share && !resource778("share812truefalse",reinterpret_cast<const void*>(haro_lop3_kv::haro_lop3_kv_leaf_2bit_0xEB_kernel<true,false,true>),
+        64,2304,2,256,0,false,false,nullptr)) return false;
+    if (x.fuse && !resource778("fuse812true",reinterpret_cast<const void*>(haro_lop3_kv::fusedLeaf812<true>),
+        128,8192,2,256,0,false,false,nullptr)) return false;
+    if (x.share && !resource778("share812falsetrue",reinterpret_cast<const void*>(haro_lop3_kv::haro_lop3_kv_leaf_2bit_0xEB_kernel<false,true,true>),
+        64,2304,2,256,0,false,false,nullptr)) return false;
+    if (x.share && !resource778("share812falsefalse",reinterpret_cast<const void*>(haro_lop3_kv::haro_lop3_kv_leaf_2bit_0xEB_kernel<false,false,true>),
+        64,2304,2,256,0,false,false,nullptr)) return false;
+    if (x.fuse && !resource778("fuse812false",reinterpret_cast<const void*>(haro_lop3_kv::fusedLeaf812<false>),
+        128,8192,2,256,0,false,false,nullptr)) return false;
+    if (x.fuse && !resource778("selector812",reinterpret_cast<const void*>(splat_pr_select_pages_v2_kernel<false,false,true>),
+        128,50192,2,256,40960,false,true,nullptr)) return false;
+    if (x.ns==8 && !resource778("splat_pr_attend_split_v2_ss_kernel<8,4,4,false>",reinterpret_cast<const void*>(splat_pr_attend_split_v2_ss_kernel<8,4,4,false>),
+        128,0,2,256,0,false,false,nullptr)) return false;
+    if (x.ns==8 && !resource778("splat_pr_attend_merge_kernel<8>",reinterpret_cast<const void*>(splat_pr_attend_merge_kernel<8>),
+        128,0,2,256,0,false,false,nullptr)) return false;
+    if (x.ns==16 && !resource778("splat_pr_attend_split_v2_ss_kernel<16,4,4,false>",reinterpret_cast<const void*>(splat_pr_attend_split_v2_ss_kernel<16,4,4,false>),
+        128,0,2,256,0,false,false,nullptr)) return false;
+    if (x.ns==16 && !resource778("splat_pr_attend_merge_kernel<16>",reinterpret_cast<const void*>(splat_pr_attend_merge_kernel<16>),
+        128,0,2,256,0,false,false,nullptr)) return false;
+    if (x.ns==32 && !resource778("splat_pr_attend_split_v2_ss_kernel<32,4,4,false>",reinterpret_cast<const void*>(splat_pr_attend_split_v2_ss_kernel<32,4,4,false>),
+        128,0,2,256,0,false,false,nullptr)) return false;
+    if (x.ns==32 && !resource778("splat_pr_attend_merge_kernel<32>",reinterpret_cast<const void*>(splat_pr_attend_merge_kernel<32>),
+        128,0,2,256,0,false,false,nullptr)) return false;
+    if (x.ns && x.ns!=8 && x.ns!=16 && x.ns!=32 && !resource778("split812",reinterpret_cast<const void*>(split812),
+        128,0,2,256,0,false,false,nullptr)) return false;
+    if (x.ns && x.ns!=8 && x.ns!=16 && x.ns!=32 && !resource778("merge812",reinterpret_cast<const void*>(merge812),
+        128,0,2,256,0,false,false,nullptr)) return false;
+    return true;
+}
+bool checkPools782() {
+    if (haro::w9::policy().slots) {
+        const auto v=haro_coda::get_view();
+        if (!v.cache_active || !v.rr || !v.batch_mark || !v.d_meta || !v.d_pending_n ||
+            !v.pending || !v.plan_slot || (uintptr_t(v.tags)&31u) ||
+            v.n_slots!=haro::w9::policy().slots || !haro::w9::quote.done) return false;
+    }
+    const auto pid=haro_coda::get_view();
+    const auto& v=pin770.view;
+    bool live=false;
+    if (pid.cache_active) {
+        if (!pid.tags || !pid.data_k || !pid.data_v || !pid.stats || pid.ways!=8 ||
+            pid.n_sets<1 || pid.n_slots!=8*pid.n_sets || pid.set_mask!=unsigned(pid.n_sets-1)) return false;
+        live=true;
+    }
+    if (pin770.base) {
+        if (!v.tags || !v.rr || v.ways!=8 || (uint64_t(v.mask)+1)*8!=plan770().slots) return false;
+        live=true;
+    }
+    std::fprintf(stderr,"RI782_POOLS ways=8 pid=%d pid_mask=%u pid_payload_B=%llu pinned=%llu pin_mask=%u pin_payload_B=%llu\n",
+        pid.n_slots,pid.set_mask,18432ull*pid.n_slots,
+        pin770.base?(unsigned long long)plan770().slots:0ull,v.mask,
+        pin770.base?18432ull*plan770().slots:0ull);
+    return live;
+}
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+static void report785();
+#endif
+void shutdown770() {
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    if(plan770().mma800 || plan770().quiet800() || plan770().parallel800) {
+        reportDecisions800();
+    }
+    if(routeCounts800) {
+        unsigned long long hits[3]{};
+        const bool ok=cudaDeviceSynchronize()==cudaSuccess &&
+            cudaMemcpy(hits,routeCounts800,sizeof hits,cudaMemcpyDeviceToHost)==cudaSuccess;
+        if(cudaFree(routeCounts800)!=cudaSuccess || !ok) fatal770=true;
+        routeCounts800=nullptr;
+        std::fprintf(stderr,"W7_ROUTE identity_heads=%llu lazy_rows=%llu retry_rows=%llu valid=%d\n",
+            hits[0],hits[1],hits[2],int(ok && !fatal770));
+    }
+    if (plan770().phase785()) report785();
+#endif
+    if (plan770().p2b()) {
+        const auto& p=played782;
+        haro_coda::CodaStatsSnapshot s{};
+        if (haro_coda::is_cache_active() && !haro_coda::snapshot_stats(s)) {
+            fatal770=true;
+            std::fprintf(stderr,"RI782 cache statistics unavailable\n");
+        }
+        std::fprintf(stderr,"RI782_TOTAL wire=%u pid=%llu pin=%llu coarse=%llu implicit=%llu halo=%llu k8=%llu pid_lookups=%llu pid_hits=%llu pid_misses=%llu pid_commits=%llu\n",
+            plan770().wire782(),p.pid,p.pin,p.coarse,p.all,p.halo,p.noop,
+            (unsigned long long)s.host_lookups,(unsigned long long)s.coda_hits,
+            (unsigned long long)s.coda_misses,(unsigned long long)s.coda_commits);
+    }
+    if (pin770.base) {
+        require770(cudaDeviceSynchronize());
+        reportPin770();
+        for (auto& entry:pin770.owners) {
+            auto& st=*const_cast<HaroSplatKvState*>(entry.first);
+            st.pin_desc770=nullptr; st.pin_epoch770=nullptr; st.pin_binding770=0;
+        }
+        require770(cudaEventDestroy(pin770.fence));
+        require770(cudaFree(pin770.base));
+        pin770=Pool770{};
+    }
+    if (plan770().p2()) {
+        const auto& e=played778;
+        const unsigned need=plan770().bits() & (2u|16u|32u|64u|256u);
+        std::fprintf(stderr,"RI778_TOTAL graph_requested=%u graph_effective=%u R=%llu K=%llu Z=%llu TC=%llu DOWN=%llu KV4=%llu K10=%llu tc_input_B=%llu reason=%s\n",
+            need,e.bits(),e.r,e.k,e.z,e.tc,e.down,e.q4,e.k10,e.tc_bytes,(e.bits()&need)==need?"DISPATCHED":"NOT_EXERCISED");
+    }
+    std::fprintf(stderr,"RI770_TOTAL requested=%u effective=%u pin_dispatch=%llu hc_first=%llu hc_second=%llu reason=%s\n",
+        plan770().mask,unsigned(!!pinCalls770)+8u*unsigned(!!(hc770[0]+hc770[1])),
+        (unsigned long long)pinCalls770,(unsigned long long)hc770[0],(unsigned long long)hc770[1],
+        ((plan770().pin()&&!pinCalls770)||(plan770().hc()&&(!hc770[0]||!hc770[1])))?"NOT_EXERCISED":"DISPATCHED");
+}
 static haro_coda::DeviceView r7f_view(const HaroSplatKvState& st) {
+    if (st.pin_desc770) return {}; // scoring always receives zero PID tags for flat mapped stores
     if (r7f_auto_coda && st.pr_pages_vram != nullptr) return {};
     auto view=haro_coda::get_view();
     view.deferred=st.private_flight;
@@ -9647,7 +10719,7 @@ uint64_t haro_splat_kv_state_init(int64_t max_cells, const QsaShapes& s, const H
                 st.pr_lop3_sticky_super_age = static_cast<uint8_t*>(take(hkv * (uint64_t) haro_lop3_kv::kMaxSuper64Smem * sizeof(uint8_t)));
             }
         }
-        haro_lop3_kv::ensure_timer();
+        if (!plan770().quiet800()) haro_lop3_kv::ensure_timer();
         static const int pages_vram_mode = [] {
             const char* v = std::getenv("HARO_SPLAT_PAGES_VRAM");
             return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
@@ -9805,6 +10877,11 @@ uint64_t haro_splat_kv_state_init(int64_t max_cells, const QsaShapes& s, const H
 }
 
 void haro_splat_kv_state_destroy(HaroSplatKvState& st) {
+    if (st.pin_desc770) {
+        if (cudaDeviceSynchronize()!=cudaSuccess) fatal770=true;
+        pin770.owners.erase(&st);
+        st.pin_desc770=nullptr; st.pin_epoch770=nullptr; st.pin_binding770=0;
+    }
     if (st.pr_shadow_prev_sel != nullptr) {
         cudaFree(st.pr_shadow_prev_sel);
         st.pr_shadow_prev_sel = nullptr;
@@ -9878,12 +10955,16 @@ int haro_splat_kv_place_pages_vram() {
     std::string where;   // per state: V (VRAM) or h (host), in placement order
     for (const PagesPending& e : g_pages_pending) {
         HaroSplatKvState& st = *e.st;
+        if (st.pin_desc770) throw std::runtime_error("RI770 drain and recapture before remap");
         const size_t plane = (size_t) st.n_head_kv * (size_t) st.pr_max_pages * (size_t) st.pr_host_page_bytes;
         const size_t total = plane * 2ull;
         size_t free_b = 0;
         bool ok = st.pr_host_pinned != nullptr && st.pr_pages_vram == nullptr &&
                   cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
                   (int64_t) free_b - (int64_t) total >= reserve_mib * 1048576ll;
+        // Triage only unplaced pages. Never migrate active data to pay for the pilot.
+        if (ok && pendingReservation770)
+            ok=free_b>total && free_b-total>pendingReservation770;
         if (ok) {
             void* d = nullptr;
             if (cudaMalloc(&d, total) == cudaSuccess &&
@@ -9925,6 +11006,7 @@ static uint64_t next_page_generation() {
 
 void haro_splat_kv_reset_cuda(HaroSplatKvState& st, void* stream) {
     if (!st.enabled || !st.d_counts) return;
+    rotateStore770(st,(cudaStream_t)stream);
     st.page_generation = next_page_generation();
     st.cow_origin=st.page_generation;
     st.cow_until=st.max_cells;
@@ -9969,7 +11051,7 @@ void haro_splat_kv_reset_cuda(HaroSplatKvState& st, void* stream) {
     splat_check("reset");
 }
 
-//, one inference process per arm. A device/stream change cannot
+// RI716, one inference process per arm. A device/stream change cannot
 // inherit ownership of the global stage or of a prefetched ticket. The
 // issuing stream orders both readers before reuse (including odd v4).
 static void ri716_owner(cudaStream_t cs) {
@@ -10027,6 +11109,32 @@ void haro_splat_kv_append_batch_cuda(const HaroSplatKvState& st, const float* k_
         st.hot_sink_k, st.hot_sink_v, st.hot_ring_k, st.hot_ring_v, st.hot_ring_surp,
         k_f32, v_f32, gdn_delta_sq, p0, T, st.cfg.sink_len, st.cfg.hot_cap, st.n_head_kv, st.head_dim);
     splat_check("append_batch");
+}
+
+// One check over the owner's whole window, before any writer. The last
+// live row, not the current 16-row strip, determines the required capacity.
+__global__ void ownership746(const int32_t* step,int stride,int n,const int32_t* cnt,
+                              int sink,int cap,int64_t pages) {
+    const int row=int(blockIdx.x)*blockDim.x+threadIdx.x;
+    if (row>=n) return;
+    const int pos=step[size_t(row)*stride+kStepPos];
+    if (pos<0) return;  // padded append rows have no writer
+    if (cnt[0]<0 || cnt[0]>pages || int64_t(cnt[0])*64+sink!=cnt[2] ||
+        pos==INT32_MAX || (pos>=sink && (pos<cnt[2] || int64_t(pos)+1-cnt[2]>cap)))
+        asm volatile("trap;");
+}
+void guard746(const HaroSplatKvState& st,const int32_t* step,int stride,int n,void* stream) {
+    if (!st.enabled || !st.cfg.page_router_host || st.private_flight || st.pr_shadow) return;
+    if (std::getenv("HARO_SPLAT_ATTEND_SHADOW") || std::getenv("HARO_SPLAT_SELECT_SHADOW")) return;
+    if (haro_splat_attend_splits()==8) {
+        const char* v2=std::getenv("HARO_SPLAT_ATTEND_V2");
+        if (r7f_v3(st) || (v2 && v2[0]=='0')) return; // unmodified NS8 controls
+    }
+    if (stride<=kStepPos || !step || n<1 || !st.d_counts || st.cfg.hot_cap<=0)
+        throw std::runtime_error("RI746 missing ownership");
+    ownership746<<<(unsigned(n)+127u)/128u,128,0,(cudaStream_t)stream>>>(step,stride,n,st.d_counts,
+        st.cfg.sink_len,st.cfg.hot_cap,st.pr_max_pages);
+    splat_check("RI746 ownership");
 }
 
 void haro_splat_kv_append_steps_cuda(const HaroSplatKvState& st, const float* k_f32, const float* v_f32,
@@ -10159,6 +11267,12 @@ int haro_splat_kv_compress_ready_cuda(HaroSplatKvState& st, int64_t seq_len, voi
         }
         // D-E1-7 (merge-back of det-sum + stats): ordered sums, default ON.
         // HARO_SPLAT_DET_SUM=0 / HARO_SPLAT_DET_STATS=0 restore the float atomics.
+        if (st.pin_desc770) {
+            if (st.private_flight || n_ready>st.pr_max_pages-old_pages) throw std::runtime_error("RI770 write extent");
+            waitBank770(cs);
+            stamps770<<<1,1,0,cs>>>(pinned770(st),st.d_counts,n_ready,false,pin770.stores);
+            splat_check("pin_revoke770");
+        }
         static const bool det_sum_on = [] { const char* e = std::getenv("HARO_SPLAT_DET_SUM"); return !(e && e[0] == '0'); }();
         static const bool det_stats_on = [] { const char* e = std::getenv("HARO_SPLAT_DET_STATS"); return !(e && e[0] == '0'); }();
         const float* surp_in = st.cfg.gdn_spillover ? st.hot_ring_surp : nullptr;
@@ -10222,8 +11336,13 @@ int haro_splat_kv_compress_ready_cuda(HaroSplatKvState& st, int64_t seq_len, voi
                 st.pr_spill_pages, st.pr_spill_vals);
             splat_check("pr_update_spill");
         }
+        if (st.pin_desc770) {
+            stamps770<<<1,1,0,cs>>>(pinned770(st),st.d_counts,n_ready,true,pin770.stores);
+            splat_check("pin_publish770");
+        }
         splat_pr_advance_kernel<<<1, 1, 0, cs>>>(st.d_counts, n_ready);
         splat_check("pr_advance");
+        if (st.pin_desc770) sealBank770(cs);
         if (haro_lop3_kv::is_enabled() && st.pr_lop3_leaf_sig != nullptr) {
             const dim3 grid_sig((unsigned) n_ready, (unsigned) st.n_head_kv, 1u);
             haro_lop3_kv::haro_lop3_kv_build_sigs_kernel<<<grid_sig, 256u, 0, cs>>>(
@@ -10414,6 +11533,7 @@ bool haro_splat_kv_ckpt_restore(HaroSplatKvState& st, int64_t tokens, const uint
     SplatCkptLayout L;
     std::memcpy(&L.h, in, sizeof(SplatCkptHead));
     if (!splat_ckpt_layout(st, tokens, L.h.cold_end, L.h.n_pages, L, why)) return false;
+    rotateStore770(st,nullptr);
     const uint64_t row = (uint64_t) st.n_head_kv * (uint64_t) st.head_dim;
     const bool ok_ring = splat_ring_runs(L.h, [&](int64_t slot, int64_t at, int64_t cnt) {
         const size_t b = (size_t) ((uint64_t) cnt * row * sizeof(uint16_t));
@@ -10448,12 +11568,16 @@ bool haro_splat_kv_ckpt_restore(HaroSplatKvState& st, int64_t tokens, const uint
     st.host_cold_end = L.h.cold_end;
     st.cow_origin=next_page_generation();
     st.cow_until=st.max_cells;
+    if (st.pin_desc770) {
+        stamps770<<<1,1>>>(pinned770(st),nullptr,int(L.h.n_pages),true,pin770.stores);
+        sealBank770(nullptr);
+    }
     return true;
 }
 
 bool haro_splat_kv_copy_state_cuda(const HaroSplatKvState& src, HaroSplatKvState& dst, int64_t upto, void* stream) {
     if (!src.enabled || !dst.enabled) return false;
-    // (Gate #141): reject geometry/mode mismatch or self-alias before mutating dst.
+    // RI-654 (Gate #141): reject geometry/mode mismatch or self-alias before mutating dst.
     if (src.n_head_kv != dst.n_head_kv || src.head_dim != dst.head_dim ||
         src.cfg.page_router_host != dst.cfg.page_router_host || src.cfg.sink_len != dst.cfg.sink_len) {
         return false;
@@ -10466,6 +11590,10 @@ bool haro_splat_kv_copy_state_cuda(const HaroSplatKvState& src, HaroSplatKvState
             (c>upto && c!=src.cfg.sink_len) || (c-src.cfg.sink_len)%64 ||
             (c-src.cfg.sink_len)/64>dst.pr_max_pages || upto-c>src.cfg.hot_cap ||
             upto-c>dst.cfg.hot_cap) return false;
+    }
+    if (dst.pin_desc770 || src.pin_desc770) {
+        require770(cudaDeviceSynchronize()); // host memcpy below also needs reader quiescence
+        rotateStore770(dst,static_cast<cudaStream_t>(stream));
     }
     dst.page_generation = next_page_generation();
     dst.cow_origin=0;
@@ -10589,7 +11717,7 @@ bool haro_splat_kv_copy_state_cuda(const HaroSplatKvState& src, HaroSplatKvState
                 }
             }
         }
-        // (Gate #138): copy all 8 enabled LOP3.LUT page-scorer fields before fence/certify
+        // RI-649 (Gate #138): copy all 8 enabled LOP3.LUT page-scorer fields before fence/certify
         // so copy_to_slot/copy_from_slot never leaves stale routing signatures or sticky ages.
         {
             const bool src_lop3 = (src.pr_lop3_leaf_sig != nullptr);
@@ -10615,7 +11743,7 @@ bool haro_splat_kv_copy_state_cuda(const HaroSplatKvState& src, HaroSplatKvState
                 const bool src_st = (src.pr_lop3_sticky_super_age != nullptr);
                 const bool dst_st = (dst.pr_lop3_sticky_super_age != nullptr);
                 if (src_st != dst_st) return false;
-                // fail closed instead of silently truncating live cold LOP3 pages/super64 groups
+                // RI-654: fail closed instead of silently truncating live cold LOP3 pages/super64 groups
                 // before cudaStreamSynchronize(cs) and the CoW early return.
                 const int64_t live_cold_toks = std::max<int64_t>(0, std::min<int64_t>(upto, src.host_cold_end) - src.cfg.sink_len);
                 const int64_t need_pages = (live_cold_toks + kSplatRouterPageTok - 1) / kSplatRouterPageTok;
@@ -10709,6 +11837,12 @@ bool haro_splat_kv_copy_state_cuda(const HaroSplatKvState& src, HaroSplatKvState
             }
         }
         else return true;  // no exact page payload copied: no reusable prefix
+        if (dst.pin_desc770) {
+            const int64_t sealed=(dst.host_cold_end-dst.cfg.sink_len)/kSplatRouterPageTok;
+            if (sealed<0 || sealed>np || sealed>INT32_MAX) return false;
+            stamps770<<<1,1,0,cs>>>(pinned770(dst),nullptr,int(sealed),true,pin770.stores);
+            sealBank770(cs);
+        }
         return certify();
     }
     // Pure-VRAM Splat-KV copy
@@ -10823,7 +11957,7 @@ __global__ void __launch_bounds__(256, 2) splat_pr_gather_pcie_dedup_coda_kernel
 
     const int32_t pid = (pid_dev != nullptr && pg >= 0 && pg < pr_max_pages)
         ? pid_dev[(size_t) h_kv * (size_t) pr_max_pages + (size_t) pg] : 0;
-    const int coda_slot = haro_coda::probe_slot(coda, pid);
+    const int coda_slot = haro_coda::collective782(coda, pid, &s_hit);
     if (coda_slot >= 0) {
         const uint4* ck = reinterpret_cast<const uint4*>(coda.data_k + (size_t) coda_slot * haro_coda::kSlotPlaneBytes);
         const uint4* cv = reinterpret_cast<const uint4*>(coda.data_v + (size_t) coda_slot * haro_coda::kSlotPlaneBytes);
@@ -10871,7 +12005,7 @@ __global__ void __launch_bounds__(256, 2) splat_pr_gather_pcie_dedup_coda_kernel
 }
 
 
-// VM r75 + r106 CoDA: Zero-Copy VRAM + CoDA Prefix-Reuse + Zero-Dup-Fill Gather producing CascSrc[].
+// VM r75 + r106 RI-358b CoDA: Zero-Copy VRAM + CoDA Prefix-Reuse + Zero-Dup-Fill Gather producing CascSrc[].
 template<bool PF, bool EF>
 __global__ void __launch_bounds__(256, 2) splat_pr_gather_pcie_dedup_ind_kernel(
     const uint8_t* __restrict__ pr_host_k_dev,
@@ -10968,7 +12102,7 @@ __global__ void __launch_bounds__(256, 2) splat_pr_gather_pcie_dedup_ind_kernel(
 
     const int32_t pid = (pid_dev != nullptr && pg >= 0 && pg < pr_max_pages)
         ? pid_dev[(size_t) h_kv * (size_t) pr_max_pages + (size_t) pg] : 0;
-    const int coda_slot = haro_coda::probe_slot(coda, pid);
+    const int coda_slot = haro_coda::collective782(coda, pid, &s_hit);
     if (coda_slot >= 0) {
         if (tid == 0) {
             src_out[flat] = CascSrc{
@@ -11107,7 +12241,7 @@ __global__ void __launch_bounds__(256, 2) splat_pr_gather_pcie_dedup_ind_coda_ke
 
     const int32_t pid = (pid_dev != nullptr && pg >= 0 && pg < pr_max_pages)
         ? pid_dev[(size_t) h_kv * (size_t) pr_max_pages + (size_t) pg] : 0;
-    const int coda_slot = haro_coda::probe_slot(coda, pid);
+    const int coda_slot = haro_coda::collective782(coda, pid, &s_hit);
     if (coda_slot >= 0) {
         if (tid == 0) {
             src_out[flat] = CascSrc{
@@ -11307,28 +12441,132 @@ bool haro_splat_cow_device_store(const HaroSplatKvState& st) {
         st.pr_host_v_dev==st.pr_host_k_dev+size_t(st.n_head_kv)*st.pr_max_pages*st.pr_host_page_bytes;
 }
 
+// Host-only immutable decisions. A zero cap denotes IMPLICIT_ALL, never an
+// empty list. The dynamic device count is deliberately absent from this key.
+struct Route782 {
+    int cap, active, physical, anchors, extra;
+    bool implicit, sticky, early, coverage;
+};
+static Route782 resolve782(const HaroSplatKvState& st,bool two,bool sticky) {
+    const auto& p=plan770();
+    const bool extent=st.pr_max_pages>0 && st.pr_max_super64>0 &&
+        st.pr_max_super64==(st.pr_max_pages+63)/64;
+    // The qualified implicit experiment covers <=4M. Larger stores use
+    // their stock route without changing admission or the configured context.
+    const bool ok=two && extent && p.coverage782() &&
+        (!p.implicit782() || st.pr_max_super64<=1024);
+    const int cap=ok ? p.cap782() : two ? haro_lop3_kv::eff_super_topk() : haro_lop3_kv::super_topk();
+    const bool late=p.halo782() && st.cfg.router_topk_pages>=16 &&
+        st.cfg.router_halo && st.cfg.pr_fair_head;
+    return {cap,two?haro_lop3_kv::eff_active_splits():haro_lop3_kv::active_splits(),
+        kSplatDecodeSplits,late?p.halo782():0,late?p.extra782():0,ok && p.implicit782(),
+        sticky,p.route() && extent && cap>0,ok};
+}
+static void bind782(const HaroSplatKvState&,const PrGlobalStage&,const Route782&,
+                    const float*,cudaStream_t,int,int,bool,bool);
 static void pr_router_phase(const HaroSplatKvState& st, const float* qb, int nb, int r0, const QsaShapes& s,
-                            PrGlobalStage& G, cudaStream_t cs) {
+                            PrGlobalStage& G, cudaStream_t cs,const int32_t* post785=nullptr) {
     const float* p_surp = st.cfg.gdn_spillover ? st.pr_page_surp : nullptr;
     const float* t_surp = st.cfg.gdn_spillover ? st.pr_tree_surp : nullptr;
     const float* s_stats = st.cfg.gdn_spillover ? st.pr_surp_stats : nullptr;
     const float gw = st.cfg.gdn_spillover ? st.cfg.gdn_weight : 0.0f;
     const bool time_scan = haro_lop3_kv::timer_active();
     const bool use_lop3 = haro_lop3_kv::is_enabled() && st.pr_lop3_leaf_sig != nullptr;
-    const bool use_sticky = use_lop3 && haro_lop3_kv::is_coda_sticky();
+    const bool use_sticky = use_lop3 && !plan770().copy785() && haro_lop3_kv::is_coda_sticky();
     const bool use_2bit = use_lop3 && haro_lop3_kv::is_two_bit_bilinear() &&
                           st.pr_lop3_leaf_mag != nullptr && st.pr_lop3_super_or_m != nullptr;
     const bool use_ef = haro_coda::is_l2_evict_first();
+    static const bool sel_v2 = [] {
+        const char* v = std::getenv("HARO_SPLAT_SELECT_V2");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    static const bool sel_shadow = [] {
+        const char* v = std::getenv("HARO_SPLAT_SELECT_SHADOW");
+        return v != nullptr && v[0] == '1';
+    }();
+    const int sel_bm_words = (int) ((st.pr_max_pages + 31) / 32);
+    const bool use_sel_v2 = sel_v2 && sel_bm_words * 4 <= kSplatSelV2MaxBitmapBytes;
+    const auto route782=resolve782(st,use_2bit,use_sticky);
+    const bool late782=route782.anchors && use_sel_v2 && sel_bm_words>0 && !sel_shadow;
+    if (plan770().p2b() && ((plan770().coverage782() && (!use_2bit || (!route782.coverage && st.pr_max_super64<=1024))) ||
+        (route782.anchors && !late782) || (route782.coverage && (!st.d_counts ||
+        !st.pr_lop3_super_or || !st.pr_lop3_super_and || !st.pr_lop3_super_sig ||
+        (use_sticky && !st.pr_lop3_sticky_super_age) || route782.active<1 || route782.active>route782.physical || st.n_head_kv!=2 ||
+        s.n_head!=16 || !G.cand_id || !G.cand_val || !G.sel_ids || (!route782.implicit && !G.tree_sel_ids)))))
+        throw std::runtime_error("RI782 inconsistent Splat route");
+    const bool route778=Scope770::active() && route782.early && where778().layer>=0 &&
+        use_2bit && use_sel_v2 && sel_bm_words>0 && st.cfg.pr_fair_head && !st.private_flight &&
+        !st.pr_shadow && !time_scan && s.n_head==16 && st.n_head_kv==2 && nb>0 && st.d_counts &&
+        st.pr_max_super64>0 && st.pr_lop3_super_or && st.pr_lop3_super_and && st.pr_lop3_super_sig &&
+        G.tree_sel_ids && G.cand_id && G.cand_val && G.sel_ids &&
+        (!use_sticky || st.pr_lop3_sticky_super_age) &&
+        (!st.cfg.gdn_spillover || (st.pr_lop3_super_surp && s_stats && st.pr_spill_pages && st.pr_spill_vals));
+    if (plan770().route() && Scope770::active() && !route778)
+        veto800((1u<<14) | (unsigned(time_scan)<<15) | (unsigned(!route782.early)<<16) |
+                (unsigned(!use_sel_v2 || sel_bm_words<=0 || !st.cfg.pr_fair_head)<<17) |
+                (unsigned(st.private_flight || st.pr_shadow)<<18) |
+                (unsigned(!st.d_counts || !G.tree_sel_ids || !G.cand_id || !G.cand_val || !G.sel_ids)<<19));
+    if ((plan770().p2b() || plan770().phase785()) && Scope770::active())
+        bind782(st,G,route782,qb,cs,nb,r0,route778,late782);
+    if (route778) {
+        const auto track=[](const auto& f){watch770(&f,sizeof(f));};
+        track(st.cfg); track(st.d_counts); track(st.pr_lop3_super_or); track(st.pr_lop3_super_and);
+        track(st.pr_lop3_super_sig); track(st.pr_lop3_super_or_m); track(st.pr_lop3_super_surp);
+        track(st.pr_lop3_leaf_sig); track(st.pr_lop3_leaf_mag); track(st.pr_lop3_sticky_super_age);
+        track(st.pr_spill_pages); track(st.pr_spill_vals); track(st.pr_surp_stats);
+        call778(2,nb,2,{uintptr_t(cs),uintptr_t(qb),uintptr_t(r0),uintptr_t(st.pr_max_super64),
+            uintptr_t(G.tree_sel_ids),uintptr_t(G.cand_val),uintptr_t(G.cand_id),uintptr_t(G.sel_ids),
+            uintptr_t(G.core_ids),uintptr_t(sel_bm_words),uintptr_t(use_sticky),uintptr_t(use_ef),
+            uintptr_t(route782.cap),uintptr_t(haro_lop3_kv::eff_active_splits())});
+    }
     if (time_scan) haro_lop3_kv::haro_qsa_scan_begin_kernel<<<1u, 32u, 0, cs>>>(haro_lop3_kv::timer_buf());
 
+    if (haro::w9::policy().generation && !plan770().p2b() && !plan770().phase785() &&
+        Scope770::active()) bind782(st,G,route782,qb,cs,nb,r0,route778,late782);
+    enum class Leaf812 { Stock,Shared,Fused };
+    const auto& opt812=haro::w9::policy();
+    const bool leaf812=(opt812.share || opt812.fuse) && use_2bit && s.n_head==16 && st.n_head_kv==2 &&
+        st.head_dim==256 && st.pr_max_pages>0 && st.pr_max_pages<=INT32_MAX &&
+        route782.active>=1 && route782.active<=kSplatDecodeSplits && nb>0 &&
+        st.d_counts && G.cand_id && G.cand_val && (G.tree_sel_ids || route782.implicit);
+    const Leaf812 path812=leaf812 && opt812.share ? Leaf812::Shared :
+        leaf812 && opt812.fuse && !time_scan && use_sticky && !route782.implicit &&
+        !route782.early && !route778 && !late782 && !st.pr_quad_u_i4 && !st.pr_quad_meta &&
+        !st.pr_use_q3 && !st.private_flight && !st.pr_shadow && use_sel_v2 && !sel_shadow &&
+        st.pr_mu_k && st.pr_mu_v && st.pr_var_k && st.pr_sum_k && sel_bm_words>0 ?
+        Leaf812::Fused : Leaf812::Stock;
+    if (opt812.generation && Scope770::active()) {
+        // The immutable policy, existing live782 bindings and lane image own replay.
+        watch770(&opt812,sizeof opt812);
+        record770({81201u,uintptr_t(opt812.dev),uintptr_t(opt812.generation),
+            uintptr_t(opt812.sm),opt812.stream_key,uintptr_t(opt812.share),uintptr_t(opt812.fuse),
+            uintptr_t(opt812.ns),uintptr_t(opt812.down),uintptr_t(opt812.slots),uintptr_t(opt812.lm),
+            uintptr_t(opt812.wide),uintptr_t(opt812.draft),uintptr_t(opt812.suffix),
+            uintptr_t(path812),uintptr_t(route782.active),uintptr_t(route782.implicit),
+            uintptr_t(splits812()),uintptr_t(primary812(G.max_hkv)),uintptr_t(st.pr_use_q3),
+            uintptr_t(nb),uintptr_t(r0),uintptr_t(cs),uintptr_t(G.att_scratch),uintptr_t(G.base),
+            uintptr_t(G.epoch746),uintptr_t(st.pr_quad_u_i4),uintptr_t(st.pr_quad_meta)});
+    }
+    if ((opt812.share || opt812.fuse) && path812==Leaf812::Stock)
+        haro::w9::witness(opt812.share?haro::w9::Share:haro::w9::Fuse,nb,cs,false);
     if (use_lop3) {
-        const int sup_k = use_2bit ? haro_lop3_kv::eff_super_topk() : haro_lop3_kv::super_topk();
-        const int act_sp = use_2bit ? haro_lop3_kv::eff_active_splits() : haro_lop3_kv::active_splits();
+        const int sup_k=route782.cap, act_sp=route782.active;
         const haro_coda::DeviceView coda_scan = r7f_view(st);
-        const int32_t* pid_scan = haro_cow::pid_dev(st);
+        const int32_t* pid_scan = st.pin_desc770 ? nullptr : haro_cow::pid_dev(st);
         const dim3 grid_c5((unsigned) nb, (unsigned) st.n_head_kv, 1u);
         if (use_2bit) {
+            if (!route782.implicit) {
             if (use_sticky) {
+                if (route778) {
+                haro_lop3_kv::haro_lop3_kv_super_2bit_bilinear_kernel<true,true><<<grid_c5, 256u, 0, cs>>>(
+                    qb, st.pr_lop3_super_or, st.pr_lop3_super_and, st.pr_lop3_super_sig, st.pr_lop3_super_or_m,
+                    st.cfg.gdn_spillover ? st.pr_lop3_super_surp : nullptr, s_stats, st.d_counts,
+                    st.pr_lop3_sticky_super_age,
+                    nb, (int) s.n_head, st.n_head_kv, st.pr_max_super64,
+                    sup_k, gw, st.cfg.recency_bias, st.cfg.cold_nope,
+                    haro_lop3_kv::dz_lo_alpha(), haro_lop3_kv::dz_hi_alpha(), haro_lop3_kv::super_sticky_bonus(),
+                    G.tree_sel_ids,st.pr_max_pages,routeCounts800);
+                } else
                 haro_lop3_kv::haro_lop3_kv_super_2bit_bilinear_kernel<true><<<grid_c5, 256u, 0, cs>>>(
                     qb, st.pr_lop3_super_or, st.pr_lop3_super_and, st.pr_lop3_super_sig, st.pr_lop3_super_or_m,
                     st.cfg.gdn_spillover ? st.pr_lop3_super_surp : nullptr, s_stats, st.d_counts,
@@ -11336,8 +12574,18 @@ static void pr_router_phase(const HaroSplatKvState& st, const float* qb, int nb,
                     nb, (int) s.n_head, st.n_head_kv, st.pr_max_super64,
                     sup_k, gw, st.cfg.recency_bias, st.cfg.cold_nope,
                     haro_lop3_kv::dz_lo_alpha(), haro_lop3_kv::dz_hi_alpha(), haro_lop3_kv::super_sticky_bonus(),
-                    G.tree_sel_ids);
+                    G.tree_sel_ids,st.pr_max_pages);
             } else {
+                if (route778) {
+                haro_lop3_kv::haro_lop3_kv_super_2bit_bilinear_kernel<false,true><<<grid_c5, 256u, 0, cs>>>(
+                    qb, st.pr_lop3_super_or, st.pr_lop3_super_and, st.pr_lop3_super_sig, st.pr_lop3_super_or_m,
+                    st.cfg.gdn_spillover ? st.pr_lop3_super_surp : nullptr, s_stats, st.d_counts,
+                    nullptr,
+                    nb, (int) s.n_head, st.n_head_kv, st.pr_max_super64,
+                    sup_k, gw, st.cfg.recency_bias, st.cfg.cold_nope,
+                    0.0f, haro_lop3_kv::dz_hi_alpha(), 0.0f,
+                    G.tree_sel_ids,st.pr_max_pages,routeCounts800);
+                } else
                 haro_lop3_kv::haro_lop3_kv_super_2bit_bilinear_kernel<false><<<grid_c5, 256u, 0, cs>>>(
                     qb, st.pr_lop3_super_or, st.pr_lop3_super_and, st.pr_lop3_super_sig, st.pr_lop3_super_or_m,
                     st.cfg.gdn_spillover ? st.pr_lop3_super_surp : nullptr, s_stats, st.d_counts,
@@ -11345,9 +12593,10 @@ static void pr_router_phase(const HaroSplatKvState& st, const float* qb, int nb,
                     nb, (int) s.n_head, st.n_head_kv, st.pr_max_super64,
                     sup_k, gw, st.cfg.recency_bias, st.cfg.cold_nope,
                     0.0f, haro_lop3_kv::dz_hi_alpha(), 0.0f,
-                    G.tree_sel_ids);
+                    G.tree_sel_ids,st.pr_max_pages);
             }
             splat_check("lop3_kv_super_2bit_bilinear");
+            }
         } else if (use_sticky) {
             haro_lop3_kv::haro_lop3_kv_super_0xC5_kernel<true><<<grid_c5, 256u, 0, cs>>>(
                 qb, st.pr_lop3_super_or, st.pr_lop3_super_and, st.pr_lop3_super_sig,
@@ -11371,12 +12620,103 @@ static void pr_router_phase(const HaroSplatKvState& st, const float* qb, int nb,
         }
 
         const dim3 grid_c3((unsigned) kSplatDecodeSplits, (unsigned) (nb * st.n_head_kv), 1u);
-        const int32_t* coda_tags_scan = coda_scan.cache_active ? coda_scan.tags : nullptr;
+        const int32_t* coda_tags_scan = post785 ? post785 : coda_scan.cache_active ? coda_scan.tags : nullptr;
+        if (path812==Leaf812::Fused) {
+            const dim3 grid812(unsigned(act_sp),unsigned(nb*st.n_head_kv),1u);
+            if (use_ef) {
+                haro_lop3_kv::fusedLeaf812<true><<<grid812, 256u, 0, cs>>>(
+                    qb, st.pr_lop3_leaf_sig, st.pr_lop3_leaf_mag, p_surp, s_stats, st.d_counts, G.tree_sel_ids,
+                    use_sticky ? pid_scan : nullptr, use_sticky ? coda_tags_scan : nullptr, coda_scan.set_mask, coda_scan.ways,
+                    nb, (int) s.n_head, st.n_head_kv, st.pr_max_pages,
+                    act_sp, gw, st.cfg.recency_bias, st.cfg.cold_nope,
+                    use_sticky ? haro_lop3_kv::dz_lo_alpha() : 0.0f, haro_lop3_kv::dz_hi_alpha(),
+                    use_sticky ? haro_lop3_kv::sticky_mask() : 0u,
+                    G.cand_val,G.cand_id,st.pr_mu_k,st.pr_mu_v,st.pr_var_k,st.pr_sum_k,
+                    st.cfg.router_z,st.cfg.pr_fair_head,haro_lop3_kv::coda_margin());
+            } else {
+                haro_lop3_kv::fusedLeaf812<false><<<grid812, 256u, 0, cs>>>(
+                    qb, st.pr_lop3_leaf_sig, st.pr_lop3_leaf_mag, p_surp, s_stats, st.d_counts, G.tree_sel_ids,
+                    use_sticky ? pid_scan : nullptr, use_sticky ? coda_tags_scan : nullptr, coda_scan.set_mask, coda_scan.ways,
+                    nb, (int) s.n_head, st.n_head_kv, st.pr_max_pages,
+                    act_sp, gw, st.cfg.recency_bias, st.cfg.cold_nope,
+                    use_sticky ? haro_lop3_kv::dz_lo_alpha() : 0.0f, haro_lop3_kv::dz_hi_alpha(),
+                    use_sticky ? haro_lop3_kv::sticky_mask() : 0u,
+                    G.cand_val,G.cand_id,st.pr_mu_k,st.pr_mu_v,st.pr_var_k,st.pr_sum_k,
+                    st.cfg.router_z,st.cfg.pr_fair_head,haro_lop3_kv::coda_margin());
+            }
+            splat_check("fusedLeaf812");
+            haro::w9::witness(haro::w9::Fuse,nb,cs);
+        } else {
+        if (path812==Leaf812::Shared) {
+            if (route782.implicit) {
+            if (use_ef) {
+                haro_lop3_kv::haro_lop3_kv_leaf_2bit_0xEB_kernel<true,true,true><<<grid_c3, 256u, 0, cs>>>(
+                    qb, st.pr_lop3_leaf_sig, st.pr_lop3_leaf_mag, p_surp, s_stats, st.d_counts, nullptr,
+                    use_sticky ? pid_scan : nullptr, use_sticky ? coda_tags_scan : nullptr, coda_scan.set_mask, coda_scan.ways,
+                    nb, (int) s.n_head, st.n_head_kv, st.pr_max_pages,
+                    act_sp, gw, st.cfg.recency_bias, st.cfg.cold_nope,
+                    use_sticky ? haro_lop3_kv::dz_lo_alpha() : 0.0f, haro_lop3_kv::dz_hi_alpha(),
+                    use_sticky ? haro_lop3_kv::sticky_mask() : 0u,
+                    G.cand_val, G.cand_id);
+            } else {
+                haro_lop3_kv::haro_lop3_kv_leaf_2bit_0xEB_kernel<false,true,true><<<grid_c3, 256u, 0, cs>>>(
+                    qb, st.pr_lop3_leaf_sig, st.pr_lop3_leaf_mag, p_surp, s_stats, st.d_counts, nullptr,
+                    use_sticky ? pid_scan : nullptr, use_sticky ? coda_tags_scan : nullptr, coda_scan.set_mask, coda_scan.ways,
+                    nb, (int) s.n_head, st.n_head_kv, st.pr_max_pages,
+                    act_sp, gw, st.cfg.recency_bias, st.cfg.cold_nope,
+                    use_sticky ? haro_lop3_kv::dz_lo_alpha() : 0.0f, haro_lop3_kv::dz_hi_alpha(),
+                    use_sticky ? haro_lop3_kv::sticky_mask() : 0u,
+                    G.cand_val, G.cand_id);
+            }
+            } else
+            if (use_ef) {
+                haro_lop3_kv::haro_lop3_kv_leaf_2bit_0xEB_kernel<true,false,true><<<grid_c3, 256u, 0, cs>>>(
+                    qb, st.pr_lop3_leaf_sig, st.pr_lop3_leaf_mag, p_surp, s_stats, st.d_counts, G.tree_sel_ids,
+                    use_sticky ? pid_scan : nullptr, use_sticky ? coda_tags_scan : nullptr, coda_scan.set_mask, coda_scan.ways,
+                    nb, (int) s.n_head, st.n_head_kv, st.pr_max_pages,
+                    act_sp, gw, st.cfg.recency_bias, st.cfg.cold_nope,
+                    use_sticky ? haro_lop3_kv::dz_lo_alpha() : 0.0f, haro_lop3_kv::dz_hi_alpha(),
+                    use_sticky ? haro_lop3_kv::sticky_mask() : 0u,
+                    G.cand_val, G.cand_id);
+            } else {
+                haro_lop3_kv::haro_lop3_kv_leaf_2bit_0xEB_kernel<false,false,true><<<grid_c3, 256u, 0, cs>>>(
+                    qb, st.pr_lop3_leaf_sig, st.pr_lop3_leaf_mag, p_surp, s_stats, st.d_counts, G.tree_sel_ids,
+                    use_sticky ? pid_scan : nullptr, use_sticky ? coda_tags_scan : nullptr, coda_scan.set_mask, coda_scan.ways,
+                    nb, (int) s.n_head, st.n_head_kv, st.pr_max_pages,
+                    act_sp, gw, st.cfg.recency_bias, st.cfg.cold_nope,
+                    use_sticky ? haro_lop3_kv::dz_lo_alpha() : 0.0f, haro_lop3_kv::dz_hi_alpha(),
+                    use_sticky ? haro_lop3_kv::sticky_mask() : 0u,
+                    G.cand_val, G.cand_id);
+            }
+            splat_check("lop3_kv_leaf_2bit_0xEB");
+            haro::w9::witness(haro::w9::Share,nb,cs);
+        } else
         if (use_2bit) {
+            if (route782.implicit) {
+            if (use_ef) {
+                haro_lop3_kv::haro_lop3_kv_leaf_2bit_0xEB_kernel<true,true><<<grid_c3, 256u, 0, cs>>>(
+                    qb, st.pr_lop3_leaf_sig, st.pr_lop3_leaf_mag, p_surp, s_stats, st.d_counts, nullptr,
+                    use_sticky ? pid_scan : nullptr, use_sticky ? coda_tags_scan : nullptr, coda_scan.set_mask, coda_scan.ways,
+                    nb, (int) s.n_head, st.n_head_kv, st.pr_max_pages,
+                    act_sp, gw, st.cfg.recency_bias, st.cfg.cold_nope,
+                    use_sticky ? haro_lop3_kv::dz_lo_alpha() : 0.0f, haro_lop3_kv::dz_hi_alpha(),
+                    use_sticky ? haro_lop3_kv::sticky_mask() : 0u,
+                    G.cand_val, G.cand_id);
+            } else {
+                haro_lop3_kv::haro_lop3_kv_leaf_2bit_0xEB_kernel<false,true><<<grid_c3, 256u, 0, cs>>>(
+                    qb, st.pr_lop3_leaf_sig, st.pr_lop3_leaf_mag, p_surp, s_stats, st.d_counts, nullptr,
+                    use_sticky ? pid_scan : nullptr, use_sticky ? coda_tags_scan : nullptr, coda_scan.set_mask, coda_scan.ways,
+                    nb, (int) s.n_head, st.n_head_kv, st.pr_max_pages,
+                    act_sp, gw, st.cfg.recency_bias, st.cfg.cold_nope,
+                    use_sticky ? haro_lop3_kv::dz_lo_alpha() : 0.0f, haro_lop3_kv::dz_hi_alpha(),
+                    use_sticky ? haro_lop3_kv::sticky_mask() : 0u,
+                    G.cand_val, G.cand_id);
+            }
+            } else
             if (use_ef) {
                 haro_lop3_kv::haro_lop3_kv_leaf_2bit_0xEB_kernel<true><<<grid_c3, 256u, 0, cs>>>(
                     qb, st.pr_lop3_leaf_sig, st.pr_lop3_leaf_mag, p_surp, s_stats, st.d_counts, G.tree_sel_ids,
-                    use_sticky ? pid_scan : nullptr, use_sticky ? coda_tags_scan : nullptr, coda_scan.set_mask,
+                    use_sticky ? pid_scan : nullptr, use_sticky ? coda_tags_scan : nullptr, coda_scan.set_mask, coda_scan.ways,
                     nb, (int) s.n_head, st.n_head_kv, st.pr_max_pages,
                     act_sp, gw, st.cfg.recency_bias, st.cfg.cold_nope,
                     use_sticky ? haro_lop3_kv::dz_lo_alpha() : 0.0f, haro_lop3_kv::dz_hi_alpha(),
@@ -11385,7 +12725,7 @@ static void pr_router_phase(const HaroSplatKvState& st, const float* qb, int nb,
             } else {
                 haro_lop3_kv::haro_lop3_kv_leaf_2bit_0xEB_kernel<false><<<grid_c3, 256u, 0, cs>>>(
                     qb, st.pr_lop3_leaf_sig, st.pr_lop3_leaf_mag, p_surp, s_stats, st.d_counts, G.tree_sel_ids,
-                    use_sticky ? pid_scan : nullptr, use_sticky ? coda_tags_scan : nullptr, coda_scan.set_mask,
+                    use_sticky ? pid_scan : nullptr, use_sticky ? coda_tags_scan : nullptr, coda_scan.set_mask, coda_scan.ways,
                     nb, (int) s.n_head, st.n_head_kv, st.pr_max_pages,
                     act_sp, gw, st.cfg.recency_bias, st.cfg.cold_nope,
                     use_sticky ? haro_lop3_kv::dz_lo_alpha() : 0.0f, haro_lop3_kv::dz_hi_alpha(),
@@ -11397,7 +12737,7 @@ static void pr_router_phase(const HaroSplatKvState& st, const float* qb, int nb,
             if (use_ef) {
                 haro_lop3_kv::haro_lop3_kv_leaf_0xEB_kernel<true><<<grid_c3, 256u, 0, cs>>>(
                     qb, st.pr_lop3_leaf_sig, p_surp, s_stats, st.d_counts, G.tree_sel_ids,
-                    pid_scan, coda_tags_scan, coda_scan.set_mask,
+                    pid_scan, coda_tags_scan, coda_scan.set_mask, coda_scan.ways,
                     nb, (int) s.n_head, st.n_head_kv, st.pr_max_pages,
                     act_sp, gw, st.cfg.recency_bias, st.cfg.cold_nope,
                     haro_lop3_kv::dz_lo_alpha(), haro_lop3_kv::dz_hi_alpha(), haro_lop3_kv::sticky_mask(),
@@ -11405,7 +12745,7 @@ static void pr_router_phase(const HaroSplatKvState& st, const float* qb, int nb,
             } else {
                 haro_lop3_kv::haro_lop3_kv_leaf_0xEB_kernel<false><<<grid_c3, 256u, 0, cs>>>(
                     qb, st.pr_lop3_leaf_sig, p_surp, s_stats, st.d_counts, G.tree_sel_ids,
-                    pid_scan, coda_tags_scan, coda_scan.set_mask,
+                    pid_scan, coda_tags_scan, coda_scan.set_mask, coda_scan.ways,
                     nb, (int) s.n_head, st.n_head_kv, st.pr_max_pages,
                     act_sp, gw, st.cfg.recency_bias, st.cfg.cold_nope,
                     haro_lop3_kv::dz_lo_alpha(), haro_lop3_kv::dz_hi_alpha(), haro_lop3_kv::sticky_mask(),
@@ -11425,7 +12765,7 @@ static void pr_router_phase(const HaroSplatKvState& st, const float* qb, int nb,
         if (st.pr_quad_u_i4 != nullptr && st.pr_quad_meta != nullptr && st.head_dim == 256) {
             haro_lop3_kv::haro_lop3_kv_rescore_q4_kernel<true><<<grid_rs, 256u, 0, cs>>>(
                 qb, st.pr_mu_k, st.pr_mu_v, st.pr_var_k, st.pr_sum_k, p_surp, s_stats, st.d_counts,
-                use_sticky ? pid_scan : nullptr, use_sticky ? coda_tags_scan : nullptr, coda_scan.set_mask,
+                use_sticky ? pid_scan : nullptr, use_sticky ? coda_tags_scan : nullptr, coda_scan.set_mask, coda_scan.ways,
                 nb, (int) s.n_head, st.n_head_kv, st.pr_max_pages,
                 st.cfg.router_z, gw, st.cfg.recency_bias, st.cfg.cold_nope, st.cfg.pr_fair_head,
                 use_sticky ? haro_lop3_kv::coda_margin() : 0.0f,
@@ -11434,13 +12774,14 @@ static void pr_router_phase(const HaroSplatKvState& st, const float* qb, int nb,
         } else {
             haro_lop3_kv::haro_lop3_kv_rescore_q4_kernel<false><<<grid_rs, 256u, 0, cs>>>(
                 qb, st.pr_mu_k, st.pr_mu_v, st.pr_var_k, st.pr_sum_k, p_surp, s_stats, st.d_counts,
-                use_sticky ? pid_scan : nullptr, use_sticky ? coda_tags_scan : nullptr, coda_scan.set_mask,
+                use_sticky ? pid_scan : nullptr, use_sticky ? coda_tags_scan : nullptr, coda_scan.set_mask, coda_scan.ways,
                 nb, (int) s.n_head, st.n_head_kv, st.pr_max_pages,
                 st.cfg.router_z, gw, st.cfg.recency_bias, st.cfg.cold_nope, st.cfg.pr_fair_head,
                 use_sticky ? haro_lop3_kv::coda_margin() : 0.0f,
                 G.cand_val, G.cand_id);
         }
         splat_check("lop3_kv_rescore_q4");
+        }
     } else if (st.cfg.splat_tree && st.pr_tree_mu_k != nullptr) {
         const dim3 grid_l1((unsigned) kSplatTreeL1Splits, (unsigned) (nb * st.n_head_kv), 1u);
         splat_pr_tree_l1_score_kernel<<<grid_l1, 256u, 0, cs>>>(
@@ -11500,18 +12841,68 @@ static void pr_router_phase(const HaroSplatKvState& st, const float* qb, int nb,
     }
 
     const dim3 grid_sel((unsigned) nb, 1u, 1u);
-    static const bool sel_v2 = [] {
-        const char* v = std::getenv("HARO_SPLAT_SELECT_V2");
-        return !(v != nullptr && v[0] == '0');
-    }();
-    static const bool sel_shadow = [] {
-        const char* v = std::getenv("HARO_SPLAT_SELECT_SHADOW");
-        return v != nullptr && v[0] == '1';
-    }();
-    const int sel_bm_words = (int) ((st.pr_max_pages + 31) / 32);
-    const bool use_sel_v2 = sel_v2 && sel_bm_words * 4 <= kSplatSelV2MaxBitmapBytes;
-    if (use_sel_v2) {
-        splat_pr_select_pages_v2_kernel<<<grid_sel, 256u, (size_t) sel_bm_words * 4u, cs>>>(
+    if (path812==Leaf812::Fused) {
+        splat_pr_select_pages_v2_kernel<false,false,true><<<grid_sel, 256u, (size_t) sel_bm_words * 4u, cs>>>(
+            G.cand_val, G.cand_id, st.d_counts,
+            st.cfg.gdn_spillover ? st.pr_spill_pages : nullptr,
+            st.cfg.gdn_spillover ? st.pr_spill_vals : nullptr,
+            s_stats,
+            nb, st.n_head_kv, st.cfg.router_topk_pages, st.cfg.router_halo,
+            st.cfg.gdn_spillover ? st.cfg.gdn_spill_pages : 0, st.cfg.gdn_spill_z,
+            st.cfg.pr_fair_head, Bitmap812{sel_bm_words,route782.active},
+            G.sel_ids,
+            haro_splat_ri560_copy_draft_enabled() ? G.core_ids : nullptr,
+            static_cast<int32_t>(reinterpret_cast<uintptr_t>(&st) & 0xffffffffu),
+            st.page_generation,
+            st.cfg.certified_tail_eps);
+        splat_check("select812");
+    } else if (use_sel_v2) {
+        if (late782) {
+        if (route778) {
+        splat_pr_select_pages_v2_kernel<true,true><<<grid_sel, 256u, (size_t) sel_bm_words * 4u, cs>>>(
+            G.cand_val, G.cand_id, st.d_counts,
+            st.cfg.gdn_spillover ? st.pr_spill_pages : nullptr,
+            st.cfg.gdn_spillover ? st.pr_spill_vals : nullptr,
+            s_stats,
+            nb, st.n_head_kv, st.cfg.router_topk_pages, st.cfg.router_halo,
+            st.cfg.gdn_spillover ? st.cfg.gdn_spill_pages : 0, st.cfg.gdn_spill_z,
+            st.cfg.pr_fair_head, sel_bm_words,
+            G.sel_ids,
+            haro_splat_ri560_copy_draft_enabled() ? G.core_ids : nullptr,
+            static_cast<int32_t>(reinterpret_cast<uintptr_t>(&st) & 0xffffffffu),
+            st.page_generation,
+            st.cfg.certified_tail_eps,route782.anchors,route782.extra,routeCounts800);
+        } else
+        splat_pr_select_pages_v2_kernel<false,true><<<grid_sel, 256u, (size_t) sel_bm_words * 4u, cs>>>(
+            G.cand_val, G.cand_id, st.d_counts,
+            st.cfg.gdn_spillover ? st.pr_spill_pages : nullptr,
+            st.cfg.gdn_spillover ? st.pr_spill_vals : nullptr,
+            s_stats,
+            nb, st.n_head_kv, st.cfg.router_topk_pages, st.cfg.router_halo,
+            st.cfg.gdn_spillover ? st.cfg.gdn_spill_pages : 0, st.cfg.gdn_spill_z,
+            st.cfg.pr_fair_head, sel_bm_words,
+            G.sel_ids,
+            haro_splat_ri560_copy_draft_enabled() ? G.core_ids : nullptr,
+            static_cast<int32_t>(reinterpret_cast<uintptr_t>(&st) & 0xffffffffu),
+            st.page_generation,
+            st.cfg.certified_tail_eps,route782.anchors,route782.extra);
+        } else
+        if (route778) {
+        splat_pr_select_pages_v2_kernel<true><<<grid_sel, 256u, (size_t) sel_bm_words * 4u, cs>>>(
+            G.cand_val, G.cand_id, st.d_counts,
+            st.cfg.gdn_spillover ? st.pr_spill_pages : nullptr,
+            st.cfg.gdn_spillover ? st.pr_spill_vals : nullptr,
+            s_stats,
+            nb, st.n_head_kv, st.cfg.router_topk_pages, st.cfg.router_halo,
+            st.cfg.gdn_spillover ? st.cfg.gdn_spill_pages : 0, st.cfg.gdn_spill_z,
+            st.cfg.pr_fair_head, sel_bm_words,
+            G.sel_ids,
+            haro_splat_ri560_copy_draft_enabled() ? G.core_ids : nullptr,
+            static_cast<int32_t>(reinterpret_cast<uintptr_t>(&st) & 0xffffffffu),
+            st.page_generation,
+            st.cfg.certified_tail_eps,0,0,routeCounts800);
+        } else
+        splat_pr_select_pages_v2_kernel<false><<<grid_sel, 256u, (size_t) sel_bm_words * 4u, cs>>>(
             G.cand_val, G.cand_id, st.d_counts,
             st.cfg.gdn_spillover ? st.pr_spill_pages : nullptr,
             st.cfg.gdn_spillover ? st.pr_spill_vals : nullptr,
@@ -11564,8 +12955,7 @@ static void pr_router_phase(const HaroSplatKvState& st, const float* qb, int nb,
     if (time_scan) {
         haro_lop3_kv::haro_qsa_scan_end_kernel<<<1u, 32u, 0, cs>>>(
             haro_lop3_kv::timer_buf(), st.d_counts, nb,
-            use_2bit ? haro_lop3_kv::eff_super_topk() : haro_lop3_kv::super_topk(),
-            use_2bit ? haro_lop3_kv::eff_active_splits() : haro_lop3_kv::active_splits(),
+            route782.cap, route782.active,
             use_lop3 ? 1 : 0);
     }
     count_routed(st,G.sel_ids,nb,cs);
@@ -11628,18 +13018,1770 @@ bool haro_splat_ri560_copy_core_ids_d2h(const HaroSplatKvState& st, int32_t* hos
     }
     return got_ready;
 }
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
 
-static void pr_gather_phase(const HaroSplatKvState& st, int nb, PrGlobalStage& G, cudaStream_t cs) {
+// RI746 probes run on a sampled clone only. Counters are per occurrence,
+// never shared with another graph or with the delivery graph.
+namespace {
+using Tick746=unsigned long long;
+struct Bin746 {
+    Tick746 t,gen,finish;
+    unsigned pages,dev,p97,cache,dup,miss,invalid,copyB,hot,retry,groups,one,two;
+    uint32_t uid_unknown;
+};
+static_assert(offsetof(Bin746,uid_unknown)==76);
+static_assert(sizeof(Bin746)==80);
+struct Probe746 {
+    const int32_t *ids=nullptr,*dup=nullptr,*uid=nullptr,*pid=nullptr,*steps=nullptr,*counts=nullptr;
+    const uint8_t *hk=nullptr,*hv=nullptr,*stage=nullptr,*retry=nullptr;
+    const CascSrc* sources=nullptr;
+    haro_coda::DeviceView coda{};
+    PinnedView770 pin{};
+    size_t chunks=0;
+    int64_t pages=0;
+    int hits=0,rows=0,stride=0,ns=0,b=0,shift=0,sink=0;
+    bool device=false,dedup=false,cache=false,shadow=false;
+    haro::tree::SplatTile tile{nullptr,0};
+};
+__device__ __forceinline__ void stats746(Bin746* bin,const Probe746& p) {
+    const unsigned i=threadIdx.x;
+    if (p.hits) {
+        for (int h=int(i);h<p.hits;h+=blockDim.x) {
+            const int v=p.ids[h];
+            if (v<0) continue;
+            int n=0,first=h;
+            for (int j=0;j<p.hits;++j) if (p.ids[j]==v) { ++n; first=min(first,j); }
+            if (first==h) {
+                atomicAdd(&bin->groups,1u);
+                if (n==1) atomicAdd(&bin->one,1u);
+                if (n==2) atomicAdd(&bin->two,1u);
+            }
+        }
+        return;
+    }
+    if (!p.rows) return;
+    if (!p.ids || !p.steps || !p.counts || !p.stage || !p.hk || !p.hv ||
+        p.rows<1 || p.rows>kSplatPrMaxBatch || p.stride<=kStepPos ||
+        p.pages<=0 || (p.b!=9216 && p.b!=7168) ||
+        uint64_t(p.pages)>SIZE_MAX/(4ull*unsigned(p.b)) ||
+        uintptr_t(p.hk)>UINTPTR_MAX-uint64_t(p.pages)*4*unsigned(p.b) ||
+        uintptr_t(p.hv)!=uintptr_t(p.hk)+uint64_t(p.pages)*2*unsigned(p.b) ||
+        (p.uid && (p.shift<0 || p.shift>=64)) || (p.dedup && !p.dup)) {
+        if (!i) atomicAdd(&bin->invalid,1u);
+        return;
+    }
+    for (int flat=int(i);flat<p.rows*2*kSplatPrMaxSelPages;flat+=blockDim.x) {
+        const int rh=flat/kSplatPrMaxSelPages,j=flat%kSplatPrMaxSelPages;
+        const auto ids=p.ids+size_t(rh)*(kSplatPrMaxSelPages+1);
+        const int row=rh>>1;
+        const int pos=p.steps[size_t(row)*p.stride+kStepPos];
+        if (pos<0) continue;
+        if (j==0) {
+            const auto sp=p.tile.span(row,pos);
+            atomicAdd(&bin->hot,unsigned(min(p.sink,sp.end+1)+max(0,sp.end+1-p.counts[2])+sp.extra));
+            if (p.retry) {
+                unsigned r=0;
+                for (int h=0;h<8*p.ns;++h) r+=p.retry[rh*8*p.ns+h];
+                atomicAdd(&bin->retry,r);
+            }
+            if (ids[0]<0 || ids[0]>kSplatPrMaxSelPages) atomicAdd(&bin->invalid,1u);
+        }
+        if (j>=ids[0]) continue;
+        const int pg=ids[1+j];
+        atomicAdd(&bin->pages,1u);
+        if (pg<0 || pg>=p.pages || pg>=p.counts[0]) {atomicAdd(&bin->invalid,1u);continue;}
+        const size_t at=size_t(rh&1)*p.pages+pg,off=at*p.b;
+        if (p.shadow) { atomicAdd(&bin->invalid,1u); continue; }
+        if (p.sources) {
+            const auto src=p.sources[flat];
+            if (!src.k || !src.v) { atomicAdd(&bin->invalid,1u); continue; }
+            if (src.k==p.hk+off && src.v==p.hv+off) { atomicAdd(&bin->dev,1u); continue; }
+            if (src.k!=p.stage+size_t(flat)*p.b) {
+                const uintptr_t a=uintptr_t(src.k), base=uintptr_t(p.stage);
+                if (a>=base && a-base<size_t(p.rows)*2*kSplatPrMaxSelPages*p.b)
+                    atomicAdd(&bin->dup,1u);
+                else {
+                    const int pid=p.pid ? p.pid[at] : 0;
+                    const int c=haro_coda::probe_slot(p.coda,pid);
+                    if (c>=0 && src.k==p.coda.data_k+size_t(c)*haro_coda::kSlotPlaneBytes)
+                        atomicAdd(&bin->cache,1u);
+                    else atomicAdd(&bin->p97,1u);
+                }
+                continue;
+            }
+        } else {
+            if (p.dedup && p.dup[flat]>=0) {
+                const int src=p.dup[flat],sr=src/kSplatPrMaxSelPages,sj=src%kSplatPrMaxSelPages;
+                if (src>=flat || ((sr^rh)&1) || sj>=p.ids[sr*(kSplatPrMaxSelPages+1)] ||
+                    p.ids[sr*(kSplatPrMaxSelPages+1)+1+sj]!=pg) atomicAdd(&bin->invalid,1u);
+                else atomicAdd(&bin->dup,1u);
+                continue;
+            }
+            bool local=p.device,valid=true,unknown=false;
+            if (p.uid) {
+                local=true;
+                for (int plane=0;plane<2;++plane) {
+                    const size_t addr=off+(plane ? uintptr_t(p.hv)-uintptr_t(p.hk) : 0);
+                    for (size_t x=addr>>p.shift;x<=((addr+p.b-1)>>p.shift);++x) {
+                        if (x>=p.chunks) { valid=false; break; }
+                        const int32_t uid=p.uid[x];
+                        if (uid==0) unknown=true;
+                        if (uid==0 || (uid&1)!=0) local=false;
+                    }
+                }
+            }
+            if (!valid) { atomicAdd(&bin->invalid,1u); continue; }
+            if (unknown) atomicAdd(&bin->uid_unknown,1u);
+            if (local) { atomicAdd(&bin->dev,1u); continue; }
+            if (p.pin.desc && haro_coda::probe770(p.pin,haro_coda::key770(p.pin,unsigned(rh&1),unsigned(pg)))>=0) {
+                atomicAdd(&bin->cache,1u); continue;
+            }
+            if (p.cache && p.pid && haro_coda::probe_slot(p.coda,p.pid[at])>=0) {
+                atomicAdd(&bin->cache,1u); continue;
+            }
+        }
+        atomicAdd(&bin->miss,1u);
+        atomicAdd(&bin->copyB,unsigned(2*p.b));
+    }
+}
+__global__ void clock746(Bin746* bin,const Tick746* gen,Probe746 p) {
+    // The probe has its own interval. Do not charge group/page scans to the next leaf.
+    if (!threadIdx.x) {
+        Tick746 t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t) :: "memory");
+        bin->t=t; bin->gen=*gen;
+    }
+    __syncthreads();
+    stats746(bin,p);
+    __syncthreads();
+    if (!threadIdx.x) {
+        Tick746 t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t) :: "memory");
+        bin->finish=t;
+    }
+}
+static void ok746(cudaError_t rc) {
+    if (rc!=cudaSuccess) throw std::runtime_error(std::string("RI746 trace: ")+cudaGetErrorString(rc));
+}
+static Tick746 now746() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+struct Point746 {
+    const char* tag=nullptr;
+    int l=-1,g=0,n=0,detail=0;
+    uintptr_t stream=0;
+    std::vector<cudaGraphNode_t> pred;
+    Probe746 p;
+};
+struct Plan746 {
+    int rows=0;
+    std::vector<int> slots;
+    std::vector<Point746> points;
+};
+static thread_local Plan746 plan746;
+static thread_local cudaGraph_t recorded746=nullptr;
+static void point746(cudaStream_t stream,const char* tag,int l,int g,int n,int detail,Probe746 p={}) {
+    if (!policy746().profile) return;
+    cudaStreamCaptureStatus st{};
+    const cudaGraphNode_t* deps=nullptr;
+    cudaGraph_t graph=nullptr;
+    size_t count=0;
+#if CUDART_VERSION >= 13000
+    ok746(cudaStreamGetCaptureInfo(stream,&st,nullptr,&graph,&deps,nullptr,&count));
+#elif CUDART_VERSION >= 12030
+    ok746(cudaStreamGetCaptureInfo_v3(stream,&st,nullptr,&graph,&deps,nullptr,&count));
+#else
+    ok746(cudaStreamGetCaptureInfo_v2(stream,&st,nullptr,&graph,&deps,&count));
+#endif
+    if (st!=cudaStreamCaptureStatusActive || !graph || count!=1) return; // fork/join frontiers without a leaf belong to OTHER
+    if (graph!=recorded746) { plan746.points.clear(); recorded746=graph; }
+    Point746 a;
+    a.tag=tag; a.l=l; a.g=g; a.n=n; a.detail=detail; a.stream=uintptr_t(stream); a.p=p;
+    a.pred.assign(deps,deps+count);
+    plan746.points.push_back(std::move(a));
+}
+struct Watch770 {
+    const void* at;
+    size_t offset,bytes;
+};
+static auto live782(const HaroSplatKvState& s) {
+    const auto pid=r7f_view(s);
+    const auto pin=pinned770(s);
+    const bool enabled=haro_lop3_kv::is_enabled() && s.pr_lop3_leaf_sig;
+    const bool two=enabled && haro_lop3_kv::is_two_bit_bilinear() && s.pr_lop3_leaf_mag && s.pr_lop3_super_or_m;
+    const auto r=resolve782(s,two,enabled && haro_lop3_kv::is_coda_sticky());
+    const auto fp=[](float x) { uint32_t u; std::memcpy(&u,&x,4); return uintptr_t(u); };
+    const auto& c=s.cfg;
+    return std::array{
+        uintptr_t(77701),uintptr_t(plan770().wire782()),uintptr_t(plan770().ways782()),
+        uintptr_t(pid.cache_active),uintptr_t(pid.deferred),uintptr_t(pid.n_sets),
+        uintptr_t(haro_coda::kMaxPending),uintptr_t(haro_coda::kSlotPlaneBytes),
+        uintptr_t(haro_cow::chunk_shift()),uintptr_t(pin770.base),uintptr_t(pin770.bytes),
+        uintptr_t(pin770.stores),uintptr_t(pin770.fence),uintptr_t(r.coverage),
+        uintptr_t(s.pr_tree_surp),uintptr_t(s.pr_shadow_prev_sel),uintptr_t(s.pr_mu_v),
+        uintptr_t(s.pr_tree_mu_k),uintptr_t(s.pr_tree_var_k),uintptr_t(s.hot_ring_k),
+        uintptr_t(s.hot_ring_v),uintptr_t(s.hot_sink_k),uintptr_t(s.hot_sink_v),
+        uintptr_t(splits812()),uintptr_t(haro_splat_kv_topk_pages_override()),
+        uintptr_t(haro_scaleshift_q4_on()),uintptr_t(1), // W2 PID and SplitMix64 hash version
+        uintptr_t(pid.n_slots),uintptr_t(pid.set_mask),uintptr_t(pid.ways),
+        uintptr_t(pid.tags),uintptr_t(pid.rr),uintptr_t(pid.pending),uintptr_t(pid.plan_slot),
+        uintptr_t(pid.data_k),uintptr_t(pid.data_v),uintptr_t(pid.batch_mark),uintptr_t(pid.d_meta),
+        uintptr_t(pid.d_pending_n),uintptr_t(pid.stats),uintptr_t(haro_cow::uid_dev(s)),
+        uintptr_t(haro_cow::uid_count(s)),uintptr_t(haro_cow::pid_dev(s)),uintptr_t(s.pr_cow),
+        uintptr_t(pin.k),uintptr_t(pin.v),uintptr_t(pin.pages),uintptr_t(pin.tags),uintptr_t(pin.desc),
+        uintptr_t(pin.stamp),uintptr_t(pin.stats),uintptr_t(pin.rr),uintptr_t(pin.queue),
+        uintptr_t(pin.plan),uintptr_t(pin.mark),uintptr_t(pin.meta),uintptr_t(pin.ways),uintptr_t(pin.mask),
+        uintptr_t(s.pin_binding770),uintptr_t(s.pr_max_pages),uintptr_t(s.pr_max_super64),uintptr_t(s.d_counts),
+        uintptr_t(s.pr_host_page_bytes),uintptr_t(s.pr_host_k_dev),uintptr_t(s.pr_host_v_dev),
+        uintptr_t(s.private_flight),uintptr_t(s.pr_shadow),uintptr_t(s.pr_pages_vram),uintptr_t(s.pr_use_q3),
+        uintptr_t(enabled),uintptr_t(two),uintptr_t(r.cap),uintptr_t(r.active),uintptr_t(r.physical),
+        uintptr_t(r.implicit),uintptr_t(r.early),uintptr_t(r.sticky),uintptr_t(r.anchors),uintptr_t(r.extra),
+        uintptr_t(haro_lop3_kv::sticky_mask()),fp(haro_lop3_kv::super_sticky_bonus()),
+        fp(haro_lop3_kv::coda_margin()),fp(haro_lop3_kv::dz_lo_alpha()),fp(haro_lop3_kv::dz_hi_alpha()),
+        uintptr_t(haro_coda::is_l2_evict_first()),uintptr_t(haro_lop3_kv::timer_buf()),
+        uintptr_t(c.pr_fair_head),uintptr_t(c.router_halo),uintptr_t(c.router_topk_pages),
+        uintptr_t(c.cold_nope),uintptr_t(c.gdn_spillover),uintptr_t(c.gdn_spill_pages),
+        uintptr_t(c.sink_len),uintptr_t(c.recent_len),uintptr_t(c.hot_cap),
+        fp(c.router_z),fp(c.recency_bias),fp(c.gdn_weight),fp(c.gdn_spill_z),fp(c.certified_tail_eps),
+        uintptr_t(s.pr_lop3_super_or),uintptr_t(s.pr_lop3_super_and),uintptr_t(s.pr_lop3_super_or_m),
+        uintptr_t(s.pr_lop3_super_sig),uintptr_t(s.pr_lop3_leaf_sig),uintptr_t(s.pr_lop3_leaf_mag),
+        uintptr_t(s.pr_lop3_sticky_super_age),uintptr_t(s.pr_lop3_super_surp),uintptr_t(s.pr_page_surp),
+        uintptr_t(s.pr_spill_pages),uintptr_t(s.pr_spill_vals),uintptr_t(s.pr_surp_stats),
+        uintptr_t(s.pr_sum_k),uintptr_t(s.pr_mu_k),uintptr_t(s.pr_var_k),uintptr_t(s.pr_tree_min_k),
+        uintptr_t(s.pr_tree_max_k),uintptr_t(s.pr_quad_u_i4),uintptr_t(s.pr_quad_meta),
+        uintptr_t(s.n_head_kv),uintptr_t(s.head_dim),uintptr_t(s.pr_host_pinned),
+        uintptr_t(haro_splat_ri560_copy_draft_enabled())};
+}
+struct Binding782 {
+    const HaroSplatKvState* owner;
+    decltype(live782(std::declval<const HaroSplatKvState&>())) image;
+};
+struct Notice790 {
+    unsigned tag=0;
+    Tick746 data[12]{};
+};
+struct Image770 {
+    std::vector<Notice790> captureNotes800;
+    cudaGraph_t source=nullptr;
+    std::vector<uintptr_t> words;
+    std::vector<Watch770> watch;
+    std::vector<uint8_t> snapshot;
+    std::vector<std::pair<const PrGlobalStage*,uint64_t>> lanes;
+    std::vector<std::pair<const HaroSplatKvState*,uint64_t>> stores;
+    uint64_t pin=0, first=0, second=0;
+    Totals778 ops;
+    unsigned counts800[Plan770::reasons800]{}; unsigned veto800=0;
+    Counts782 stats{};
+    std::vector<Binding782> bindings;
+    struct Run785 { int first,n,ns; };
+    std::vector<Run785> pairs785;
+    uint64_t overlaps785=0,fallback785=0,serial785=0;
+    std::vector<Reg778> registrations;
+    int split_count=0, topk_override=0;
+    bool valid() const {
+        for (const auto& b:bindings) if (!b.owner || live782(*b.owner)!=b.image) return false;
+        for (const auto& r:registrations) if (!match778(r)) return false;
+        if (!lanes.empty() && (split_count!=haro_splat_attend_splits() ||
+            topk_override!=haro_splat_kv_topk_pages_override())) return false;
+        for (const auto& l:lanes)
+            if (!l.first || !l.second || l.first->epoch746!=l.second) return false;
+        for (const auto& s:stores) {
+            const auto it=pin770.owners.find(s.first);
+            if (it==pin770.owners.end() || it->second!=s.second) return false;
+        }
+        for (const auto& w:watch)
+            if (std::memcmp(w.at,snapshot.data()+w.offset,w.bytes)) return false;
+        return true;
+    }
+};
+static thread_local Image770 image770;
+static void strip770(const HaroSplatKvState& s,const PrGlobalStage& g,const void* q,const void* steps,
+                     void* out,cudaStream_t cs,int n,int row,int stride,bool pin) {
+    if (!image770.source) return;
+    int lane=0;
+    while (lane<kSplatPrLanes && &pr_stage_lane(lane)!=&g) ++lane;
+    if (lane==kSplatPrLanes || !g.base || !g.epoch746 || !q || !steps || !out ||
+        n<1 || n>kSplatPrMaxBatch || stride<=kStepPos || !s.d_counts ||
+        !ri716_span(q,n,16384) || !ri716_span(out,n,16384) ||
+        !ri716_span(steps,n,size_t(stride)*sizeof(int32_t))) throw std::runtime_error("RI770 stage lease");
+    auto& b=image770;
+    if (b.lanes.empty()) {
+        b.split_count=haro_splat_attend_splits();
+        b.topk_override=haro_splat_kv_topk_pages_override();
+    }
+    if (std::none_of(b.lanes.begin(),b.lanes.end(),[&](const auto& l){return l.first==&g;})) {
+        b.lanes.emplace_back(&g,g.epoch746);
+        watch770(&g,sizeof(g)); // includes every scratch, selection, shadow and retry pointer
+    }
+    const auto watch=[](const auto& x){watch770(&x,sizeof(x));};
+    watch(s.hot_ring_k); watch(s.hot_ring_v); watch(s.hot_sink_k); watch(s.hot_sink_v);
+    watch(s.cfg.hot_cap); watch(s.cfg.sink_len); watch(s.pr_max_pages); watch(s.pr_host_page_bytes);
+    watch(s.pr_use_q3); watch(s.pr_host_k_dev); watch(s.pr_host_v_dev); watch(s.d_counts);
+    watch(s.n_head_kv); watch(s.head_dim); watch(s.pr_pages_vram); watch(s.pr_host_pinned);
+    watch(s.pr_tree_min_k); watch(s.pr_tree_max_k); watch(s.pr_page_surp); watch(s.pr_tree_surp);
+    watch(s.pr_quad_u_i4); watch(s.pr_quad_meta); watch(s.pr_mu_v); watch(s.pr_shadow_prev_sel);
+    watch(s.pr_cow); watch(s.pr_mu_k); watch(s.pr_var_k); watch(s.pr_sum_k); watch(s.pr_shadow);
+    watch(s.pr_lop3_leaf_sig); watch(s.pr_lop3_leaf_mag); watch(s.pr_lop3_super_or);
+    watch(s.pr_lop3_super_and); watch(s.pr_lop3_super_sig); watch(s.pr_lop3_super_or_m);
+    watch(s.pr_lop3_super_surp); watch(s.pr_lop3_sticky_super_age);
+    watch(s.pr_spill_pages); watch(s.pr_spill_vals); watch(s.pr_tree_mu_k); watch(s.pr_tree_var_k);
+    watch(s.pin_desc770); watch(s.pin_epoch770); watch(s.pin_binding770);
+    if (plan770().phase785()) {
+        watch(s.cfg.cold_nope);
+        watch(s.cfg.gdn_spillover);
+        watch(s.cfg.gdn_weight);
+        watch(s.cfg.page_router_host);
+        watch(s.private_flight);
+        watch(s.cfg.router_topk_pages);
+        record770({uintptr_t(g.base),g.bytes,uintptr_t(g.att_scratch),uintptr_t(g.att_shadow),
+                   uintptr_t(g.stage_k),uintptr_t(g.stage_v),uintptr_t(g.src_ptrs),uintptr_t(g.sel_ids),
+                   uintptr_t(g.dup_src),uintptr_t(g.retries746),uintptr_t(row),uintptr_t(n),
+                   uintptr_t(s.head_dim),uintptr_t(s.n_head_kv),uintptr_t(s.pr_host_page_bytes),
+                   uintptr_t(s.pr_max_pages),uintptr_t(s.cfg.hot_cap),uintptr_t(s.cfg.sink_len)});
+    }
+    const auto c=r7f_view(s);
+    record770({uintptr_t(lane),uintptr_t(g.epoch746),uintptr_t(cs),uintptr_t(n),uintptr_t(row),uintptr_t(stride),
+        uintptr_t(&s),uintptr_t(q),uintptr_t(steps),uintptr_t(out),uintptr_t(pin),
+        uintptr_t(haro_splat_attend_splits()),uintptr_t(haro_splat_kv_topk_pages_override()),
+        uintptr_t(haro_cow::uid_dev(s)),uintptr_t(haro_cow::pid_dev(s)),uintptr_t(haro_cow::uid_count(s)),
+        uintptr_t(c.tags),uintptr_t(c.data_k),uintptr_t(c.data_v),uintptr_t(c.pending),uintptr_t(c.stats)});
+    if (pin) {
+        if (!s.pin_binding770 || !pin770.base || !g.dup_src || g.bytes<2*size_t(n)*128*18432 ||
+            !s.pr_host_k_dev || s.pr_host_v_dev!=s.pr_host_k_dev+2ull*s.pr_max_pages*9216 ||
+            s.pr_shadow || s.pr_cow || s.private_flight) throw std::runtime_error("RI770 pin binding");
+        if (!b.pin) { watch(pin770.view); watch(pin770.base); watch(pin770.bytes); watch(pin770.fence); }
+        b.stores.emplace_back(&s,s.pin_binding770);
+        ++b.pin;
+        if (plan770().p2b()) ++b.stats.pin;
+    }
+}
+// RI-787. Fixed pinned byte contract, not a limit on serving or the verify width.
+constexpr size_t slab790=1966080, floor790=98304, prefix790=128, blocks790=4;
+constexpr size_t frames790=slab790/floor790;
+static_assert(frames790==20 && slab790==30*65536 && slab790*blocks790==7864320);
+static size_t span790(size_t n) {
+    if (n>(SIZE_MAX-135)/sizeof(Bin746)-2) return 0;
+    return (sizeof(Bin746)*(n+2)+8+127)&~size_t(127);
+}
+struct alignas(16) Cell790 {
+    Tick746 gpu,ticket;
+    Tick746 pad[14];
+};
+static_assert(sizeof(Cell790)==prefix790);
+__global__ void edgeClock790(Cell790* out,Tick746 ticket) {
+    Tick746 t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t) :: "memory");
+    out->gpu=t; out->ticket=ticket;
+}
+struct Stamp790 { Tick746 before=0,gpu=0,after=0; };
+struct Point790 {
+    uintptr_t tag,stream;
+    int layer,group,rows,detail;
+};
+struct Dict790 {
+    Tick746 id=0,serial=0;
+    size_t first=0,n=0,owner=0,num=0;
+    int rows=0;
+    uintptr_t kind=0;
+};
+struct Event790 { cudaEvent_t done=nullptr; Tick746 seq=0; };
+struct Issue790 {
+    size_t offset=0,bytes=0,event=0,dict=0;
+    Tick746 ticket=0,serial=0,id=0,seq=0,round=0,host=0,lo=0,hi=0;
+    uintptr_t kind=0,stream=0;
+    bool sealed=false;
+};
+enum class Tail790 : unsigned {
+    Open, Adjacent, Request, Cancel, Eos, End, Owners, NoDraft, NoVerify, Eager, Shutdown, Fault
+};
+struct Frame790 {
+    Tick746 ticket=0,it=0,next=0,epoch=0,start=0,end=0,stdout_ns=0;
+    Tick746 marker=0,lastDraft=0,streamV=0,streamD=0,frontierD=0;
+    Tick746 vStart=0,vEnd=0,cStart=0,cEnd=0,dStart=0;
+    size_t cursor=prefix790,used=0,base=0,index=0,ring=0;
+    int block=-1,ordinal=0,slots=0,width=0,nextWidth=0,device=-1;
+    unsigned eager=0,fallback=0,drafts=0;
+    bool markerIssued=false,copying=false,closed=false,archived=false;
+    Tail790 status=Tail790::Open;
+};
+struct Bad790 {
+    int api=0;
+    size_t dict=SIZE_MAX,bin=0;
+    Tick746 seq=0,round=0,lo=0,hi=0;
+    Bin746 value{};
+    unsigned reason=0;
+};
+struct Twin746;
+struct Deferred790 {
+    unsigned char* slab=nullptr;
+    Cell790* cells=nullptr;
+    std::vector<unsigned char> archive;
+    std::vector<Event790> events;
+    std::vector<Issue790> issues;
+    std::vector<int> owners;
+    std::vector<Tick746> ownerEpoch,epochs;
+    std::vector<Point790> points;
+    std::vector<int> slots;
+    std::vector<Dict790> maps;
+    std::vector<Notice790> notices;
+    std::vector<std::unique_ptr<Twin746>> retired;
+    size_t usedMaps=0,usedPoints=0,usedSlots=0,usedNotes=0;
+    Tick746 recaptures800=0, copyNs800=0, maxCopy800=0, faultID800=0;
+    size_t pairNotes800=0, attempted800=0, allowed800=0;
+    int faultRows800=0;
+    const char* faultKind800=nullptr;
+    static constexpr size_t mapBudget800=sizeof(Notice790)>0?blocks790*slab790/sizeof(Notice790):0;
+    size_t width=0,stride=0,cap=0,per=0,inventory=0;
+    Tick746 spacing=0,head=0,tail=0,session=1,version=0,consumedSeq=0;
+    size_t active=SIZE_MAX,adjacent=SIZE_MAX;
+    int device=-1;
+    size_t ordinal[blocks790]{},fifo[frames790]{};
+    Frame790 frame[blocks790*frames790]{};
+    cudaEvent_t ready[frames790]{},copied[frames790]{};
+    Edge790 armed{};
+    Stamp790 cal[2]{};
+    Bad790 error{};
+    bool frozen=false,stopped=false;
+};
+static Deferred790 ring790;
+// The frozen descriptor is part of every twin signature. No cursor or current ticket is baked.
+static void key790(std::vector<uintptr_t>& v) {
+    const auto& r=ring790;
+    v.insert(v.end(),{78701u,uintptr_t(r.slab),slab790,r.stride,r.version,uintptr_t(r.events.data()),
+                      uintptr_t(r.cells),uintptr_t(r.ready),uintptr_t(r.copied),r.cap,r.per});
+}
+struct Twin746 {
+    Plan746 map;
+    Tick746 id=0,seq=0,round=0,wall=0;
+    Image770 image;
+    std::vector<uintptr_t> signature;
+    uint64_t serial=0;
+    void* original=nullptr;
+    const char* kind=nullptr;
+    bool running=false, acquired=false;
+    unsigned long long flags770=0;
+    std::vector<uintptr_t> key() const {
+        const auto& c=plan770();
+        std::vector<uintptr_t> value={c.p2()?77802u:77001u,uintptr_t(CUDART_VERSION),uintptr_t(&profVersion770),uintptr_t(c.device),uintptr_t(c.arch),
+            c.bits(),uintptr_t(c.policy),c.slots,uintptr_t(policy746().profile),uintptr_t(policy746().pair),
+            uintptr_t(original),uintptr_t(image.source),uintptr_t(flags770),uintptr_t(kind),id,serial,
+            uintptr_t(exec),uintptr_t(d),0u,uintptr_t(gen),0u,0u,
+            uintptr_t(sealed),bytes,uintptr_t(map.rows),map.slots.size(),map.points.size()};
+        if (policy746().profile) key790(value);
+        if(c.trialKey800()) {
+            auto w7=c.descriptor800();
+            value.insert(value.end(),w7.begin(),w7.end());
+            if(!c.phase785() && kind && !std::strcmp(kind,"draft")) {
+                const auto& desc=draft785();
+                value.push_back(desc.size()); value.insert(value.end(),desc.begin(),desc.end());
+            }
+            const auto& owner=owners785();
+            value.push_back(owner.size());
+            value.insert(value.end(),owner.begin(),owner.end());
+        }
+        if (c.phase785()) {
+            value.insert(value.end(),{78001u,c.requested785,c.seen785,c.effective785,c.reserve785,
+                uintptr_t(matches785),uintptr_t(done785),image.pairs785.size(),image.overlaps785,
+                image.fallback785,image.serial785,uintptr_t(g_pr_stage.att_shadow),g_pr_stage.epoch746,
+                uintptr_t(haro_lop3_kv::timer_active()),uintptr_t(g_takt_dma.enabled)});
+            {
+                const auto& lease=owners785();
+                value.push_back(lease.size()); value.insert(value.end(),lease.begin(),lease.end());
+                if (kind && std::strcmp(kind,"draft")==0) {
+                    const auto& draft=draft785();
+                    value.push_back(draft.size()); value.insert(value.end(),draft.begin(),draft.end());
+                }
+            }
+        }
+        if (c.p2b()) value.insert(value.end(),{77701u,c.wire782(),c.flags782,uintptr_t(c.asked782),
+            uintptr_t(c.explicit_off),uintptr_t(c.ways782()),uintptr_t(c.cap782()),
+            uintptr_t(c.halo782()),uintptr_t(c.extra782()),uintptr_t(resources778.size())});
+        if (c.p2()) value.insert(value.end(),resources778.begin(),resources778.end());
+        return value;
+    }
+    static void profVersion770() {}
+    bool issued=false;
+    size_t dict790=SIZE_MAX,last790=SIZE_MAX,current790=SIZE_MAX;
+    Tick746 lastSeq790=0;
+    cudaGraphExec_t exec=nullptr;
+    cudaEvent_t sealed=nullptr;
+    Bin746 *d=nullptr;
+    Tick746 *gen=nullptr;
+    size_t bytes=0;
+    unsigned* matches785=nullptr;
+    cudaEvent_t done785=nullptr;
+    bool trace785=false,lease785=false;
+    ~Twin746() {
+        if (done785) cudaEventDestroy(done785);
+        if (matches785) cudaFreeHost(matches785);
+        if (exec) cudaGraphExecDestroy(exec);
+        if (sealed) cudaEventDestroy(sealed);
+        if (d) cudaFree(d);
+    }
+};
+struct Registry746 {
+    std::map<void*,std::unique_ptr<Twin746>> twins;
+    cudaStream_t copy=nullptr;
+    std::map<void*,uint64_t> serials;
+    Tick746 failed=0;
+    unsigned blocks=0;
+    Tick746 start=0,round=0,serial=0,generation=0,skipped=0,consumed=0;
+    Tick746 last=0;
+    bool sample=false;
+    int block=-1;
+};
+// The engine's submission thread owns the ledger. The doorbell worker
+// receives only an immutable exec and never touches this registry.
+static Registry746 prof746;
+static struct Queue785 {
+    cudaEvent_t last=nullptr;
+    bool held=false,issued=false;
+    unsigned long long graphs=0,pairs=0,matches=0,overlaps=0,fallback=0,serial=0;
+} bank785;
+static void fault790(unsigned why,cudaError_t api=cudaErrorInvalidValue,
+                     size_t dict=SIZE_MAX,size_t i=0,Tick746 seq=0,Tick746 round=0,
+                     const Bin746* bin=nullptr,Tick746 begin=0,Tick746 end=0) {
+    auto& p=prof746;
+    p.sample=false; fatal770=true;
+    if (p.failed) return;
+    p.failed=1;
+    auto& e=ring790.error;
+    e.reason=why; e.api=int(api); e.dict=dict; e.bin=i; e.seq=seq; e.round=round;
+    e.lo=begin; e.hi=end; if (bin) e.value=*bin;
+}
+static void bad770(Twin746& t,size_t i,unsigned reason,cudaError_t api) {
+    if(!prof746.failed) {
+        ring790.faultID800=t.id; ring790.faultRows800=t.map.rows; ring790.faultKind800=t.kind;
+        ring790.attempted800=t.map.points.size(); ring790.allowed800=ring790.inventory;
+    }
+    fault790(reason,api,t.dict790,i,t.seq,t.round);
+}
+static void liveNote800(Image770& image,unsigned tag,std::initializer_list<Tick746> data) {
+    if(data.size()>12 || image.captureNotes800.size()>=ring790.notices.size()) { fault790(79001); return; }
+    Notice790 n{};
+    n.tag=tag;
+    std::copy(data.begin(),data.end(),n.data);
+    image.captureNotes800.push_back(n);
+}
+static void note790(unsigned tag,std::initializer_list<Tick746> data) {
+    auto& r=ring790;
+    if (data.size()>12 || r.usedNotes>=r.notices.size()) { fault790(79001); return; }
+    auto& note=r.notices[r.usedNotes++];
+    note.tag=tag;
+    std::copy(data.begin(),data.end(),note.data);
+}
+static void pairNote790(Tick746 id,size_t j,int first,int n,int ns,unsigned e) {
+    if (policy746().profile) {
+        // Only per-issue observations. Reserve one complete HKZD notice budget even in pair mode.
+        if (ring790.pairNotes800>=ring790.notices.size()-blocks790*frames790*83) { fault790(79802); return; }
+        ++ring790.pairNotes800;
+        note790(1,{id,j,Tick746(first),Tick746(n),Tick746(ns),e});
+    } else {
+        std::fprintf(stderr,"RI785_P exec=%llu strip=%zu first=%d rows=%d NS=%d e=%u saved_B=%llu\n",
+                     id,j,first,n,ns,e,288ull*e);
+    }
+}
+static void collect785(Twin746& t) {
+    if (!t.trace785) return;
+    const auto rc=cudaEventSynchronize(t.done785);
+    t.trace785=false;
+    if (rc!=cudaSuccess) { bad770(t,0,785,rc); (void)cudaDeviceSynchronize(); return; }
+    for (size_t j=0;j<t.image.pairs785.size();++j) {
+        const auto& r=t.image.pairs785[j]; const auto e=t.matches785[j];
+        if (e>unsigned(r.n/2)*2u*128u*64u) { bad770(t,0,785,cudaErrorInvalidValue); return; }
+        ++bank785.pairs; bank785.matches+=e;
+        pairNote790(t.id,j,r.first,r.n,r.ns,e);
+    }
+}
+static bool passed790(cudaEvent_t done,bool drain) {
+    const auto rc=drain ? cudaEventSynchronize(done) : cudaEventQuery(done);
+    if (!drain && rc==cudaErrorNotReady) return false;
+    if (rc!=cudaSuccess) fault790(79003,rc);
+    return rc==cudaSuccess;
+}
+static void retire790(std::unique_ptr<Twin746>& t) {
+    auto& r=ring790;
+    if (t->last790==SIZE_MAX || r.events[t->last790].seq!=t->lastSeq790) return;
+    if (passed790(r.events[t->last790].done,false)) return;
+    // The dictionary has its own immutable snapshot. This is only a D2H source lease.
+    if (r.retired.size()==r.retired.capacity() || fatal770) {
+        fault790(79004); (void)cudaDeviceSynchronize(); return;
+    }
+    r.retired.push_back(std::move(t));
+}
+static void init790(int slots) {
+    auto& r=ring790;
+    r.width=size_t((std::max)(1,slots));
+    ok746(cudaGetDevice(&r.device));
+    constexpr size_t all=blocks790*slab790;
+    // Size from the byte inventory. Every graph consumes at least one B(0) segment.
+    const size_t issues=slab790/span790(0);
+    if (r.width>SIZE_MAX/(blocks790*frames790)) throw std::overflow_error("RI790 owners");
+    r.archive.resize(all);
+    r.events.resize(issues);
+    r.retired.reserve(issues);
+    r.issues.resize(issues*blocks790);
+    r.owners.resize(blocks790*frames790*r.width);
+    r.ownerEpoch.resize(r.owners.size());
+    r.epochs.resize(r.width,1);
+    r.maps.resize(issues*blocks790);
+    r.points.resize(all/sizeof(Bin746));
+    r.slots.resize(all/sizeof(int));
+    r.notices.resize(all/sizeof(Notice790));
+    ok746(cudaMallocHost((void**)&r.slab,slab790));
+    std::memset(r.slab,0,slab790);
+    ok746(cudaMalloc((void**)&r.cells,frames790*sizeof(Cell790)));
+    for (auto& e:r.events) ok746(cudaEventCreateWithFlags(&e.done,cudaEventDisableTiming));
+    for (auto& e:r.ready) ok746(cudaEventCreateWithFlags(&e,cudaEventDisableTiming));
+    for (auto& e:r.copied) ok746(cudaEventCreateWithFlags(&e,cudaEventDisableTiming));
+}
+static void freeze790() {
+    auto& r=ring790;
+    if (r.frozen) return;
+    // Pre-warmed VERIFY inventory. W4 uses one verification graph, up to two
+    // save/commit graphs and up to three D graphs per physical slot (including retries).
+    // Add room for a batch head and individual fallback. Late shapes must still fit.
+    // Preflight the warm cohort inventory plus the entire unused ABI floor (80 B/bin).
+    // One verify plus 3+3C endpoints. Larger observed maps price a new stride before freeze.
+    const size_t endpoint=span790(0);
+    if (!endpoint || r.width>(slab790-prefix790)/endpoint/3) { fault790(79005); return; }
+    const size_t overhead=prefix790+(3+3*r.width)*endpoint;
+    if (overhead<floor790) {
+        const size_t bins=((floor790-overhead)/128*128)/sizeof(Bin746);
+        if(bins>2) r.inventory=(std::max)(r.inventory,bins-2);
+    }
+    if (blocks790*frames790>r.notices.size()/83) { fault790(79001); return; }
+    const auto v=span790(r.inventory),e=span790(0);
+    if (!v || v>slab790-prefix790 || r.width>(slab790-prefix790-v)/e/3) {
+        fault790(79005); return;
+    }
+    const size_t endpoints=3+3*r.width;
+    if (endpoints>(slab790-prefix790-v)/e) { fault790(79005); return; }
+    r.stride=(std::max)(floor790,prefix790+v+endpoints*e);
+    r.cap=slab790/r.stride;
+    if (!r.cap) { fault790(79005); return; }
+    r.per=(r.stride-prefix790)/e;
+    r.spacing=(std::max)(250000000ull,(5000000000ull+r.cap-1)/r.cap);
+    r.version=1;
+    // Finalize only the previously reserved ring fields, never re-sign unrelated live addresses.
+    for (auto& entry:prof746.twins) {
+        auto& sig=entry.second->signature;
+        constexpr size_t header=27;  // Twin746::key common ABI, through map.points.size()
+        if (sig.size()<header+11) { fault790(79006); return; }
+        const auto at=sig.begin()+header;
+        if (*at!=78701u || at[1]!=uintptr_t(r.slab) ||
+            at[2]!=slab790 || at[3] || at[4] || at[5]!=uintptr_t(r.events.data())) {
+            fault790(79006); return;
+        }
+        at[3]=r.stride; at[4]=r.version; at[9]=r.cap; at[10]=r.per;
+    }
+    r.frozen=true;
+}
+static bool validate790(Issue790& x,const Frame790& f) {
+    auto& r=ring790;
+    const auto& map=r.maps[x.dict];
+    const auto* h=reinterpret_cast<const Bin746*>(r.slab+x.offset);
+    const size_t n=map.n;
+    if (x.seq!=r.consumedSeq+1 || x.id!=map.id || x.serial!=map.serial ||
+        x.ticket!=f.ticket || x.round!=f.it || !x.sealed ||
+        x.bytes!=(n+2)*sizeof(Bin746) || r.events[x.event].seq!=x.seq) {
+        fault790(79007); return false;
+    }
+    const auto begin=h[0].t,end=h[n+1].finish;
+    for (size_t i=0;i<n+2;++i) {
+        const auto& a=h[i];
+        const uint64_t classes=uint64_t(a.dev)+a.p97+a.cache+a.dup+a.miss;
+        const unsigned bad=2u*(!begin || a.t<begin || a.t>a.finish || a.finish>end ||
+                           (i && a.t<h[0].finish) || (i<=n && a.finish>h[n+1].t)) |
+                           4u*(a.gen!=x.seq || !x.seq) | 8u*(a.invalid!=0) | 16u*(a.pages!=classes) |
+                           32u*(a.uid_unknown>a.pages) | 64u*((!i || i==n+1) && a.pages!=0);
+        if (bad) {
+            fault790(bad,cudaSuccess,x.dict,i,x.seq,x.round,&a,begin,end); return false;
+        }
+    }
+    x.lo=begin; x.hi=end; r.consumedSeq=x.seq;
+    return true;
+}
+static void poll790(bool drain) {
+    auto& r=ring790;
+    while (r.tail<r.head && !fatal770) {
+        const auto ix=r.tail%r.cap;
+        auto& f=r.frame[r.fifo[ix]];
+        if (f.ticket!=r.tail+1 || f.archived) { fault790(79008); return; }
+        if (!f.closed || f.status==Tail790::Open) return;
+        if (!f.used) { fault790(79009); return; }
+        if (f.markerIssued && !f.copying) {
+            auto rc=cudaStreamWaitEvent(prof746.copy,r.ready[ix],0);
+            if (rc==cudaSuccess) rc=cudaMemcpyAsync(r.slab+ix*r.stride,r.cells+ix,prefix790,
+                                                   cudaMemcpyDeviceToHost,prof746.copy);
+            if (rc==cudaSuccess) rc=cudaEventRecord(r.copied[ix],prof746.copy);
+            if (rc!=cudaSuccess) { fault790(79010,rc); return; }
+            f.copying=true;
+        }
+        if (f.copying && !passed790(r.copied[ix],drain)) return;
+        for (size_t j=0;j<f.used;++j) {
+            auto& x=r.issues[f.base+j];
+            if (!x.sealed || x.event>=r.events.size() || x.dict>=r.usedMaps) { fault790(79011); return; }
+            if (!passed790(r.events[x.event].done,drain)) return;
+        }
+        if (f.markerIssued) {
+            const auto& cell=*reinterpret_cast<const Cell790*>(r.slab+ix*r.stride);
+            if (!cell.gpu || cell.ticket!=f.ticket || f.next!=f.it+1) { fault790(79012); return; }
+            f.marker=cell.gpu;
+        }
+        for (size_t j=0;j<f.used;++j) {
+            auto& x=r.issues[f.base+j];
+            if (!validate790(x,f)) return;
+            const auto kind=reinterpret_cast<const char*>(x.kind);
+            auto front=[&](Tick746& first,Tick746& last) {
+                first=first?(std::min)(first,x.lo):x.lo; last=(std::max)(last,x.hi);
+            };
+            if (!std::strcmp(kind,"VERIFY")) front(f.vStart,f.vEnd);
+            else if (!std::strcmp(kind,"DRAFT")) {
+                if (!f.dStart || x.lo<f.dStart) f.dStart=x.lo;
+                if (x.hi>=f.frontierD) { f.frontierD=x.hi; f.lastDraft=x.seq; f.streamD=x.stream; }
+            } else front(f.cStart,f.cEnd);
+        }
+        if (!f.vStart || f.end<=f.start || (f.markerIssued && !f.lastDraft) ||
+            f.markerIssued!=(f.status==Tail790::Adjacent)) { fault790(79013); return; }
+        std::memcpy(r.archive.data()+f.index*r.stride,r.slab+ix*r.stride,f.cursor);
+        for (size_t j=0;j<f.used;++j) r.events[r.issues[f.base+j].event].seq=0;
+        f.archived=true; ++r.tail;
+    }
+    for (auto& t:r.retired)
+        if (t && r.events[t->last790].seq!=t->lastSeq790) t.reset();
+    r.retired.erase(std::remove_if(r.retired.begin(),r.retired.end(),[](const auto& x){return !x;}),r.retired.end());
+}
+static void close790(Tick746 now,Tail790 why) {
+    auto& r=ring790;
+    if (r.armed.ticket) { fault790(79031); return; }
+    if (r.adjacent!=SIZE_MAX) {
+        r.frame[r.adjacent].status=why==Tail790::Open ? Tail790::NoVerify : why;
+        r.adjacent=SIZE_MAX;
+    }
+    if (r.active==SIZE_MAX) return;
+    auto& f=r.frame[r.active];
+    f.closed=true; f.end=now; f.status=why;
+    if (why==Tail790::Open) {
+        if (f.fallback) f.status=Tail790::Eager;
+        else if (!f.drafts) f.status=Tail790::NoDraft;
+        else r.adjacent=r.active;
+    }
+    prof746.sample=false; r.active=SIZE_MAX;
+}
+static void dispatch790(int slots,int rows,const int* owners,bool eligible) {
+    auto& p=prof746; auto& r=ring790;
+    if (fatal770) return;
+    // Keep the 25 s unmeasured warmup for observing real active shapes.
+    if (!p.start && (!eligible || slots<=0 || size_t(slots)!=r.width)) return;
+    const Tick746 now=now746();
+    if (!p.start) p.start=now;
+    if (p.round==~Tick746(0) || slots<=0 || size_t(slots)>r.width || now<p.start) { fault790(79014); return; }
+    ++p.round;
+    close790(now,Tail790::Open);
+    if (fatal770) return;
+    const auto dt=now-p.start;
+    const int block=dt>=25000000000ull && dt<105000000000ull ? int(dt/25000000000ull)-1 : -1;
+    const bool inside=block>=0 && dt%25000000000ull<5000000000ull;
+    for (int j=0;j<slots;++j) {
+        const int owner=owners?owners[j]:0;
+        if (owner<0 || size_t(owner)>=r.width) { fault790(79015); return; }
+    }
+    if (r.adjacent!=SIZE_MAX) {
+        auto& prev=r.frame[r.adjacent];
+        prev.next=p.round; prev.nextWidth=rows;
+        bool same=prev.epoch==r.session && prev.it+1==p.round && prev.slots==slots && prev.device==r.device;
+        for (int j=0;same && j<slots;++j) {
+            const int owner=owners?owners[j]:0;
+            const size_t at=prev.index*r.width+j;
+            same=r.owners[at]==owner && r.ownerEpoch[at]==r.epochs[owner];
+        }
+        if (!same) { prev.status=Tail790::Owners; r.adjacent=SIZE_MAX; }
+    }
+    if (!inside) { if (r.tail!=r.head) poll790(false); return; }
+    if (!eligible || (p.last && now-p.last<r.spacing)) return;
+    if (!r.frozen) { freeze790(); if(fatal770) return; }
+    if (r.head==~Tick746(0) || r.head-r.tail>=r.cap || r.ordinal[block]>=r.cap) {
+        fault790(79016); return;
+    }
+    const auto ord=r.ordinal[block]++;
+    const size_t index=size_t(block)*r.cap+ord,ix=r.head%r.cap;
+    auto& f=r.frame[index];
+    if (f.ticket) { fault790(79017); return; }
+    f.ticket=++r.head; f.it=p.round; f.start=now; f.epoch=r.session;
+    f.block=block; f.ordinal=int(ord); f.slots=slots; f.width=rows; f.device=r.device;
+    f.index=index; f.ring=ix; f.base=index*r.per; r.fifo[ix]=index;
+    for (int j=0;j<slots;++j) {
+        const int owner=owners?owners[j]:0;
+        r.owners[index*r.width+j]=owner;
+        r.ownerEpoch[index*r.width+j]=r.epochs[owner];
+    }
+    p.sample=true; p.blocks|=1u<<block; p.last=now; r.active=index;
+}
+static bool publish800(Twin746& t,size_t span) {
+    auto& r=ring790;
+    const size_t n=t.map.points.size(), owners=t.map.slots.size(), notes=t.image.captureNotes800.size();
+    if(!r.frozen || !t.kind || !t.serial || !t.id || owners>span/sizeof(int) ||
+       n>r.inventory || t.bytes!=(n+2)*sizeof(Bin746) ||
+       (n && (t.map.rows<=0 || owners!=size_t(t.map.rows)))) {
+        bad770(t,0,79803,cudaErrorInvalidValue); return false;
+    }
+    if(t.dict790!=SIZE_MAX) {
+        if(t.dict790<r.usedMaps) {
+            const auto& d=r.maps[t.dict790];
+            if(d.serial==t.serial && d.id==t.id && d.n==n && d.num==owners && d.kind==uintptr_t(t.kind)) return true;
+        }
+        bad770(t,0,79804,cudaErrorInvalidValue); return false;
+    }
+    if(r.usedMaps>=r.maps.size() || n>r.points.size()-r.usedPoints ||
+       owners>r.slots.size()-r.usedSlots || notes>r.notices.size()-r.usedNotes) {
+        bad770(t,0,79002,cudaErrorInvalidValue); return false;
+    }
+    const auto begin=now746();
+    const size_t index=r.usedMaps;
+    r.maps[index]={t.id,t.serial,r.usedPoints,n,r.usedSlots,owners,t.map.rows,uintptr_t(t.kind)};
+    for(int owner:t.map.slots) r.slots[r.usedSlots++]=owner;
+    for(const auto& pt:t.map.points)
+        r.points[r.usedPoints++]={uintptr_t(pt.tag),pt.stream,pt.l,pt.g,pt.n,pt.detail};
+    for(const auto& x:t.image.captureNotes800) r.notices[r.usedNotes++]=x;
+    ++r.usedMaps;
+    const Tick746 ns=now746()-begin;
+    if(ns>~Tick746(0)-r.copyNs800) { fault790(79805); return false; }
+    r.copyNs800+=ns; r.maxCopy800=(std::max)(r.maxCopy800,ns);
+    t.dict790=index;
+    return true;
+}
+static Tick746* claim790(Twin746& t,const char* kind,cudaStream_t cs) {
+    auto& r=ring790;
+    if (r.active>=blocks790*frames790) { fault790(79018); return nullptr; }
+    auto& f=r.frame[r.active];
+    const size_t span=span790(t.map.points.size());
+    if(t.map.points.size()>r.inventory || f.ring>=r.cap || f.index!=r.active || f.base>r.issues.size() ||
+       f.used>=r.issues.size()-f.base || f.slots<=0 || size_t(f.slots)>r.width || f.cursor<prefix790 ||
+       f.cursor%128 || f.ticket<=r.tail || f.ring!=size_t((f.ticket-1)%r.cap)) {
+        bad770(t,0,79806,cudaErrorInvalidValue); return nullptr;
+    }
+    if (!span || f.cursor>r.stride || span>r.stride-f.cursor || f.used>=r.per ||
+        f.closed || f.ticket!=r.head || r.fifo[f.ring]!=f.index ||
+        t.round!=f.it || t.bytes+sizeof(Tick746)>span) { fault790(79018); return nullptr; }
+    const bool verify=kind && !std::strcmp(kind,"VERIFY");
+    if (!kind || (verify && t.map.points.empty()) ||
+        (!verify && std::strcmp(kind,"DRAFT") && std::strcmp(kind,"COMMIT"))) {
+        fault790(79032); return nullptr;
+    }
+    const auto slot=f.ring*r.per+f.used;
+    if(slot>=r.events.size() || (t.last790!=SIZE_MAX && t.last790>=r.events.size()) ||
+       verify!=!t.map.points.empty() || !r.events[slot].done) { fault790(79032); return nullptr; }
+    if (t.last790!=SIZE_MAX && r.events[t.last790].seq==t.lastSeq790) {
+        const auto rc=cudaStreamWaitEvent(cs,r.events[t.last790].done,0);
+        if (rc!=cudaSuccess) { fault790(79019,rc); return nullptr; }
+    }
+    if (r.events[slot].seq) { fault790(79020); return nullptr; }
+    if(!publish800(t,span)) return nullptr;
+    t.current790=f.base+f.used++;
+    auto& x=r.issues[t.current790];
+    x={f.ring*r.stride+f.cursor,t.bytes,slot,t.dict790,f.ticket,t.serial,t.id,t.seq,t.round,
+       0,0,0,uintptr_t(kind),uintptr_t(cs),false};
+    if (!std::strcmp(kind,"VERIFY") && !f.width) f.width=t.map.rows;
+    if (!std::strcmp(kind,"DRAFT")) ++f.drafts;
+    f.cursor+=span;
+    auto* send=reinterpret_cast<Tick746*>(r.slab+x.offset+x.bytes);
+    *send=t.seq;
+    return send;
+}
+static void calibration746(int which) {
+    auto cs=prof746.copy;
+    Bin746 *d=nullptr, h{};
+    ok746(cudaMalloc((void**)&d,sizeof(Bin746)));
+    ok746(cudaMemsetAsync(d,0,sizeof(Bin746),cs));
+    Tick746 before=0,after=~Tick746(0);
+    // Ignore lazy kernel load latency and take the tightest host bracket.
+    // These samples are outside capture, admission, and decode.
+    for (int i=0;i<9;++i) {
+        const auto a=now746();
+        clock746<<<1,1,0,cs>>>(d,&d->gen,Probe746{});
+        ok746(cudaStreamSynchronize(cs));
+        const auto b=now746();
+        if (b-a<after-before) {
+            before=a; after=b;
+            ok746(cudaMemcpy(&h,d,sizeof(h),cudaMemcpyDeviceToHost));
+        }
+    }
+    ok746(cudaFree(d));
+    ring790.cal[which]={before,h.t,after};
+}
+static void prepare746(Twin746& t,const char* kind) {
+    const size_t n=t.map.points.size();
+    auto& r=ring790;
+    t.dict790=SIZE_MAX;
+    if (!kind || !span790(n) || span790(n)>slab790-prefix790 || n>r.points.size() ||
+        t.map.slots.size()>span790(n)/sizeof(int)) {
+        bad770(t,0,79807,cudaErrorInvalidValue); return;
+    }
+    if (!r.frozen) r.inventory=(std::max)(r.inventory,n);
+    t.bytes=(n+2)*sizeof(Bin746);
+    ok746(cudaMalloc((void**)&t.d,t.bytes+8));
+    t.gen=reinterpret_cast<Tick746*>(t.d+n+2);
+    ok746(cudaEventCreateWithFlags(&t.sealed,cudaEventDisableTiming));
+}
+
+static void instrument746(Twin746& t,cudaGraph_t base,unsigned long long flags) {
+    // Keep every edge of the original DAG. Insert a timestamp between
+    // each observed frontier and its consumers on a separate executable.
+    cudaGraph_t graph=nullptr;
+    ok746(cudaGraphClone(&graph,base));
+    try {
+        std::map<cudaGraphNode_t,cudaGraphNode_t> tails;
+        for (size_t i=0;i<t.map.points.size();++i) {
+            auto& a=t.map.points[i];
+            cudaGraphNode_t parent{},clock{};
+            const auto node=a.pred.front();
+            ok746(cudaGraphNodeFindInClone(&parent,node,graph));
+            if (tails.count(node)) parent=tails[node];
+            size_t n=0;
+#if CUDART_VERSION >= 13000
+            ok746(cudaGraphNodeGetDependentNodes(node,nullptr,nullptr,&n));
+            std::vector<cudaGraphNode_t> children(n);
+            if (n) ok746(cudaGraphNodeGetDependentNodes(node,children.data(),nullptr,&n));
+#else
+            ok746(cudaGraphNodeGetDependentNodes(node,nullptr,&n));
+            std::vector<cudaGraphNode_t> children(n);
+            if (n) ok746(cudaGraphNodeGetDependentNodes(node,children.data(),&n));
+#endif
+            Bin746* slot=t.d+i+1;
+            void* params[]={&slot,&t.gen,&a.p};
+            cudaKernelNodeParams info{};
+            info.func=(void*)clock746; info.kernelParams=params;
+            info.gridDim=dim3(1);
+            info.blockDim=dim3((a.p.rows || a.p.hits) ? 128 : 1);
+            ok746(cudaGraphAddKernelNode(&clock,graph,&parent,1,&info));
+            tails[node]=clock;
+            for (auto c:children) {
+                cudaGraphNode_t next{};
+                ok746(cudaGraphNodeFindInClone(&next,c,graph));
+#if CUDART_VERSION >= 13000
+                ok746(cudaGraphAddDependencies(graph,&clock,&next,nullptr,1));
+#else
+                ok746(cudaGraphAddDependencies(graph,&clock,&next,1));
+#endif
+            }
+        }
+        ok746(cudaGraphInstantiate(&t.exec,graph,flags));
+    } catch (...) { cudaGraphDestroy(graph); throw; }
+    ok746(cudaGraphDestroy(graph));
+}
+} // namespace
+static void report785() {
+    if (cudaDeviceSynchronize()!=cudaSuccess || bank785.held) fatal770=true;
+    for (auto& t:prof746.twins) collect785(*t.second);
+    std::fprintf(stderr,"RI785_TOTAL schema=78001 mask=%u graphs=%llu P=%llu e=%llu fallback=%llu L=%llu serial=%llu legacy2h=%d failed=%d\n",
+        plan770().effective785,bank785.graphs,bank785.pairs,bank785.matches,bank785.fallback,bank785.overlaps,
+        bank785.serial,int(policy746().pair),int(fatal770));
+    if (plan770().pair785() && haro_splat_attend_splits()==8)
+        std::fprintf(stderr,"RI816_PAIR config_ns=8 supported=16,32 veto_bit=512 action=ordinary\n");
+    if (bank785.last) { cudaEventDestroy(bank785.last); bank785.last=nullptr; }
+}
+bool resource778(const char* name,const void* fn,int limit,size_t max_bytes,int minimum,
+                 int threads,size_t dynamic,bool carve,bool opt_in,const void* reference) {
+    cudaFuncAttributes a{};
+    int resident=0;
+    if (carve && cudaFuncSetAttribute(fn,cudaFuncAttributePreferredSharedMemoryCarveout,100)!=cudaSuccess)
+        return false;
+    if (opt_in && cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,int(dynamic))!=cudaSuccess)
+        return false;
+    if (cudaFuncGetAttributes(&a,fn)!=cudaSuccess ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident,fn,threads,dynamic)!=cudaSuccess) return false;
+    std::fprintf(stderr,"RI778_RESOURCE name=%s regs=%d smem=%zu local=%zu blocks=%d threads=%d\n",
+                 name,a.numRegs,a.sharedSizeBytes+dynamic,a.localSizeBytes,resident,threads);
+    if (a.localSizeBytes || a.numRegs<1 || a.numRegs>limit ||
+        resident<minimum || a.sharedSizeBytes+dynamic>max_bytes) return false;
+    if (reference) {
+        int old=0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&old,reference,threads,0)!=cudaSuccess ||
+            resident<old) return false;
+    }
+    resources778.insert(resources778.end(),{uintptr_t(fn),uintptr_t(a.binaryVersion),uintptr_t(a.numRegs),
+        a.sharedSizeBytes,dynamic,uintptr_t(threads),uintptr_t(carve),uintptr_t(opt_in),uintptr_t(resident)});
+    return true;
+}
+static void bind782(const HaroSplatKvState& st,const PrGlobalStage& g,const Route782& r,
+                    const float* q,cudaStream_t cs,int nb,int row,bool early,bool late) {
+    auto& b=image770;
+    if (!b.source) return;
+    auto& c=b.stats;
+    c.coarse+=r.coverage; c.all+=r.implicit; c.halo+=late;
+    c.noop+=plan770().halo782() && st.cfg.router_topk_pages==8;
+    c.pid+=r7f_view(st).cache_active && haro_cow::pid_dev(st)!=nullptr;
+    if (std::none_of(b.bindings.begin(),b.bindings.end(),[&](const auto& x){return x.owner==&st;})) {
+        b.bindings.push_back({&st,live782(st)});
+        const auto& key=b.bindings.back().image;
+        record770({77701u,uintptr_t(&st),key.size()});
+        b.words.insert(b.words.end(),key.begin(),key.end());
+    }
+    record770({77702u,uintptr_t(&st),uintptr_t(q),uintptr_t(cs),uintptr_t(row),uintptr_t(nb),
+        uintptr_t(early),uintptr_t(late),uintptr_t(r.implicit),uintptr_t(g.epoch746),uintptr_t(g.base),
+        uintptr_t(g.bytes),uintptr_t(g.max_hkv),uintptr_t(g.src_ptrs),uintptr_t(g.att_scratch),
+        uintptr_t((st.pr_max_pages+31)/32),uintptr_t(g.retries746),uintptr_t(g.epoch746),
+        uintptr_t(g.cand_id),uintptr_t(g.cand_val),uintptr_t(g.sel_ids),uintptr_t(g.core_ids),
+        uintptr_t(g.tree_sel_ids),uintptr_t(g.dup_src),uintptr_t(g.stage_k),uintptr_t(g.stage_v)});
+}
+bool routeResources778() {
+    if (!resource778("supertrue",reinterpret_cast<const void*>(haro_lop3_kv::haro_lop3_kv_super_2bit_bilinear_kernel<true,true>),
+            128,8256,2,256,0,false,false,nullptr)) return false;
+    if (!resource778("superfalse",reinterpret_cast<const void*>(haro_lop3_kv::haro_lop3_kv_super_2bit_bilinear_kernel<false,true>),
+            128,8256,2,256,0,false,false,nullptr)) return false;
+    if (!resource778("lazy",reinterpret_cast<const void*>(splat_pr_select_pages_v2_kernel<true>),
+            96,52224,1,256,kSplatSelV2MaxBitmapBytes,false,true,nullptr)) return false;
+    if(plan770().route() && !routeCounts800) {
+        if(cudaMalloc(reinterpret_cast<void**>(&routeCounts800),3*sizeof(*routeCounts800))!=cudaSuccess) return false;
+        if(cudaMemset(routeCounts800,0,3*sizeof(*routeCounts800))!=cudaSuccess ||
+           cudaDeviceSynchronize()!=cudaSuccess) {
+            cudaFree(routeCounts800); routeCounts800=nullptr; return false;
+        }
+    }
+    return true;
+}
+void begin770(void* s,bool batch,int rows,int groups,const int* owners,int step) {
+    image770=Image770{};
+    cudaStreamCaptureStatus status{};
+    cudaGraph_t graph=nullptr;
+#if CUDART_VERSION >= 13000
+    ok746(cudaStreamGetCaptureInfo((cudaStream_t)s,&status,nullptr,&graph,nullptr,nullptr,nullptr));
+#elif CUDART_VERSION >= 12030
+    ok746(cudaStreamGetCaptureInfo_v3((cudaStream_t)s,&status,nullptr,&graph,nullptr,nullptr,nullptr));
+#else
+    ok746(cudaStreamGetCaptureInfo_v2((cudaStream_t)s,&status,nullptr,&graph,nullptr,nullptr));
+#endif
+    if (status!=cudaStreamCaptureStatusActive || !graph) return;
+    image770.source=graph;
+    image770.words={uintptr_t(rows),uintptr_t(groups),uintptr_t(batch),uintptr_t(step)};
+    for (int i=0;i<rows;++i) image770.words.push_back(batch ? uintptr_t(owners[i]) : 0);
+}
+static uint64_t executed800[Plan770::reasons800]{}, captures800[Plan770::reasons800]{};
+static unsigned vetoes800=0;
+void decision800(unsigned reason,int rows,int layer,int group) {
+    if(!image770.source || reason>=Plan770::reasons800) return;
+    ++image770.counts800[reason]; ++captures800[reason];
+    record770({80081u,reason,uintptr_t(rows),uintptr_t(layer),uintptr_t(group)});
+}
+static void reportDecisions800() {
+    static const char* names[]={"mma","below","tile","mode","layout","residency","pitch","alternate","pin"};
+    for(int j=0;j<Plan770::reasons800;++j)
+        std::fprintf(stderr,"W7_PATH reason=%s captures=%llu submissions=%llu veto_mask=%u\n",
+          names[j],(unsigned long long)captures800[j],(unsigned long long)executed800[j],vetoes800);
+}
+void veto800(unsigned flags) { if(image770.source) image770.veto800|=flags; }
+void bindings800(std::vector<uintptr_t>& value) {
+    value.insert(value.end(),{uintptr_t(haro_lop3_kv::timer_active()),uintptr_t(g_takt_dma.enabled),
+        uintptr_t(p97.copy),uintptr_t(g_pr_stage.att_shadow),uintptr_t(g_pr_stage.epoch746),
+        uintptr_t(g_pr_stage.base),uintptr_t(pin770.base),uintptr_t(pin770.fence),uintptr_t(routeCounts800)});
+    if(plan770().overlap785()) {
+        const auto& second=pr_stage_lane(1);
+        value.insert(value.end(),{uintptr_t(second.base),uintptr_t(second.att_shadow),uintptr_t(second.epoch746)});
+    }
+}
+void record770(std::initializer_list<uintptr_t> data) {
+    if (image770.source) image770.words.insert(image770.words.end(),data);
+}
+void watch770(const void* ptr,size_t bytes) {
+    if (!image770.source) return;
+    const auto* src=static_cast<const uint8_t*>(ptr);
+    image770.watch.push_back({ptr,image770.snapshot.size(),bytes});
+    image770.snapshot.insert(image770.snapshot.end(),src,src+bytes);
+}
+void packing778(Reg778 r) {
+    if (image770.source) image770.registrations.push_back(r);
+}
+void call778(unsigned bit,int n,int type,std::initializer_list<uintptr_t> desc) {
+    if (!image770.source) return;
+    auto& a=image770.ops;
+    switch(bit) {
+        case 0: ++a.k10; break;
+        case 2: ++a.r; break;
+        case 16: ++a.k; break;
+        case 32: ++a.z; break;
+        case 64: ++a.tc; a.tc_bytes+=desc.end()[-1]; break;
+        case 256: if (type==4) ++a.q4; else ++a.down; break;
+        default: throw std::runtime_error("RI778 path bit");
+    }
+    const auto at=where778();
+    record770({77802u,bit,uintptr_t(n),uintptr_t(type),uintptr_t(at.role),
+               uintptr_t(at.layer),uintptr_t(at.group),desc.size()});
+    record770(desc);
+    if (policy746().profile)
+        liveNote800(image770,2,{uintptr_t(image770.source),Tick746(at.layer),Tick746(at.group),Tick746(n),Tick746(type),Tick746(bit)});
+}
+void count770(int layer,int half,int n) {
+    if (!image770.source) return;
+    ++(half ? image770.second : image770.first);
+    record770({uintptr_t(layer),uintptr_t(half),uintptr_t(n)});
+}
+void calibrate746(int slots) {
+    if (!prof746.copy) {
+        ok746(cudaStreamCreateWithFlags(&prof746.copy,cudaStreamNonBlocking));
+        try { init790(slots); calibration746(0); }
+        catch (...) { fault790(79021); stop746(); throw; }
+    }
+}
+void begin746(int rows,int slots,const int* owners) {
+    recorded746=nullptr; plan746=Plan746{}; plan746.rows=rows;
+    if (slots && owners) plan746.slots.assign(owners,owners+rows);
+    else plan746.slots.assign(rows,0);
+}
+void mark746(void* s,const char* tag,int l,int group,int rows,int detail,const int32_t* ids,int hits) {
+    Probe746 p; p.ids=ids; p.hits=hits;
+    point746((cudaStream_t)s,tag,l,group,rows,detail,p);
+}
+// Only the capture owner may retire an exec. A late mutation at select746
+// remains a hard error. Never drain or edit a live graph on the common path.
+int recapture770(void* exec) {
+    const auto it=prof746.twins.find(exec);
+    if (fatal770 || it==prof746.twins.end()) return -1;
+    auto& t=*it->second;
+    const auto serial=prof746.serials.find(exec);
+    if (serial==prof746.serials.end() || serial->second!=t.serial || t.running || t.issued ||
+        t.acquired || t.original!=exec) {
+        bad770(t,0,65536,cudaErrorInvalidResourceHandle); return -1;
+    }
+    if (t.image.valid()) {
+        if (!plan770().p2b() && !plan770().phase785() && !plan770().trialKey800() && !plan770().managed800) return 0;
+        const auto live=t.key();
+        if (t.signature.size()==live.size()+t.image.words.size() &&
+            std::equal(live.begin(),live.end(),t.signature.begin()) &&
+            std::equal(t.image.words.begin(),t.image.words.end(),t.signature.begin()+live.size())) return 0;
+    }
+    int dev=-1;
+    auto rc=cudaGetDevice(&dev);
+    if (rc==cudaSuccess && dev!=plan770().device) rc=cudaErrorInvalidDevice;
+    if (rc==cudaSuccess) rc=cudaDeviceSynchronize();
+    if (rc!=cudaSuccess) { bad770(t,0,131072,rc); return -1; }
+    if (fatal770) return -1;
+    if (policy746().profile) {
+        if(ring790.recaptures800==~Tick746(0)) { fault790(79801); return -1; }
+        ++ring790.recaptures800;
+    }
+    else std::fprintf(stderr,"RI770_RECAPTURE serial=%llu reason=binding\n",(unsigned long long)t.serial);
+    return 1;
+}
+void release746(void* exec) {
+    auto& table=prof746.twins;
+    auto it=table.find(exec);
+    if (it==table.end()) return;
+    collect785(*it->second);
+    if (it->second->running || it->second->issued) {
+        bad770(*it->second,0,128,cudaErrorInvalidResourceHandle); (void)cudaDeviceSynchronize();
+    }
+    if (policy746().profile) retire790(it->second);
+    prof746.serials.erase(exec);
+    table.erase(it);
+}
+void bind746(void* exec,void* g,unsigned long long flags,const char* kind) {
+    if (!keyed770() || !exec) return;
+    release746(exec);
+    auto t=std::make_unique<Twin746>();
+    const bool verify=policy746().profile && g && recorded746==g && !plan746.points.empty();
+    if (verify) {
+        t->map=std::move(plan746);
+        recorded746=nullptr;
+    }
+    if (g && g==image770.source && policy746().profile && !verify)
+        throw std::runtime_error("RI770 missing VERIFY point map");
+    t->kind=verify || (g && g==image770.source) ? "verify" : kind;
+    if (g && g==image770.source) {
+        t->image=std::move(image770);
+        image770=Image770{};
+    }
+    if (prof746.serial==~0ull) throw std::overflow_error("RI770 exec serial exhausted");
+    t->id=++prof746.serial; t->serial=t->id; t->original=exec; t->flags770=flags;
+    if (policy746().profile) {
+        prepare746(*t,t->kind);
+        if (verify && !fatal770) instrument746(*t,(cudaGraph_t)g,flags);
+    }
+    if (plan770().phase785() && t->image.source) {
+        if (!bank785.last) ok746(cudaEventCreateWithFlags(&bank785.last,cudaEventDisableTiming));
+        if (!t->image.pairs785.empty()) {
+            ok746(cudaMallocHost(reinterpret_cast<void**>(&t->matches785),sizeof(unsigned)*t->image.pairs785.size()));
+            ok746(cudaEventCreateWithFlags(&t->done785,cudaEventDisableTiming));
+        }
+    }
+    t->signature=t->key();
+    t->signature.insert(t->signature.end(),t->image.words.begin(),t->image.words.end());
+    prof746.serials[exec]=t->serial;
+    if (policy746().profile) {
+        if (plan770().mask && t->image.source)
+            liveNote800(t->image,4,{t->id,t->image.words[0],t->image.words[1],t->image.pin,
+                       t->image.first,t->image.second,t->image.lanes.size()});
+        if (plan770().p2() && t->image.source) {
+            const auto& a=t->image.ops;
+            liveNote800(t->image,5,{t->serial,uintptr_t(t->image.source),t->image.words[0],t->image.words[1],
+                       a.bits(),a.r,a.k,a.z,a.tc,a.down,a.q4});
+        }
+    } else {
+    if (plan770().mask && t->image.source)
+        std::fprintf(stderr,"RI770_BIND serial=%llu T=%zu groups=%zu pin=%llu hc_first=%llu hc_second=%llu lanes=%zu\n",
+            t->id,size_t(t->image.words[0]),size_t(t->image.words[1]),(unsigned long long)t->image.pin,
+            (unsigned long long)t->image.first,(unsigned long long)t->image.second,t->image.lanes.size());
+    if (plan770().p2() && t->image.source) {
+        const auto& a=t->image.ops;
+        std::fprintf(stderr,"RI778_BIND serial=%llu graph=%p T=%zu groups=%zu effective=%u R=%llu K=%llu Z=%llu TC=%llu DOWN=%llu KV4=%llu\n",
+            (unsigned long long)t->serial,(void*)t->image.source,size_t(t->image.words[0]),size_t(t->image.words[1]),
+            a.bits(),a.r,a.k,a.z,a.tc,a.down,a.q4);
+    }
+    }
+    prof746.twins[exec]=std::move(t);
+}
+void round746(int slots,int rows,const int* owners,bool eligible) {
+    dispatch790(slots,rows,owners,eligible);
+}
+void boundary790(int slot,int reason) {
+    auto& r=ring790;
+    if (!prof746.copy || fatal770) return;
+    const size_t owner=slot<0 ? 0 : size_t(slot);
+    if (owner>=r.width || r.session==~Tick746(0) || r.epochs[owner]==~Tick746(0)) {
+        fault790(79022); return;
+    }
+    close790(now746(),reason==1?Tail790::Request:reason==2?Tail790::Cancel:
+                      reason==3?Tail790::Eos:Tail790::End);
+    ++r.session;
+    ++r.epochs[owner];
+}
+void eager790(bool fallback) {
+    if (!prof746.sample) return;
+    auto& f=ring790.frame[ring790.active];
+    auto& count=fallback ? f.fallback : f.eager;
+    if (count==~0u) { fault790(79023); return; }
+    ++count;
+}
+Tick746 stdout790(Tick746 begin) {
+    if (!prof746.sample) return 0;
+    const auto now=now746();
+    if (begin) ring790.frame[ring790.active].stdout_ns+=now-begin;
+    return now;
+}
+Edge790 take790() {
+    auto edge=ring790.armed;
+    ring790.armed={};
+    return edge;
+}
+int stamp790(Edge790 edge,void* stream) {
+    const auto cs=static_cast<cudaStream_t>(stream);
+    edgeClock790<<<1,1,0,cs>>>(static_cast<Cell790*>(edge.device),edge.ticket);
+    auto rc=cudaPeekAtLastError();
+    if (rc==cudaSuccess) rc=cudaEventRecord(static_cast<cudaEvent_t>(edge.recorded),cs);
+    return int(rc);
+}
+void* select746(void* exec,void* stream,const char* kind) {
+    auto& p=prof746;
+    const auto it=p.twins.find(exec);
+    if (it==p.twins.end()) {
+        ++p.skipped;
+        if (policy746().profile) fault790(79024);
+        else std::fprintf(stderr,"RI746_SKIP kind=%s round=%llu reason=unbound\n",kind,p.round);
+        fatal770=true; p.sample=false; return nullptr;
+    }
+    auto& t=*it->second;
+    collect785(t);
+    const auto reg=p.serials.find(exec);
+    const auto header=t.key();
+    int current=-1;
+    if (fatal770 || reg==p.serials.end() || reg->second!=t.serial || t.running ||
+        t.original!=exec || cudaGetDevice(&current)!=cudaSuccess || current!=plan770().device ||
+        t.signature.size()!=header.size()+t.image.words.size() ||
+        !std::equal(header.begin(),header.end(),t.signature.begin()) ||
+        !std::equal(t.image.words.begin(),t.image.words.end(),t.signature.begin()+header.size()) ||
+        !t.image.valid()) {
+        bad770(t,0,256,cudaErrorInvalidResourceHandle); return nullptr;
+    }
+    t.running=true;
+    if (plan770().phase785() && t.image.source) {
+        if (!bank785.last || bank785.held || (bank785.issued &&
+            cudaStreamWaitEvent((cudaStream_t)stream,bank785.last,0)!=cudaSuccess)) {
+            bad770(t,0,785,cudaErrorNotReady); return nullptr;
+        }
+        t.lease785=bank785.held=true;
+    }
+    if (t.image.pin) {
+        if (pin770.busy) { bad770(t,0,512,cudaErrorNotReady); return nullptr; }
+        pin770.busy=t.acquired=true;
+        const auto rc=cudaStreamWaitEvent((cudaStream_t)stream,pin770.fence,0);
+        if (rc!=cudaSuccess) { bad770(t,0,4096,rc); return nullptr; }
+    }
+    if (p.copy && ring790.adjacent!=SIZE_MAX && !std::strcmp(kind,"VERIFY")) {
+        auto& r=ring790;
+        auto& f=r.frame[r.adjacent];
+        if (f.it+1!=p.round || f.epoch!=r.session || f.device!=current || f.markerIssued ||
+            r.armed.ticket || f.ticket<=r.tail || r.fifo[f.ring]!=f.index) {
+            fault790(79025); return nullptr;
+        }
+        // Not another sampled sequence. The launch helper consumes this POD exactly once.
+        r.armed={r.cells+f.ring,r.ready[f.ring],f.ticket};
+        f.markerIssued=true; f.status=Tail790::Adjacent;
+        f.streamV=Tick746(uintptr_t(stream));
+        if (!f.nextWidth) f.nextWidth=t.map.rows;
+        r.adjacent=SIZE_MAX;
+    }
+    if (!p.sample) return exec;
+    if (fatal770 || t.issued || ring790.active==SIZE_MAX || p.generation==~0ull) {
+        bad770(t,0,2048,cudaErrorInvalidValue); return nullptr;
+    }
+    t.seq=++p.generation; t.round=p.round;
+    auto cs=(cudaStream_t)stream;
+    t.wall=now746();
+    auto* send=claim790(t,kind,cs);
+    if (!send) return nullptr;
+    ring790.issues[t.current790].host=t.wall;
+    auto rc=cudaMemsetAsync(t.d,0,t.bytes,cs);
+    if (rc==cudaSuccess) rc=cudaMemcpyAsync(t.gen,send,sizeof(Tick746),cudaMemcpyHostToDevice,cs);
+    if (rc==cudaSuccess) {
+        clock746<<<1,1,0,cs>>>(t.d,t.gen,Probe746{});
+        rc=cudaPeekAtLastError();
+    }
+    if (rc!=cudaSuccess) { bad770(t,0,16384,rc); return nullptr; }
+    t.issued=true;
+    return t.exec ? (void*)t.exec : exec;
+}
+void finish746(void* exec,void* stream,bool success) {
+    auto& p=prof746;
+    auto it=p.twins.find(exec);
+    if (it==p.twins.end()) return;
+    auto& t=*it->second;
+    auto cs=(cudaStream_t)stream;
+    if (!t.running) return;
+    t.running=false;
+    if (t.lease785) {
+        if (success && t.matches785 && (!policy746().profile || t.issued)) {
+            const size_t bytes=t.image.pairs785.size()*sizeof(unsigned);
+            success=cudaMemcpyAsync(t.matches785,g_pr_stage.att_shadow,bytes,cudaMemcpyDeviceToHost,cs)==cudaSuccess &&
+                    cudaEventRecord(t.done785,cs)==cudaSuccess;
+            t.trace785=success;
+        }
+        if (success) success=cudaEventRecord(bank785.last,cs)==cudaSuccess;
+        t.lease785=bank785.held=false;
+        if (success) {
+            bank785.issued=true; ++bank785.graphs; bank785.fallback+=t.image.fallback785;
+            bank785.overlaps+=t.image.overlaps785; bank785.serial+=t.image.serial785;
+        }
+    }
+    if (t.acquired) {
+        if (cudaEventRecord(pin770.fence,cs)!=cudaSuccess) success=false;
+        pin770.busy=t.acquired=false;
+    }
+    if (!success) { bad770(t,0,1024,cudaErrorLaunchFailure); (void)cudaDeviceSynchronize(); t.issued=false; return; }
+    if (plan770().p2b()) {
+        const auto& c=t.image.stats;
+        played782.pid+=c.pid; played782.pin+=c.pin;
+        played782.coarse+=c.coarse; played782.all+=c.all;
+        played782.halo+=c.halo; played782.noop+=c.noop;
+    }
+    if(plan770().trialKey800()) {
+        for(int j=0;j<Plan770::reasons800;++j) executed800[j]+=t.image.counts800[j];
+        vetoes800|=t.image.veto800;
+    }
+    if (plan770().p2()) {
+        const auto& a=t.image.ops;
+        played778.r+=a.r; played778.k+=a.k; played778.z+=a.z;
+        played778.k10+=a.k10; played778.tc_bytes+=a.tc_bytes;
+        played778.tc+=a.tc; played778.down+=a.down; played778.q4+=a.q4;
+    }
+    pinCalls770+=t.image.pin; hc770[0]+=t.image.first; hc770[1]+=t.image.second;
+    if (!t.issued) return;
+    clock746<<<1,1,0,cs>>>(t.d+t.map.points.size()+1,t.gen,Probe746{});
+    auto rc=cudaPeekAtLastError();
+    if (rc==cudaSuccess) rc=cudaEventRecord(t.sealed,cs);
+    if (rc==cudaSuccess) rc=cudaStreamWaitEvent(p.copy,t.sealed,0);
+    auto& r=ring790;
+    auto& x=r.issues[t.current790];
+    if (x.sealed || x.seq!=t.seq || x.serial!=t.serial || x.ticket!=r.head ||
+        x.dict!=t.dict790 || x.round!=p.round || x.stream!=uintptr_t(cs) ||
+        x.bytes!=t.bytes || x.offset>slab790 || x.bytes>slab790-x.offset)
+        rc=cudaErrorInvalidValue;
+    if (rc==cudaSuccess) rc=cudaMemcpyAsync(r.slab+x.offset,t.d,t.bytes,cudaMemcpyDeviceToHost,p.copy);
+    if (rc==cudaSuccess) rc=cudaEventRecord(r.events[x.event].done,p.copy);
+    t.issued=false;
+    if (rc!=cudaSuccess) {
+        bad770(t,t.map.points.size()+1,32768,rc);
+        (void)cudaDeviceSynchronize(); return;
+    }
+    x.sealed=true; r.events[x.event].seq=x.seq;
+    t.last790=x.event; t.lastSeq790=x.seq;
+}
+// Only the owner enters these serializers, after every worker has drained and STOP is frozen.
+static void messages790(const Deferred790& r) {
+    for (size_t j=0;j<r.usedNotes;++j) {
+        const auto& item=r.notices[j];
+        const auto* u=item.data;
+        switch (item.tag) {
+            case 1:
+                std::fprintf(stderr,"RI785_P exec=%llu strip=%llu first=%d rows=%d NS=%d e=%u saved_B=%llu\n",
+                             u[0],u[1],int(u[2]),int(u[3]),int(u[4]),unsigned(u[5]),288ull*u[5]);
+                break;
+            case 2:
+                std::fprintf(stderr,"RI778_MAP graph=%p layer=%d group=%d n=%d type=%d path=%u\n",
+                             reinterpret_cast<void*>(u[0]),int(u[1]),int(u[2]),int(u[3]),int(u[4]),unsigned(u[5]));
+                break;
+            case 3:
+                std::fprintf(stderr,"RI770_RECAPTURE serial=%llu reason=binding\n",u[0]);
+                break;
+            case 4:
+                std::fprintf(stderr,"RI770_BIND serial=%llu T=%llu groups=%llu pin=%llu hc_first=%llu hc_second=%llu lanes=%llu\n",
+                             u[0],u[1],u[2],u[3],u[4],u[5],u[6]);
+                break;
+            case 5:
+                std::fprintf(stderr,"RI778_BIND serial=%llu graph=%p T=%llu groups=%llu effective=%u R=%llu K=%llu Z=%llu TC=%llu DOWN=%llu KV4=%llu\n",
+                             u[0],reinterpret_cast<void*>(u[1]),u[2],u[3],unsigned(u[4]),u[5],u[6],u[7],u[8],u[9],u[10]);
+                break;
+        }
+    }
+}
+static void diagnostic790(const Deferred790& r) {
+    const auto& e=r.error;
+    const auto& a=e.value;
+    const auto* d=e.dict<r.usedMaps?&r.maps[e.dict]:nullptr;
+    const auto* pt=d && e.bin && e.bin<=d->n?&r.points[d->first+e.bin-1]:nullptr;
+    std::fprintf(stderr,"RI798_FAULT actual_points=%zu allowed_points=%zu maps=%zu points=%zu owners=%zu notices=%zu dimension=%u\n",
+        r.attempted800,r.allowed800,r.usedMaps,r.usedPoints,r.usedSlots,r.usedNotes,e.reason);
+    std::fprintf(stderr,"RI746_BAD api=%d id=%llu kind=%s T=%d seq=%llu round=%llu bin=%zu layer=%d phase=%s expected=%llu actual=%llu lo=%llu t=%llu finish=%llu hi=%llu invalid=%u pages=%u dev=%u p97=%u cache=%u dup=%u miss=%u uid_unknown=%u copyB=%u hot=%u retry=%u groups=%u one=%u two=%u reason=%u owners=",
+                 e.api,d?d->id:r.faultID800,d?reinterpret_cast<const char*>(d->kind):(r.faultKind800?r.faultKind800:"unbound"),d?d->rows:r.faultRows800,
+                 e.seq,e.round,e.bin,pt?pt->layer:-1,pt?reinterpret_cast<const char*>(pt->tag):(e.bin?"END":"BEGIN"),
+                 e.seq,a.gen,e.lo,a.t,a.finish,e.hi,a.invalid,a.pages,a.dev,a.p97,a.cache,a.dup,a.miss,
+                 a.uid_unknown,a.copyB,a.hot,a.retry,a.groups,a.one,a.two,e.reason);
+    if (d) for (size_t j=0;j<d->num;++j) std::fprintf(stderr,"%d,",r.slots[d->owner+j]);
+    std::fputc('\n',stderr);
+}
+static void edge790(const Frame790& f,const Deferred790& r) {
+    static const char* const why[]={"open","adjacent","request","cancel","eos","end","owners",
+                                   "no_draft","no_verify","eager_fallback","shutdown","fault"};
+    // Signed launch envelopes, not idle or removable time. A missing edge has valid=0.
+    const auto gap=[](Tick746 begin,Tick746 end)->long long {
+        if (!begin || !end) return 0;
+        return end>=begin?static_cast<long long>(end-begin):-static_cast<long long>(begin-end);
+    };
+    std::fprintf(stderr,"RI787_EDGE epoch=%llu request=%llu it=%llu next=%llu ticket=%llu block=%d ordinal=%d owners=",
+                 f.epoch,r.ownerEpoch[f.index*r.width],f.it,f.next,f.ticket,f.block,f.ordinal);
+    for (int i=0;i<f.slots;++i) {
+        const auto j=f.index*r.width+size_t(i);
+        std::fprintf(stderr,"%d:%llu,",r.owners[j],r.ownerEpoch[j]);
+    }
+    std::fprintf(stderr," C=%d T=%d Tnext=%d device=%d streamD=%llu streamV=%llu last_d_seq=%llu status=%s"
+                        " v_begin=%llu v_end=%llu c_begin=%llu c_end=%llu d_begin=%llu d_end=%llu v_next=%llu"
+                        " VC_valid=%d CD_valid=%d DV_valid=%d VC_ns=%lld CD_ns=%lld DV_ns=%lld"
+                        " draft_graphs=%u eager_context=%u fallback=%u stdout_ns=%llu\n",
+                 f.slots,f.width,f.nextWidth,f.device,f.streamD,f.streamV,f.lastDraft,why[unsigned(f.status)],
+                 f.vStart,f.vEnd,f.cStart,f.cEnd,f.dStart,f.frontierD,f.marker,
+                 int(f.vEnd && f.cStart),int(f.cEnd && f.dStart),int(f.frontierD && f.marker),
+                 gap(f.vEnd,f.cStart),gap(f.cEnd,f.dStart),gap(f.frontierD,f.marker),
+                 f.drafts,f.eager,f.fallback,f.stdout_ns);
+}
+static void journal790(Tick746 stop,Tick746 drainStart) {
+    auto& p=prof746; const auto& r=ring790;
+    auto emit=[](const Stamp790& c) {
+        std::fprintf(stderr,"RI746_CAL before=%llu gpu=%llu after=%llu\n",c.before,c.gpu,c.after);
+    };
+    emit(r.cal[0]);
+    std::fprintf(stderr,"RI787_PLAN schema=78701 mode=deferred pinned_B=%zu archive_B=%zu stride=%zu cap=%zu spacing_ns=%llu points=%zu\n",
+                 slab790,r.archive.size(),r.stride,r.cap,r.spacing,r.inventory);
+    std::fprintf(stderr,"RI798_ARCHIVE maps=%zu points=%zu owners=%zu notices=%zu pair_notes=%zu binding_recaptures=%llu copy_ns=%llu max_copy_ns=%llu timing=REQUIRE_OBSERVER_CHECK\n",
+        r.usedMaps,r.usedPoints,r.usedSlots,r.usedNotes,r.pairNotes800,r.recaptures800,r.copyNs800,r.maxCopy800);
+    messages790(r);
+    for (size_t j=0;j<r.usedMaps;++j) {
+        const auto& d=r.maps[j];
+        std::fprintf(stderr,"RI746_MAP id=%llu n=%zu T=%d kind=%s owners=",d.id,d.n,d.rows,reinterpret_cast<const char*>(d.kind));
+        for (size_t k=0;k<d.num;++k) std::fprintf(stderr,"%d,",r.slots[d.owner+k]);
+        std::fputc('\n',stderr);
+        for (size_t k=0;k<d.n;++k) {
+            const auto& pt=r.points[d.first+k];
+            std::fprintf(stderr,"RI746_POINT %llu %zu %llu %s %d %d %d %d\n",
+                         d.id,k,Tick746(pt.stream),reinterpret_cast<const char*>(pt.tag),pt.layer,pt.group,pt.rows,pt.detail);
+        }
+    }
+    std::fprintf(stderr,"RI746_START ns=%llu\n",p.start);
+    for (const auto& f:r.frame) {
+        if (!f.archived) continue;
+        std::fprintf(stderr,"RI746_ROUND id=%llu block=%d ns=%llu C=%d T=%d\n",f.it,f.block,f.start,f.slots,f.width);
+        for (size_t j=0;j<f.used;++j) {
+            const auto& x=r.issues[f.base+j];
+            std::fprintf(stderr,"RI746_LAUNCH seq=%llu kind=%s\n",x.seq,reinterpret_cast<const char*>(x.kind));
+        }
+        std::fprintf(stderr,"RI746_END round=%llu ns=%llu\n",f.it,f.end);
+        for (size_t j=0;j<f.used;++j) {
+            const auto& x=r.issues[f.base+j];
+            const auto n=r.maps[x.dict].n;
+            const auto offset=f.index*r.stride+(x.offset-f.ring*r.stride);
+            std::fprintf(stderr,"RI746_SAMPLE id=%llu seq=%llu round=%llu host=%llu lo=%llu hi=%llu n=%zu\n",
+                         x.id,x.seq,x.round,x.host,x.lo,x.hi,n);
+            for (size_t i=0;i<n;++i) {
+                Bin746 a{};
+                std::memcpy(&a,r.archive.data()+offset+(i+1)*sizeof(Bin746),sizeof(a));
+                if (a.uid_unknown) std::fprintf(stderr,"RI746_UID seq=%llu bin=%zu uid_unknown=%u\n",x.seq,i,a.uid_unknown);
+                std::fprintf(stderr,"RI746_T %llu %zu %llu %llu %u %u %u %u %u %u %u %u %u %u %u %u\n",
+                    x.seq,i,a.t,a.finish,a.pages,a.dev,a.p97,a.cache,a.dup,a.miss,a.copyB,a.hot,a.retry,a.groups,a.one,a.two);
+            }
+            ++p.consumed;
+        }
+        edge790(f,r);
+    }
+    emit(r.cal[1]);
+    if (p.consumed!=p.generation || std::fflush(stderr) || std::ferror(stderr)) fault790(79026);
+    if (p.failed) diagnostic790(r);
+    std::fprintf(stderr,"RI787_DRAIN drain_ns=%llu serialize_ns=%llu archived=%llu claimed=%llu\n",
+                 stop-drainStart,now746()-stop,r.tail,r.head);
+    std::fprintf(stderr,"RI746_STOP ns=%llu samples=%llu launched=%llu skipped=%llu failed=%llu blocks=%u\n",
+        stop,p.consumed,p.generation,p.skipped,p.failed,p.blocks);
+    if (std::fflush(stderr) || std::ferror(stderr)) fatal770=true;
+}
+void stop746() {
+    auto& p=prof746; auto& r=ring790;
+    if (!p.copy || r.stopped) return;
+    r.stopped=true;
+    const Tick746 drainStart=now746();
+    close790(drainStart,Tail790::Shutdown);
+    const auto synced=cudaDeviceSynchronize();
+    if (synced!=cudaSuccess) fault790(79027,synced);
+    for (auto& kv:p.twins) {
+        collect785(*kv.second);
+        if (kv.second->running || kv.second->issued) fault790(79028);
+    }
+    poll790(true);
+    if (!fatal770) {
+        try { calibration746(1); } catch (...) { fault790(79029); }
+    }
+    const Tick746 stop=now746();
+    if (haro::v095::pf10().owns() && (!p.start || stop<p.start || stop-p.start<128000000000ull || p.blocks!=15))
+        std::fprintf(stderr,"RI815_COVERAGE short_run=%d missing_blocks=%u\n",
+            int(!p.start || stop<p.start || stop-p.start<128000000000ull),15u&~unsigned(p.blocks));
+    if (fatal770 || !p.start || stop<p.start || stop-p.start<128000000000ull ||
+        p.blocks!=15 || !p.generation || p.generation!=r.consumedSeq ||
+        p.skipped || p.failed || r.head!=r.tail || r.armed.ticket ||
+        !r.cal[0].gpu || r.cal[1].gpu<=r.cal[0].gpu) fault790(79030);
+    journal790(stop,drainStart);
+    p.twins.clear(); p.serials.clear(); r.retired.clear();
+    const auto check=[](cudaError_t rc){ if (rc!=cudaSuccess) fatal770=true; };
+    for (auto& e:r.events) if (e.done) check(cudaEventDestroy(e.done));
+    for (auto e:r.ready) if (e) check(cudaEventDestroy(e));
+    for (auto e:r.copied) if (e) check(cudaEventDestroy(e));
+    if (r.cells) check(cudaFree(r.cells));
+    if (r.slab) check(cudaFreeHost(r.slab));
+    check(cudaStreamDestroy(p.copy));
+    p.copy=nullptr;
+    r=Deferred790{};
+}
+#else
+bool resource778(const char*,const void*,int,size_t,int,int,size_t,bool,bool,const void*) { return false; }
+static void bind782(const HaroSplatKvState&,const PrGlobalStage&,const Route782&,
+                    const float*,cudaStream_t,int,int,bool,bool) {}
+bool routeResources778() { return false; }
+void packing778(Reg778) {}
+void call778(unsigned,int,int,std::initializer_list<uintptr_t>) {}
+void decision800(unsigned,int,int,int) {}
+void veto800(unsigned) {}
+void bindings800(std::vector<uintptr_t>&) {}
+void begin770(void*,bool,int,int,const int*,int) {}
+void record770(std::initializer_list<uintptr_t>) {}
+void watch770(const void*,size_t) {}
+int recapture770(void*) { return 0; }
+void count770(int,int,int) {}
+static void strip770(const HaroSplatKvState&,const PrGlobalStage&,const void*,const void*,void*,cudaStream_t,int,int,int,bool) {}
+void calibrate746(int) {}
+void begin746(int,int,const int*) {}
+void mark746(void*,const char*,int,int,int,int,const int32_t*,int) {}
+void bind746(void*,void*,unsigned long long,const char*) {}
+void* select746(void* e,void*,const char*) {return e;}
+void finish746(void*,void*,bool) {}
+void release746(void*) {}
+void round746(int,int,const int*,bool) {}
+void boundary790(int,int) {}
+void eager790(bool) {}
+unsigned long long stdout790(unsigned long long) {return 0;}
+Edge790 take790() {return {};}
+int stamp790(Edge790,void*) {return 0;}
+void stop746() {}
+#endif
+
+// Index the single pending bank by the ORIGINAL first-owner index, not by
+// nondeterministic CTA completion order. Empty entries never participate.
+__global__ void __launch_bounds__(256) gather770(PinnedView770 v,const uint8_t* hk,const uint8_t* hv,
+    const int32_t* ids,const int32_t* counts,uint8_t* sk,uint8_t* sv,int32_t* dup) {
+    constexpr int K=kSplatPrMaxSelPages;
+    const int j=int(blockIdx.x),rh=int(blockIdx.y),tid=int(threadIdx.x);
+    const int flat=rh*K+j;
+    const auto* sel=ids+rh*(K+1);
+    if (tid==0) { v.queue[flat].key.store_uid=0; dup[flat]=-1; }
+    if (sel[0]<0 || sel[0]>K) { asm volatile("trap;"); return; }
+    if (j>=sel[0]) return;
+    const int pg=sel[1+j];
+    if (pg<0 || pg>=counts[0] || unsigned(pg)>=v.pages) { asm volatile("trap;"); return; }
+    __shared__ int slot;
+    // Parallel find, including duplicates within the current head row.
+    if (!tid) slot=INT32_MAX;
+    __syncthreads();
+    for (int prev=rh&1;prev<=rh;prev+=2) {
+        const auto* list=ids+prev*(K+1);
+        if (tid<K && tid<list[0] && (prev<rh || tid<j) && list[1+tid]==pg)
+            atomicMin(&slot,prev*K+tid);
+    }
+    __syncthreads();
+    const int owner=slot;
+    __syncthreads();
+    if (owner!=INT32_MAX) {
+        if (!tid) { dup[flat]=owner; atomicAdd(v.stats+2,1ull); }
+        return;
+    }
+    const size_t out=size_t(flat)*9216;
+    if (tid<(v.ways==8?32:1)) {
+        const Key770 key=haro_coda::key770(v,unsigned(rh&1),unsigned(pg));
+        bool stale=false;
+        const int result=v.ways==8 ? haro_coda::ballotPin782(v,key,stale) : haro_coda::probe770(v,key,&stale);
+        if (!tid) {
+            slot=result;
+        atomicAdd(v.stats,1ull);
+        if (slot>=0) atomicAdd(v.stats+1,1ull);
+        else {
+            atomicAdd(v.stats+6,18432ull);
+            if (stale) atomicAdd(v.stats+3,1ull);
+            if (key.store_uid && key.page_generation)
+                v.queue[flat]=Pending770{key,sk+out,sv+out};
+            else atomicAdd(v.stats+5,1ull);
+        }
+        }
+    }
+    __syncthreads();
+    const int hit=slot;
+    const size_t src=(hit<0 ? size_t(rh&1)*v.pages+pg : size_t(hit))*9216;
+    const auto* k=reinterpret_cast<const uint4*>((hit<0 ? hk : v.k)+src);
+    const auto* val=reinterpret_cast<const uint4*>((hit<0 ? hv : v.v)+src);
+    auto* dstk=reinterpret_cast<uint4*>(sk+out);
+    auto* dstv=reinterpret_cast<uint4*>(sv+out);
+    for (int i=tid;i<576;i+=256) { dstk[i]=k[i]; dstv[i]=val[i]; }
+}
+__global__ void planPin770(PinnedView770 v,int entries) {
+    if (blockIdx.x || threadIdx.x) return;
+    if (!++v.meta[0]) { // all previous readers have drained, retire old claims
+        for (unsigned i=0;i<v.ways*(1u+v.mask);++i) v.mark[i]=0;
+        v.meta[0]=1;
+    }
+    const unsigned seq=v.meta[0];
+    unsigned admitted=0,requested=0;
+    for (int i=0;i<entries;++i) {
+        v.plan[i]=-1;
+        const auto k=v.queue[i].key;
+        if (!k.store_uid) continue;
+        ++requested;
+        if (!k.page_generation || k.kv_head>=2 || k.page_idx>=v.pages ||
+            !haro_coda::equal770(k,haro_coda::key770(v,k.kv_head,k.page_idx))) {
+            ++v.stats[5]; continue;
+        }
+        // Within this single-store strip identical keys were removed by gather770.
+        const unsigned set=haro_coda::set770(k,v.mask);
+        const unsigned first=v.rr[set];
+        for (unsigned j=0;j<v.ways;++j) {
+            const unsigned way=(first+j)&(v.ways-1u), s=v.ways*set+way;
+            if (v.mark[s]==seq) continue;
+            v.mark[s]=seq; v.rr[set]=(way+1)&(v.ways-1u);
+            if (v.tags[s].store_uid) ++v.stats[4];
+            v.tags[s]={}; v.plan[i]=int(s); ++admitted;
+            break;
+        }
+        if (v.plan[i]<0) ++v.stats[5];
+    }
+    v.meta[1]=admitted; v.meta[2]=requested;
+}
+// HW_INVARIANT: the queue matches the two KV heads per physical strip, not user batch size.
+__global__ void __launch_bounds__(256,2) parallelPin800(PinnedView770 v,int entries) {
+    extern __shared__ unsigned sh800[];
+    auto* best=sh800+64; // 256 bytes of CTA counters and control
+    const unsigned lane=threadIdx.x, sets=v.mask+1, slots=sets*v.ways;
+    const unsigned absent=unsigned(entries);
+    if(!lane) {
+        sh800[0]=v.meta[0]+1u;
+        sh800[1]=sh800[0]?sh800[0]:1u;
+        v.meta[0]=sh800[1];
+    }
+    __syncthreads();
+    for(unsigned i=lane;i<slots;i+=256) {
+        best[i]=absent;
+        if(!sh800[0]) v.mark[i]=0;
+    }
+    __syncthreads();
+    unsigned requests=0, admitted=0, evicted=0;
+    for(unsigned i=lane;i<absent;i+=256) {
+        v.plan[i]=-1;
+        const auto k=v.queue[i].key;
+        if(!k.store_uid) continue;
+        ++requests;
+        if(!k.page_generation || k.kv_head>=2 || k.page_idx>=v.pages ||
+           !haro_coda::equal770(k,haro_coda::key770(v,k.kv_head,k.page_idx))) continue;
+        const unsigned base=haro_coda::set770(k,v.mask)*v.ways;
+        unsigned carry=i;
+        for(unsigned j=0;j<v.ways && carry!=absent;++j) {
+            const unsigned old=atomicMin(best+base+j,carry); // shared, device only
+            carry=old>carry?old:carry;
+        }
+    }
+    __syncthreads();
+    for(unsigned s=lane;s<sets;s+=256) {
+        const unsigned first=v.rr[s], base=s*v.ways;
+        unsigned j=0;
+        for(;j<v.ways;++j) {
+            const unsigned ix=best[base+j];
+            if(ix==absent) break;
+            const unsigned slot=base+((first+j)&(v.ways-1));
+            evicted+=unsigned(v.tags[slot].store_uid!=0);
+            v.tags[slot]={}; v.mark[slot]=sh800[1]; v.plan[ix]=int(slot);
+        }
+        admitted+=j; v.rr[s]=(first+j)&(v.ways-1);
+    }
+    for(unsigned d=16;d;d>>=1) {
+        requests+=__shfl_down_sync(0xffffffffu,requests,d);
+        admitted+=__shfl_down_sync(0xffffffffu,admitted,d);
+        evicted+=__shfl_down_sync(0xffffffffu,evicted,d);
+    }
+    if(!(lane&31u)) {
+        sh800[8+lane/32]=requests; sh800[16+lane/32]=admitted; sh800[24+lane/32]=evicted;
+    }
+    __syncthreads();
+    if(!lane) {
+        unsigned count=0,used=0,lost=0;
+        for(int j=0;j<8;++j) { count+=sh800[8+j]; used+=sh800[16+j]; lost+=sh800[24+j]; }
+        v.meta[1]=used; v.meta[2]=count; v.stats[4]+=lost; v.stats[5]+=count-used;
+    }
+}
+__global__ void __launch_bounds__(256) commitPin770(PinnedView770 v) {
+    const unsigned i=blockIdx.x;
+    const int dst=v.plan[i];
+    if (dst<0) return;
+    const auto q=v.queue[i];
+    const size_t off=size_t(dst)*9216;
+    for (int j=int(threadIdx.x);j<576;j+=256) {
+        reinterpret_cast<uint4*>(v.k+off)[j]=reinterpret_cast<const uint4*>(q.k)[j];
+        reinterpret_cast<uint4*>(v.v+off)[j]=reinterpret_cast<const uint4*>(q.v)[j];
+    }
+    __syncthreads();
+    if (!threadIdx.x) { v.tags[dst]=q.key; atomicAdd(v.stats+7,1ull); }
+}
+static void pr_gather_phase(const HaroSplatKvState& st, int nb, PrGlobalStage& G, cudaStream_t cs,bool pin=false, bool* owns_pending=nullptr) {
+    if (owns_pending) *owns_pending=false;
     const dim3 grid_dma((unsigned) kSplatPrMaxSelPages, (unsigned) (nb * st.n_head_kv), 1u);
     const bool time_dma = g_takt_dma.enabled && g_takt_dma.d_buf != nullptr;
     if (time_dma) splat_takt_stamp_begin_kernel<<<1u, 1u, 0, cs>>>(g_takt_dma.d_buf);
     static const bool page_dedup = [] {
+        if(plan770().quiet800() || plan770().parallel800 || plan770().p2b()) return plan770().dedup800;
         const char* v = std::getenv("HARO_SPLAT_PAGE_DEDUP");
         return !(v != nullptr && v[0] == '0');
     }();
     const haro_coda::DeviceView coda = r7f_view(st);
     const bool ri419_ef = g_ri419_splat_evict_first.load(std::memory_order_relaxed);
-    if (st.pr_shadow != nullptr && st.pr_host_pinned != nullptr) {
+    if (pin) {
+        if (!G.dup_src || !st.pin_epoch770 || !st.pin_desc770 || st.pr_shadow || st.pr_cow ||
+            st.private_flight || st.pr_use_q3 || nb<1 || nb>kSplatPrMaxBatch || st.n_head_kv!=2)
+            throw std::runtime_error("RI770 invalid staged binding");
+        gather770<<<grid_dma,256,0,cs>>>(pinned770(st),st.pr_host_k_dev,st.pr_host_v_dev,
+            G.sel_ids,st.d_counts,G.stage_k,G.stage_v,G.dup_src);
+        splat_check("pin_gather770");
+        splat_pr_gather_dup_fill_kernel<<<grid_dma,256,0,cs>>>(
+            G.sel_ids,G.dup_src,nb,2,false,G.stage_k,G.stage_v);
+        splat_check("pin_duplicates770");
+    } else if (st.pr_shadow != nullptr && st.pr_host_pinned != nullptr) {
         const auto* sh = static_cast<const HaroSplatShadowState*>(st.pr_shadow);
         if (page_dedup && nb > 1 && G.dup_src != nullptr) {
             splat_pr_gather_shadow_dedup_kernel<<<grid_dma, 256u, 0, cs>>>(
@@ -11663,8 +14805,9 @@ static void pr_gather_phase(const HaroSplatKvState& st, int nb, PrGlobalStage& G
                 G.sel_ids, nb, st.n_head_kv, st.pr_max_pages, st.pr_use_q3,
                 G.stage_k, G.stage_v, ri419_ef);
         }
-    } else if (page_dedup && nb > 1 && G.dup_src != nullptr) {
+    } else if (((page_dedup && nb > 1) || (coda.cache_active && coda.ways==8)) && G.dup_src != nullptr) {
         if (coda.cache_active || coda.stats != nullptr) {
+            if (owns_pending) *owns_pending=coda.cache_active && !st.private_flight;
             if(!st.private_flight) haro_coda::reset_pending(cs);
             const uint32_t cshift = (uint32_t) std::max(0, haro_cow::chunk_shift());
             if (haro_coda::is_l2_evict_first()) {
@@ -11704,6 +14847,49 @@ static void pr_gather_phase(const HaroSplatKvState& st, int nb, PrGlobalStage& G
     splat_check("pr_gather_pcie");
 }
 
+bool pinResources770(bool pin,bool trace) {
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+
+    const auto inspect=[](const char* label,const void* kernel,int threads,int limit) {
+        cudaFuncAttributes at{};
+        int resident=0;
+        if (cudaFuncGetAttributes(&at,kernel)!=cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident,kernel,threads,0)!=cudaSuccess)
+            return false;
+        std::fprintf(stderr,"RI770_RESOURCE kernel=%s regs=%d smem=%zu local=%zu blocks=%d threads=%d limit=%d\n",
+            label,at.numRegs,at.sharedSizeBytes,at.localSizeBytes,resident,threads,limit);
+        return at.localSizeBytes==0 && at.numRegs>0 && at.numRegs<=limit &&
+               at.maxThreadsPerBlock>=threads && resident>0;
+    };
+    if (trace && !inspect("clock746",(const void*)clock746,128,128)) return false;
+    if (trace && !inspect("edgeClock790",(const void*)edgeClock790,1,128)) return false;
+    if (!pin) return true;
+    if (plan770().parallel800) {
+        const auto& p=plan770();
+        const auto ways=p.ways782();
+        if ((ways!=4 && ways!=8) || p.slots<unsigned(ways) || (p.slots&(p.slots-1)) ||
+            p.slots>(INT32_MAX-256u)/sizeof(unsigned)) return false;
+        const int bytes=int(256+sizeof(unsigned)*p.slots);
+        cudaFuncAttributes a{}; int resident=0,capacity=0;
+        if (cudaDeviceGetAttribute(&capacity,cudaDevAttrMaxSharedMemoryPerBlockOptin,p.device)!=cudaSuccess ||
+            cudaFuncGetAttributes(&a,parallelPin800)!=cudaSuccess || capacity<bytes ||
+            a.sharedSizeBytes>size_t(capacity-bytes) || a.localSizeBytes || a.numRegs<=0 || a.numRegs>128 ||
+            a.maxThreadsPerBlock<256 || cudaFuncSetAttribute(parallelPin800,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes)!=cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident,parallelPin800,256,bytes)!=cudaSuccess || resident<2)
+            return false;
+        std::fprintf(stderr,"W7_PIN planner=parallel slots=%llu dynamic=%d regs=%d local=%zu resident=%d\n",
+            (unsigned long long)p.slots,bytes,a.numRegs,a.localSizeBytes,resident);
+    }
+    return inspect("rotate770",(const void*)rotate770,1,128) &&
+           inspect("stamps770",(const void*)stamps770,1,128) &&
+           inspect("gather770",(const void*)gather770,256,96) &&
+           inspect("planPin770",(const void*)planPin770,1,128) &&
+           inspect("commitPin770",(const void*)commitPin770,256,96) &&
+           inspect("ownership746",(const void*)ownership746,128,128);
+#else
+    (void)pin; (void)trace; return false;
+#endif
+}
 static void pr_attend_phase(const HaroSplatKvState& st, const float* qb, const int32_t* sb, int step_stride,
                             haro::tree::SplatTile tm, int nb, const QsaShapes& s, PrGlobalStage& G, float* ob,
                             cudaStream_t cs,Ri716Meter* meter=nullptr) {
@@ -11716,8 +14902,46 @@ static void pr_attend_phase(const HaroSplatKvState& st, const float* qb, const i
         const char* v = std::getenv("HARO_SPLAT_ATTEND_SHADOW");
         return v != nullptr && v[0] == '1';
     }();
-    const int att_ns = haro_splat_attend_splits();
+    const int att_ns = selected812 ? selected812 : haro_splat_attend_splits();
     const dim3 grid_att_m((unsigned) nb, (unsigned) s.n_head, 1u);
+    if (selected812) {
+        const dim3 work812(unsigned(att_ns),unsigned(nb*st.n_head_kv),1u);
+        if (att_ns!=8 && att_ns!=16 && att_ns!=32) {
+            split812<<<work812,256,0,cs>>>(att_ns,
+                qb, st.hot_sink_k, st.hot_sink_v, st.hot_ring_k, st.hot_ring_v,
+                G.stage_k, G.stage_v, G.sel_ids,
+                st.d_counts, sb, step_stride, tm,
+                nb, (int) s.n_head, st.n_head_kv,
+                st.cfg.sink_len, st.cfg.hot_cap, st.pr_use_q3, st.cfg.cold_nope,
+                G.att_scratch);
+            splat_check("split812");
+            if (policy746().profile && !meter) mark746(cs,"SPLAT_ATTN:stock_split",-1,0,nb);
+            if (meter) meter->begin(Ri716Meter::Merge);
+            merge812<<<grid_att_m,256,0,cs>>>(att_ns,G.att_scratch,nb,int(s.n_head),ob);
+        } else {
+            // Keep the compiled ScaleShift and merge reductions verbatim.
+            auto static812=[&](auto tag) {
+                constexpr int N812=decltype(tag)::value;
+                splat_pr_attend_split_v2_ss_kernel<N812,4,4,false><<<work812,256,0,cs>>>(
+                qb, st.hot_sink_k, st.hot_sink_v, st.hot_ring_k, st.hot_ring_v,
+                G.stage_k, G.stage_v, G.sel_ids,
+                st.d_counts, sb, step_stride, tm,
+                nb, (int) s.n_head, st.n_head_kv,
+                st.cfg.sink_len, st.cfg.hot_cap, st.pr_use_q3, st.cfg.cold_nope,
+                G.att_scratch);
+                splat_check("split812_static");
+                if (policy746().profile && !meter) mark746(cs,"SPLAT_ATTN:stock_split",-1,0,nb);
+                if (meter) meter->begin(Ri716Meter::Merge);
+                splat_pr_attend_merge_kernel<N812><<<grid_att_m,256,0,cs>>>(G.att_scratch,nb,int(s.n_head),ob);
+            };
+            if (att_ns==8) static812(std::integral_constant<int,8>{});
+            else if (att_ns==16) static812(std::integral_constant<int,16>{});
+            else static812(std::integral_constant<int,32>{});
+        }
+        splat_check("merge812");
+        haro::w9::witness(haro::w9::Split,nb,cs);
+        return;
+    }
     if (att_ns != kSplatPrAttSplits) {
         const dim3 grid_ns((unsigned) att_ns, (unsigned) (nb * st.n_head_kv), 1u);
         if (att_ns == 32) {
@@ -11729,6 +14953,7 @@ static void pr_attend_phase(const HaroSplatKvState& st, const float* qb, const i
                 st.cfg.sink_len, st.cfg.hot_cap, st.pr_use_q3, st.cfg.cold_nope,
                 G.att_scratch);
             splat_check("pr_attend_split_v2_s32");
+            if (policy746().profile && !meter) mark746(cs,"SPLAT_ATTN:stock_split",-1,0,nb);
             if (meter) meter->begin(Ri716Meter::Merge);
             splat_pr_attend_merge_kernel<32><<<grid_att_m, 256u, 0, cs>>>(G.att_scratch, nb, (int) s.n_head, ob);
         } else {
@@ -11740,6 +14965,7 @@ static void pr_attend_phase(const HaroSplatKvState& st, const float* qb, const i
                 st.cfg.sink_len, st.cfg.hot_cap, st.pr_use_q3, st.cfg.cold_nope,
                 G.att_scratch);
             splat_check("pr_attend_split_v2_s16");
+            if (policy746().profile && !meter) mark746(cs,"SPLAT_ATTN:stock_split",-1,0,nb);
             if (meter) meter->begin(Ri716Meter::Merge);
             splat_pr_attend_merge_kernel<16><<<grid_att_m, 256u, 0, cs>>>(G.att_scratch, nb, (int) s.n_head, ob);
         }
@@ -11815,6 +15041,7 @@ static void pr_attend_phase(const HaroSplatKvState& st, const float* qb, const i
         splat_check("pr_attend_split");
     }
     if (meter) meter->begin(Ri716Meter::Merge);
+    if (policy746().profile && !meter) mark746(cs,"SPLAT_ATTN:stock_split",-1,0,nb);
     splat_pr_attend_merge_kernel<kSplatPrAttSplits><<<grid_att_m, 256u, 0, cs>>>(
         G.att_scratch, nb, (int) s.n_head, ob);
     splat_check("pr_attend_merge");
@@ -11842,7 +15069,7 @@ static bool r734_route(const HaroSplatKvState&,const float*,const int32_t*,int,i
 #endif
 }  // namespace
 
-// The prefill tile is linear (no tree or shadow). One CTA owns
+// RI718. The prefill tile is linear (no tree or shadow). One CTA owns
 // one (row, KV head, split). Four warps cover eight Q heads. HW_INVARIANT:
 // a warp has 32 lanes, each holding two groups of four of the 256 columns.
 // Each source vector is decoded once per warp. Never share running state.
@@ -11965,12 +15192,452 @@ static void ri718_attend(const HaroSplatKvState& st,const float* q,const int32_t
     splat_pr_attend_merge_kernel<NS><<<dim3(nb,16),256,0,cs>>>(g.att_scratch,nb,16,out);
     splat_check("RI718 tail merge");
 }
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
 
+// RI746. HW_INVARIANT: 16:2 GQA with 256 columns, one complete 32-lane
+// warp per pair. NS indexes the existing split/merge wire layout.
+enum class Route746 : unsigned { Stage, Indirect, ScaleShift };
+struct View746 {
+    const float* q;
+    const uint16_t *sk,*sv,*rk,*rv;
+    const uint8_t *pk,*pv;
+    const CascSrc* src;
+    const int32_t *ids,*nsel,*counts,*steps;
+    int stride,sink,cap,rows;
+    bool nope;
+    haro::tree::SplatTile tile;
+    float* partial;
+    uint8_t* retries;
+};
+template<int NS,Route746 R,bool Q3>
+__global__ void __launch_bounds__(128,4) v2ind_2h(View746 v746) {
+    static_assert(NS==8 || NS==16 || NS==32,"HW_INVARIANT: partial ABI");
+    constexpr bool indirect=R==Route746::Indirect, ss=R==Route746::ScaleShift;
+    constexpr size_t pitch=Q3 ? 112u : 144u;
+    const int stride=v746.stride,cap=v746.cap,sink=v746.sink;
+    const bool nope=v746.nope;
+    const float* q=v746.q;
+    const int32_t *steps=v746.steps,*counts=v746.counts;
+    float* partial=v746.partial;
+    const int split=int(blockIdx.x), rh=int(blockIdx.y), row=rh>>1, kv=rh&1;
+    const int warp=int(threadIdx.x)>>5, lane=int(threadIdx.x)&31;
+    const int first=kv*8+2*warp, blk=lane>>2, sub=lane&3, d=blk*32+4*sub;
+    if (row>=v746.rows) return;
+    const int pos=steps[size_t(row)*stride+kStepPos], cold=counts[2];
+    if (pos<0) {
+        // Match the stock negative-position append sentinel. No token
+        // reads, no stale partials, a neutral merge and no retry flags.
+        #pragma unroll
+        for (int h=0;h<2;++h) {
+            const size_t head=size_t(row)*16+first+h;
+            float* base=partial+head*NS*258;
+            float* dst=base+split*(NS==32 ? 256 : 258);
+            #pragma unroll
+            for (int i=0;i<8;++i) dst[32*i+lane]=0.f;
+            if (!lane) {
+                float* stats=NS==32 ? base+NS*256+2*split : dst+256;
+                stats[0]=-1e30f; stats[1]=0.f;
+                if (ss && v746.retries) v746.retries[head*NS+split]=0;
+            }
+        }
+        return;
+    }
+    const int n=v746.nsel ? v746.nsel[rh] : v746.ids[size_t(rh)*(kSplatPrMaxSelPages+1)];
+    if (n<0 || n>kSplatPrMaxSelPages || sink<0 || cold<sink || cap<=0 || pos==INT32_MAX ||
+        int64_t(pos)+1-cold>cap) { asm volatile("trap;"); return; }
+    float qr[2][8],a[2][8],m[2],l[2];
+    #pragma unroll
+    for (int h=0;h<2;++h) {
+        const float* p=q+(size_t(row)*16+first+h)*256;
+        #pragma unroll
+        for (int i=0;i<8;++i) {
+            qr[h][i]=p[d+(i&3)+(i>=4 ? 16 : 0)];
+            a[h][i]=0.f;
+        }
+        m[h]=-1e30f;
+        l[h]=0.f;
+    }
+    auto consume=[&](const float k[8],const float v[8],bool page,unsigned active) {
+        const float mask=(page && nope && blk<4) ? 0.f : 1.f;
+        const float scale=(page && nope) ? (1.f/16.f)*1.41421356f : 1.f/16.f;
+        float dots[2]={0.f,0.f};
+        #pragma unroll
+        for (int i=0;i<8;++i) {
+            #pragma unroll
+            for (int h=0;h<2;++h) dots[h]=fmaf(qr[h][i]*mask,k[i],dots[h]);
+        }
+        #pragma unroll
+        for (int off=16;off>0;off>>=1) {
+            #pragma unroll
+            for (int h=0;h<2;++h)
+                dots[h]+=__shfl_xor_sync(0xffffffffu,dots[h],off);
+        }
+        #pragma unroll
+        for (int h=0;h<2;++h) {
+            if ((active & (1u<<h))==0) continue;
+            const float z=dots[h]*scale, next=fmaxf(m[h],z);
+            const float alpha=__expf(m[h]-next), beta=__expf(z-next);
+            #pragma unroll
+            for (int i=0;i<8;++i) a[h][i]=fmaf(a[h][i],alpha,beta*v[i]);
+            l[h]=fmaf(l[h],alpha,beta);
+            m[h]=next;
+        }
+    };
+    const int ct=n*64, rc=(ct+NS-1)/NS, begin=split*rc,end=min(ct,(split+1)*rc);
+    unsigned active=3;
+    if constexpr (ss) {
+        unsigned oor[2]={0,0};
+        const float qm=(nope && blk<4) ? 0.f : 1.f;
+        const float mul=((nope ? 1.41421356f : 1.f)/16.f)*1.4426950408889634f;
+        // Preserve the four-token grouping from the split origin, not
+        // from a page seam. Issue one raw tuple at a time for both heads.
+        const int grouped=begin+((end-begin)/4)*4;
+        for (int t=begin;t<end;++t) {
+            const size_t offset=(size_t(rh)*kSplatPrMaxSelPages*64+t)*pitch;
+            float dots[2]={}, val[8]; float dv=1.f;
+            if constexpr (Q3) {
+                float k[8];
+                load_splat_q3_8(v746.pk+offset,blk,sub,k);
+                load_splat_q3_8(v746.pv+offset,blk,sub,val);
+                #pragma unroll
+                for (int i=0;i<8;++i) {
+                    #pragma unroll
+                    for (int h=0;h<2;++h) dots[h]=fmaf(qr[h][i]*qm,k[i],dots[h]);
+                }
+            } else {
+                const auto key=splat_q4_fetch(v746.pk+offset,blk,sub);
+                const auto value=splat_q4_fetch(v746.pv+offset,blk,sub);
+                #pragma unroll
+                for (int h=0;h<2;++h) dots[h]=splat_q4_dot_raw_ss(key,qr[h],qm);
+                if (t<grouped) {
+                    dv=__half2float(__ushort_as_half(value.d_bits));
+                    #pragma unroll
+                    for (int i=0;i<8;++i) val[i]=float(int((value.packed>>(8*(i&3)+4*(i>>2)))&15u)-8);
+                } else splat_q4_unpack(value,val);
+            }
+            #pragma unroll
+            for (int off=16;off>0;off>>=1) {
+                #pragma unroll
+                for (int h=0;h<2;++h) dots[h]+=__shfl_xor_sync(0xffffffffu,dots[h],off);
+            }
+            #pragma unroll
+            for (int h=0;h<2;++h) {
+                const float z=dots[h]*mul;
+                oor[h]|=unsigned(!(z>=-24.f && z<=48.f));
+                const float w=splat_ss_ex2(z-16.f), sw=w*dv;
+                #pragma unroll
+                for (int i=0;i<8;++i) a[h][i]=fmaf(sw,val[i],a[h][i]);
+                l[h]+=w;
+            }
+        }
+        active=0;
+        #pragma unroll
+        for (int h=0;h<2;++h) {
+            if (begin<end) {
+                const bool replay=__any_sync(0xffffffffu,oor[h] || !(l[h]>=0x1p-41f && l[h]<=0x1p58f));
+                if (replay) {
+                    active |= 1u<<h;
+                    l[h]=0.f;
+                    #pragma unroll
+                    for (int i=0;i<8;++i) a[h][i]=0.f;
+                } else m[h]=16.f*0.6931471805599453f;
+            }
+            if (lane==0 && v746.retries)
+                v746.retries[(size_t(row)*16+first+h)*NS+split]=uint8_t((active>>h)&1u);
+        }
+    }
+    if (active) for (int t=begin;t<end;) {
+        const size_t page=size_t(rh)*kSplatPrMaxSelPages+(t>>6);
+        const uint8_t* kp=indirect ? v746.src[page].k : v746.pk+page*64*pitch;
+        const uint8_t* vp=indirect ? v746.src[page].v : v746.pv+page*64*pitch;
+        if (!kp || !vp) { asm volatile("trap;"); return; }
+        const int until=min(end,((t>>6)+1)*64);
+        for (;t<until;++t) {
+            float k[8],v[8];
+            const size_t offset=size_t(t&63)*pitch;
+            if constexpr (Q3) {
+                load_splat_q3_8(kp+offset,blk,sub,k);
+                load_splat_q3_8(vp+offset,blk,sub,v);
+            } else {
+                splat_q4_unpack(splat_q4_fetch(kp+offset,blk,sub),k);
+                splat_q4_unpack(splat_q4_fetch(vp+offset,blk,sub),v);
+            }
+            consume(k,v,true,active);
+        }
+    }
+    const auto span=v746.tile.span(row,pos);
+    const int fixed=min(sink,span.end+1), main_n=fixed+max(0,span.end+1-cold);
+    const int hot=main_n+span.extra;
+    const int per=hot/NS+(hot%NS!=0), start=(cold-sink)%cap;
+    const int64_t high=int64_t(split+1)*per;
+    const int last=high<hot ? int(high) : hot;
+    for (int t=split*per;t<last;++t) {
+        const int absolute=t<fixed ? t : t<main_n ? cold+(t-fixed) : span.at(t-main_n);
+        const bool anchor=absolute<sink;
+        if (absolute<0 || (!anchor && (absolute<cold || absolute-cold>=cap))) {
+            asm volatile("trap;"); return;
+        }
+        const int slot=anchor ? absolute : ri718_slot(cold,absolute-cold,sink,cap,start);
+        const size_t off=(size_t(slot)*2+kv)*256;
+        float k[8],v[8];
+        load_fp16_8((anchor ? v746.sk : v746.rk)+off,blk,sub,k);
+        load_fp16_8((anchor ? v746.sv : v746.rv)+off,blk,sub,v);
+        consume(k,v,false,3u);
+    }
+    // Same merge bytes as v2, including empty splits and planar NS=32 stats.
+    #pragma unroll
+    for (int h=0;h<2;++h) {
+        float* base=partial+(size_t(row)*16+first+h)*NS*258;
+        float* dst=base+split*(NS==32 ? 256 : 258);
+        if constexpr (NS==32) {
+            // HW_INVARIANT: aligned scratch, planar 256-float stride and
+            // four-column lane bases preserve the stock 16-byte stores.
+            asm volatile("st.global.v4.f32 [%0], {%1, %2, %3, %4};"
+                :: "l"(__cvta_generic_to_global(dst+d)), "f"(a[h][0]), "f"(a[h][1]), "f"(a[h][2]), "f"(a[h][3]) : "memory");
+            asm volatile("st.global.v4.f32 [%0], {%1, %2, %3, %4};"
+                :: "l"(__cvta_generic_to_global(dst+d+16)), "f"(a[h][4]), "f"(a[h][5]), "f"(a[h][6]), "f"(a[h][7]) : "memory");
+        } else {
+            #pragma unroll
+            for (int i=0;i<4;++i) {
+                dst[d+i]=a[h][i];
+                dst[d+i+16]=a[h][i+4];
+            }
+        }
+        if (lane==0) {
+            float* stats=NS==32 ? base+NS*256+2*split : dst+256;
+            stats[0]=m[h];
+            stats[1]=l[h];
+        }
+    }
+}
+template<int NS,Route746 R>
+static void launch746(const View746& view,bool q3,cudaStream_t cs) {
+    dim3 grid(NS,2*view.rows);
+    if (q3) v2ind_2h<NS,R,true><<<grid,128,0,cs>>>(view);
+    else v2ind_2h<NS,R,false><<<grid,128,0,cs>>>(view);
+    splat_check("RI746 paired split");
+}
+template<int NS>
+static void attend746(const View746& v,bool q3,Cold740 mode,float* out,cudaStream_t cs) {
+    if constexpr (NS!=8) {
+        if (mode==Cold740::Indirect) launch746<NS,Route746::Indirect>(v,q3,cs);
+        else if (mode==Cold740::ScaleShift) launch746<NS,Route746::ScaleShift>(v,q3,cs);
+        else launch746<NS,Route746::Stage>(v,q3,cs);
+    } else {
+        if (mode==Cold740::ScaleShift) launch746<NS,Route746::ScaleShift>(v,q3,cs);
+        else launch746<NS,Route746::Stage>(v,q3,cs);
+    }
+    if (policy746().profile) mark746(cs,"SPLAT_ATTN:paired_split",-1,0,v.rows,NS);
+    splat_pr_attend_merge_kernel<NS><<<dim3(v.rows,16),256,0,cs>>>(v.partial,v.rows,16,out);
+    splat_check("RI746 paired merge");
+}
+
+struct Dispatch746 {
+    Cold740 mode;
+    int ns;
+    uint64_t generation;
+    bool q3,tree,eligible;
+};
+static bool owned746(const PrGlobalStage& g,const void* ptr,size_t bytes) {
+    const auto base=uintptr_t(g.base), p=uintptr_t(ptr);
+    return base && p>=base && p-base<=g.bytes && bytes<=g.bytes-(p-base);
+}
+struct State785 {
+    float q[8], acc[8], mx, sum;
+};
+__device__ __forceinline__ void init785(State785& z,const float* src,int d) {
+    z.mx=-1e30f; z.sum=0.0f;
+#pragma unroll
+    for(int i=0;i<8;++i) {
+        z.acc[i]=0.f; z.q[i]=src[d+(i&3)+(i>>2)*16];
+    }
+}
+__device__ __forceinline__ void update785(State785& z,const float* k,const float* v,float mask,float scale) {
+    float dot=0.f;
+#pragma unroll
+    for(int i=0;i<8;++i) dot=fmaf(z.q[i]*mask,k[i],dot);
+#pragma unroll
+    for(int shift=16;shift;shift>>=1) dot+=__shfl_xor_sync(0xffffffffu,dot,shift);
+    const float score=dot*scale, m=fmaxf(z.mx,score);
+    const float alpha=__expf(z.mx-m),beta=__expf(score-m);
+#pragma unroll
+    for(int i=0;i<8;++i) z.acc[i]=fmaf(z.acc[i],alpha,beta*v[i]);
+    z.sum=fmaf(z.sum,alpha,beta); z.mx=m;
+}
+template<int NS>
+__device__ __forceinline__ void finish785(State785& z,const View746& v,int row,int qh,int split,int lane,int d) {
+    // The ordinary, linear ColdPairs=false path. Each row owns its causal end.
+    const int end=v.steps[size_t(row)*v.stride+kStepPos];
+    const int sinks=min(end+1,v.sink), lo=max(v.sink,v.counts[2]);
+    const int count=sinks+max(0,end-lo+1), span=(count+NS-1)/NS;
+    const int start=(lo-v.sink)%v.cap;
+    for(int i=split*span;i<min(count,(split+1)*span);++i) {
+        const int slot=i<sinks ? i : ri718_slot(lo,i-sinks,v.sink,v.cap,start);
+        const size_t off=(size_t(slot)*2+(qh>>3))*256;
+        float k[8],val[8];
+        load_fp16_8((i<sinks?v.sk:v.rk)+off,lane>>2,lane&3,k);
+        load_fp16_8((i<sinks?v.sv:v.rv)+off,lane>>2,lane&3,val);
+        update785(z,k,val,1.f,1.f/16.f);
+    }
+    float* base=v.partial+(size_t(row)*16+qh)*NS*258;
+    float* dst=base+split*(NS==32?256:258);
+#pragma unroll
+    for(int i=0;i<4;++i) { dst[d+i]=z.acc[i]; dst[d+16+i]=z.acc[4+i]; }
+    if (!lane) {
+        float* stats=NS==32 ? base+8192+2*split : dst+256;
+        stats[0]=z.mx; stats[1]=z.sum;
+    }
+}
+__device__ __forceinline__ bool valid785(const int32_t* ids,int pages,int lane) {
+    const int n=ids[0];
+    if (n<0 || n>128) return false;
+    bool ok=true;
+    for(int j=lane;j<n;j+=32) {
+        const int p=ids[j+1];
+        ok=ok && p>=0 && p<pages && (!j || ids[j]<p);
+    }
+    return __all_sync(0xffffffffu,ok);
+}
+template<int NS>
+__global__ void __launch_bounds__(256,2) pairCold785(View746 v,int capacity,unsigned* e) {
+    static_assert(kSplatPrMaxSelPages==128 && kSplatPrMaxBatch==16,"HW_INVARIANT stage ABI");
+    const int split=blockIdx.x,h=blockIdx.y&1,r=int(blockIdx.y)&~1;
+    const int lane=threadIdx.x&31,warp=threadIdx.x>>5,qh=h*8+warp;
+    const int d=(lane>>2)*32+(lane&3)*4;
+    if (r>=v.rows) return;
+    const bool both=r+1<v.rows;
+    const int rh=r*2+h;
+    const auto* a=v.ids+rh*129;
+    const auto* b=both ? a+258 : a;
+    const int pages=v.counts[0];
+    if (pages<0 || pages>capacity || !valid785(a,pages,lane) || (both && !valid785(b,pages,lane))) {
+        asm volatile("trap;"); return;
+    }
+    const auto* q=v.q+(size_t(r)*16+qh)*256;
+    State785 x,y;
+    init785(x,q,d);
+    if (both) init785(y,q+4096,d);
+    const int na=64*a[0],nb=both?64*b[0]:0;
+    const int ua=(na+NS-1)/NS,ub=(nb+NS-1)/NS;
+    int ta=min(na,split*ua),tb=min(nb,split*ub);
+    const int ha=min(na,(split+1)*ua),hb=min(nb,(split+1)*ub);
+    const float mask=v.nope && lane<16 ? 0.f : 1.f;
+    const float scale=v.nope ? (1.f/16.f)*1.41421356f : 1.f/16.f;
+    unsigned shared=0;
+    // One launch binds one store, layer, lease and generation. Compare both physical planes too.
+    while (ta<ha || tb<hb) {
+        const int ia=ta>>6,ib=tb>>6;
+        const int pa=ta<ha?a[ia+1]:INT32_MAX,pb=tb<hb?b[ib+1]:INT32_MAX;
+        const bool first=pa<pb || (pa==pb && (ta&63)<=(tb&63));
+        const int t=first?ta:tb;
+        const CascSrc kv=v.src[first?rh*128+ia:(rh+2)*128+ib];
+        bool match=false;
+        if (pa==pb && (ta&63)==(tb&63)) {
+            const auto other=v.src[(rh+2)*128+ib];
+            match=kv.k==other.k && kv.v==other.v;
+        }
+        if (!kv.k || !kv.v) { asm volatile("trap;"); return; }
+        float k[8],val[8];
+        const int off=(t&63)*144;
+        splat_q4_unpack(splat_q4_fetch(kv.k+off,lane>>2,lane&3),k);
+        splat_q4_unpack(splat_q4_fetch(kv.v+off,lane>>2,lane&3),val);
+        if (first) { update785(x,k,val,mask,scale); ++ta; }
+        if (!first || match) { update785(y,k,val,mask,scale); ++tb; }
+        shared+=unsigned(match);
+    }
+    // Count logical token matches once per KV head rather than eight times per GQA group.
+    if (!threadIdx.x && shared) atomicAdd(e,shared);
+    finish785<NS>(x,v,r,qh,split,lane,d);
+    if (both) finish785<NS>(y,v,r+1,qh,split,lane,d);
+}
+template<int NS>
+static void runPair785(View746 v,int pages,float* ob,cudaStream_t cs,int offset) {
+    auto& img=image770;
+    const auto ix=img.pairs785.size();
+    if (!img.source || ix>=kShadow785/sizeof(unsigned)) throw std::runtime_error("RI785 trace extent");
+    auto* e=reinterpret_cast<unsigned*>(g_pr_stage.att_shadow)+ix;
+    if (!owned746(g_pr_stage,e,sizeof(unsigned))) throw std::runtime_error("RI785 trace binding");
+    img.pairs785.push_back({offset,v.rows,NS});
+    record770({78501u,uintptr_t(e),ix,uintptr_t(pages),uintptr_t(v.rows),uintptr_t(offset),
+        uintptr_t(NS),uintptr_t(2*((v.rows+1)/2)),256u,uintptr_t(v.rows&1),144u,uintptr_t(v.src),uintptr_t(v.partial)});
+    ok746(cudaMemsetAsync(e,0,sizeof(unsigned),cs));
+    pairCold785<NS><<<dim3(NS,2*((v.rows+1)/2)),256,0,cs>>>(v,pages,e);
+    splat_check("pairCold785");
+    splat_pr_attend_merge_kernel<NS><<<dim3(v.rows,16),256,0,cs>>>(v.partial,v.rows,16,ob);
+    splat_check("pairCold785 merge");
+}
+#endif
+
+struct Window785 {
+    const HaroSplatKvState& state;
+    const float* q;
+    int rows;
+    cudaStream_t side;
+    cudaEvent_t fork,done;
+    bool planned=false;
+    bool routed=false;
+};
+static bool separate785(const void* a,size_t x,const void* b,size_t y) {
+    const auto u=uintptr_t(a),v=uintptr_t(b);
+    return u && v && x<=UINTPTR_MAX-u && y<=UINTPTR_MAX-v && (u+x<=v || v+y<=u);
+}
+bool lanes785() {
+    const auto& a=g_pr_stage; const auto& b=g_pr_lanes[1];
+    return a.epoch746 && b.epoch746 && a.epoch746!=b.epoch746 &&
+        separate785(a.base,a.bytes,b.base,b.bytes) && a.max_hkv==2 && b.max_hkv==2 &&
+        a.stage_k && a.stage_v && b.stage_k && b.stage_v && a.src_ptrs && b.src_ptrs &&
+        a.att_shadow && b.att_shadow && a.att_scratch && b.att_scratch &&
+        a.cand_id && b.cand_id && a.sel_ids && b.sel_ids && a.dup_src && b.dup_src &&
+        (!policy746().profile || (a.retries746 && b.retries746 && a.retries746!=b.retries746));
+}
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+static void routeOnly785(Window785& b,const QsaShapes& s,const haro_coda::DeviceView& a,
+                         bool pin,cudaStream_t cs) {
+    auto& stage=g_pr_lanes[1];
+    if (b.routed) throw std::runtime_error("RI785 route twice");
+    // Planning only writes queue metadata, marks and cursors. Keep current payloads and tags live.
+    if (a.cache_active && !pin) {
+        haro_coda::coda_plan_commit_kernel<<<1,1,0,cs>>>(a,true);
+        splat_check("RI785 plan");
+        b.planned=true;
+    }
+    const auto v=r7f_view(b.state);
+    int32_t* snap=nullptr;
+    if (haro_lop3_kv::is_coda_sticky() && v.cache_active && !b.state.pin_desc770) {
+        snap=reinterpret_cast<int32_t*>(stage.att_shadow);
+        ok746(cudaMemcpyAsync(snap,v.tags,sizeof(*snap)*size_t(v.n_slots),cudaMemcpyDeviceToDevice,cs));
+        if (b.planned) {
+            haro_coda::overlay785<<<haro_coda::kMaxPending/256,256,0,cs>>>(a,snap,false);
+            splat_check("RI785 overlay");
+        }
+    }
+    record770({78502u,uintptr_t(cs),uintptr_t(b.side),uintptr_t(b.fork),uintptr_t(b.done),
+               uintptr_t(snap),snap?size_t(v.n_slots)*4:0u,uintptr_t(b.planned),stage.epoch746,
+               uintptr_t(b.q),uintptr_t(b.rows),uintptr_t(&b.state),uintptr_t(stage.att_shadow)});
+    ok746(cudaEventRecord(b.fork,cs));
+    ok746(cudaStreamWaitEvent(b.side,b.fork,0));
+    pr_router_phase(b.state,b.q,b.rows,0,s,stage,b.side,snap);
+    ok746(cudaEventRecord(b.done,b.side));
+    b.routed=true;
+}
+static void join785(Window785& b,const haro_coda::DeviceView& a,cudaStream_t cs) {
+    if (!b.routed) throw std::runtime_error("RI785 missing route");
+    ok746(cudaStreamWaitEvent(cs,b.done,0));
+    if (b.planned) {
+        haro_coda::overlay785<<<haro_coda::kMaxPending/256,256,0,cs>>>(a,a.tags,true);
+        splat_check("RI785 revoke");
+        haro_coda::coda_copy_commit_kernel<<<128,256,0,cs>>>(a,9216);
+        splat_check("RI785 publish");
+    }
+    ++image770.overlaps785;
+}
+#endif
 static void splat_attn_decode_impl(const HaroSplatKvState& st, const float* q_f32,
                                    const int32_t* step_dev, int step_stride, int n_rows,
                                    const int32_t* tree_meta, const QsaShapes& s,
                                    float* scratch, float* out_f32, void* stream, PrGlobalStage& G, P97View pf = {},
-                                   Ri716Meter* meter=nullptr,bool tail_split=false,bool tail734=false) {
+                                   Ri716Meter* meter=nullptr,bool tail_split=false,bool tail734=false,
+                                   Origin746 origin=Origin746::Stock,Window785* next785=nullptr,bool consumeRouted785=false) {
     if (!st.enabled || n_rows <= 0) return;
     cudaStream_t cs = (cudaStream_t) stream;
     if (st.cfg.page_router_host) {
@@ -11982,8 +15649,15 @@ static void splat_attn_decode_impl(const HaroSplatKvState& st, const float* q_f3
             const int32_t* sb = step_dev + (size_t) r0 * (size_t) step_stride;
             const haro::tree::SplatTile tm{tree_meta, r0};
 
+            const bool pin=st.pin_desc770 && Scope770::active() && !meter &&
+                origin==Origin746::VerifyDecode && !st.private_flight;
+            if (Scope770::active()) strip770(st,G,qb,sb,ob,cs,nb,r0,step_stride,pin);
+            const bool trace746=policy746().profile && !meter &&
+                (origin==Origin746::VerifyDecode || pf.data);
+            if (trace746) mark746(cs,"OTHER:strip",-1,r0,nb);
             if (meter) meter->begin(Ri716Meter::Route);
-            pr_router_phase(st, qb, nb, r0, s, G, cs);
+            if (!(consumeRouted785 && !r0)) pr_router_phase(st, qb, nb, r0, s, G, cs);
+            if (trace746) mark746(cs,"SPLAT_ATTN:route",-1,r0,nb);
 
             if (meter) meter->begin(Ri716Meter::Retrieve);
             static const bool r75_splat_zc = [] {
@@ -11994,7 +15668,22 @@ static void splat_attn_decode_impl(const HaroSplatKvState& st, const float* q_f3
             if (!(r7f_auto_coda && st.pr_pages_vram)) haro_coda::ensure_init(cs);
             const haro_coda::DeviceView coda_v = r7f_view(st);
             const size_t page_b = st.pr_use_q3 ? 7168ull : 9216ull;
-            const int att_ns = haro_splat_attend_splits();
+        const int wanted812=haro::w9::policy().ns;
+        const bool active812=wanted812 && origin==Origin746::VerifyDecode && !st.private_flight && !pf.data;
+        if (active812 && (!haro_scaleshift_q4_on() || st.pr_use_q3 || st.pr_shadow ||
+            (cow_uid && G.src_ptrs && r75_splat_zc && !tree_meta && (wanted812==16 || wanted812==32)) ||
+            s.n_head!=16 || st.n_head_kv!=2 || st.head_dim!=256 || nb<1 || nb>kSplatPrMaxBatch ||
+            step_stride<=kStepPos || !G.stage_k || !G.stage_v || !G.sel_ids || !G.epoch746 ||
+            !G.att_scratch || !qb || !ob || !sb || !st.d_counts || st.cfg.hot_cap<=0 ||
+            !owned746(G,G.att_scratch,size_t(nb)*16*wanted812*258*sizeof(float))))
+            throw std::runtime_error("W9 split requires staged Q4 ScaleShift");
+        if (haro::w9::policy().slots && origin==Origin746::VerifyDecode)
+            haro::w9::witness(haro::w9::Pool,nb,cs,coda_v.cache_active &&
+                coda_v.n_slots==haro::w9::policy().slots && haro_cow::pid_dev(st)!=nullptr);
+        if (wanted812 && !active812 && origin==Origin746::VerifyDecode)
+            haro::w9::witness(haro::w9::Split,nb,cs,false);
+        SplitScope812 scoped812(active812?wanted812:0);
+            const int att_ns = active812 ? wanted812 : haro_splat_attend_splits();
             // Selection trees do not confer a causal certificate. Non-null branch metadata stays scalar.
             const bool want_hot=tail734;
             const bool want_two_heads=tail_split && !want_hot;
@@ -12034,7 +15723,7 @@ static void splat_attn_decode_impl(const HaroSplatKvState& st, const float* q_f3
                         }
                     }
                     meter->declined734+=nb;
-                    return false; // one original producer, never retry with 
+                    return false; // one original producer, never retry with RI718
                 }
 #endif
                 if (!want_two_heads || tree_meta || s.n_head!=16 || st.n_head_kv!=2 || st.head_dim!=256 ||
@@ -12049,6 +15738,100 @@ static void splat_attn_decode_impl(const HaroSplatKvState& st, const float* q_f3
                 else return false;
                 if (meter) ++meter->legacy740;
                 return true;
+            };
+            // Selection, gather, cache publication and prefill keep their
+            // original precedence. Decide before writing any partial.
+            auto ordinary746=[&](const CascSrc* pages) {
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+                const auto& pol=policy746();
+                if ((!pol.pair && !trace746 && !plan770().pair785()) || meter || want_hot || want_two_heads ||
+                    (origin!=Origin746::VerifyDecode && !trace746)) return false;
+                const size_t bank=size_t(nb)*2*kSplatPrMaxSelPages;
+                const auto mode=select740(st,att_ns,pages);
+                const Dispatch746 d{mode,att_ns,G.epoch746,st.pr_use_q3,tree_meta!=nullptr,
+                    origin==Origin746::VerifyDecode && !st.private_flight && !pf.data && !st.pr_shadow &&
+                    !std::getenv("HARO_SPLAT_ATTEND_SHADOW") && !std::getenv("HARO_SPLAT_SELECT_SHADOW") &&
+                    mode!=Cold740::Unsupported && mode!=Cold740::V3 && (!pages || !tree_meta) &&
+                    s.n_head==16 && st.n_head_kv==2 && st.head_dim==256 &&
+                    nb>0 && nb<=kSplatPrMaxBatch && step_stride>kStepPos && G.max_hkv>=2 &&
+                    st.pr_host_page_bytes==page_b && G.epoch746 && st.d_counts && qb && sb && ob && G.att_scratch &&
+                    (att_ns!=32 || (uintptr_t(G.att_scratch)&15u)==0) &&
+                    st.cfg.sink_len>=0 && st.cfg.hot_cap>0 &&
+                    ri716_span(qb,nb,16384) && ri716_span(ob,nb,16384) &&
+                    ri716_span(sb,nb,size_t(step_stride)*sizeof(int32_t)) &&
+                    ri716_span(st.hot_ring_k,st.cfg.hot_cap,1024) && ri716_span(st.hot_ring_v,st.cfg.hot_cap,1024) &&
+                    r723_aligned(st.hot_ring_k) && r723_aligned(st.hot_ring_v) &&
+                    (!st.cfg.sink_len || (ri716_span(st.hot_sink_k,st.cfg.sink_len,1024) &&
+                        ri716_span(st.hot_sink_v,st.cfg.sink_len,1024) &&
+                        r723_aligned(st.hot_sink_k) && r723_aligned(st.hot_sink_v))) &&
+                    owned746(G,G.att_scratch,size_t(nb)*16*att_ns*258*sizeof(float)) &&
+                    owned746(G,G.sel_ids,size_t(nb)*2*(kSplatPrMaxSelPages+1)*sizeof(int32_t)) &&
+                    owned746(G,G.stage_k,bank*page_b) && owned746(G,G.stage_v,bank*page_b) &&
+                    (!pages || (pages==G.src_ptrs && owned746(G,pages,bank*sizeof(CascSrc))))};
+                const bool use=pol.pair && d.eligible;
+                if (trace746) mark746(cs,"SPLAT_HOST:gather",-1,r0,nb,int(bool(pages)));
+                const bool pair=plan770().pair785() && d.eligible && image770.source && nb>=2 &&
+                    !d.q3 && !tree_meta && !pin && !p97.copy && cow_uid && pages && pages==G.src_ptrs &&
+                    d.mode==Cold740::Indirect && (att_ns==16 || att_ns==32) && st.pr_max_pages>0 &&
+                    st.pr_max_pages<=INT32_MAX && g_pr_stage.att_shadow && !haro_lop3_kv::timer_active() &&
+                    separate785(qb,size_t(nb)*16384,ob,size_t(nb)*16384) && !g_takt_dma.enabled;
+        if (plan770().pair785() && image770.source && !pair) {
+            image770.veto800|=unsigned(!d.eligible) | (unsigned(nb<2)<<1) | (unsigned(d.q3)<<2) |
+                (unsigned(bool(tree_meta))<<3) | (unsigned(bool(pin))<<4) | (unsigned(bool(p97.copy))<<5) |
+                (unsigned(!cow_uid)<<6) | (unsigned(!pages || pages!=G.src_ptrs)<<7) |
+                (unsigned(d.mode!=Cold740::Indirect)<<8) | (unsigned(att_ns!=16 && att_ns!=32)<<9) |
+                (unsigned(!g_pr_stage.att_shadow)<<10) | (unsigned(haro_lop3_kv::timer_active())<<11) |
+                (unsigned(g_takt_dma.enabled)<<12) | (unsigned(!separate785(qb,size_t(nb)*16384,ob,size_t(nb)*16384))<<13);
+        }
+                if (plan770().pair785() && image770.source && !pair) ++image770.fallback785;
+                if (pair) {
+                    const View746 v{qb,st.hot_sink_k,st.hot_sink_v,st.hot_ring_k,st.hot_ring_v,
+                        G.stage_k,G.stage_v,pages,G.sel_ids,nullptr,st.d_counts,sb,step_stride,
+                        st.cfg.sink_len,st.cfg.hot_cap,nb,st.cfg.cold_nope,tm,G.att_scratch,nullptr};
+                    if (att_ns==32) runPair785<32>(v,int(st.pr_max_pages),ob,cs,r0);
+                    else runPair785<16>(v,int(st.pr_max_pages),ob,cs,r0);
+                } else if (use) {
+                    const View746 view{qb,st.hot_sink_k,st.hot_sink_v,st.hot_ring_k,st.hot_ring_v,
+                        G.stage_k,G.stage_v,pages,G.sel_ids,nullptr,st.d_counts,sb,step_stride,
+                        st.cfg.sink_len,st.cfg.hot_cap,nb,st.cfg.cold_nope,tm,G.att_scratch,G.retries746};
+                    if (d.ns==32) attend746<32>(view,d.q3,d.mode,ob,cs);
+                    else if (d.ns==16) attend746<16>(view,d.q3,d.mode,ob,cs);
+                    else attend746<8>(view,d.q3,d.mode,ob,cs);
+                } else if (trace746) {
+                    if (pages) pr_attend_ind_phase(st,qb,sb,step_stride,nb,s,G,pages,nullptr,ob,cs);
+                    else pr_attend_phase(st,qb,sb,step_stride,tm,nb,s,G,ob,cs);
+                } else return false;
+                if (trace746 && st.n_head_kv==2 && !st.pr_shadow) {
+                    Probe746 info;
+        const char* dedup=(plan770().quiet800() || plan770().parallel800 || plan770().p2b()) ? (plan770().dedup800?"1":"0") : std::getenv("HARO_SPLAT_PAGE_DEDUP");
+                    info.ids=G.sel_ids; info.dup=G.dup_src; info.coda=coda_v;
+                    info.sources=pages; info.hk=st.pr_host_k_dev; info.hv=st.pr_host_v_dev;
+                    info.stage=G.stage_k; info.steps=sb; info.counts=st.d_counts;
+                    info.uid=cow_uid; info.pid=haro_cow::pid_dev(st);
+                    info.chunks=haro_cow::uid_count(st); info.shift=std::max(0,haro_cow::chunk_shift());
+                    info.dedup=(((!dedup || dedup[0]!='0') && nb>1) || (coda_v.cache_active && coda_v.ways==8)) && G.dup_src;
+                    info.cache=info.dedup && (coda_v.cache_active || coda_v.stats);
+                    if (pin) { info.pin=pinned770(st); info.dedup=true; }
+                    info.device=!!st.pr_pages_vram; info.shadow=!!st.pr_shadow;
+                    info.rows=nb; info.stride=step_stride; info.pages=st.pr_max_pages; info.tile=tm;
+                    info.ns=active812?wanted812:d.ns; info.b=int(page_b); info.sink=st.cfg.sink_len;
+                    if (use && d.mode==Cold740::ScaleShift) info.retry=G.retries746;
+                    // [0] requested, [1] eligible, [2] launched, [3] declined,
+                    // [4] Q3, [5] token tree, [6] P97, [7] SS requested, [8..] NS.
+            // HW_INVARIANT: eight detail bits and 23 non-sign bits in int32.
+            const int prof_ns812=active812?wanted812:d.ns;
+            if (prof_ns812>INT32_MAX/256) throw std::overflow_error("W9 trace split count");
+                    const int detail=int(pol.pair)+2*int(d.eligible)+4*int(use)+8*int(pol.pair&&!use)+
+                        16*int(d.q3)+32*int(d.tree)+64*int(bool(pf.data))+128*int(haro_scaleshift_q4_on())+256*prof_ns812;
+                    const char* label=pages ? "SPLAT_ATTN:indirect" : mode==Cold740::ScaleShift ?
+                        "SPLAT_ATTN:scaleshift" : mode==Cold740::V3 ? "SPLAT_ATTN:v3" :
+                        mode==Cold740::V2 ? "SPLAT_ATTN:staged" : "SPLAT_ATTN:v1";
+                    point746(cs,pair?"SPLAT_ATTN:pair785":label,int(d.generation),r0,nb,detail,info);
+                }
+                return true;
+#else
+                (void)pages; return false;
+#endif
             };
             if (r75_splat_zc && tree_meta == nullptr && st.pr_shadow == nullptr && G.src_ptrs != nullptr &&
                 cow_uid != nullptr && (att_ns == 16 || att_ns == 32) &&
@@ -12087,20 +15870,51 @@ static void splat_attn_decode_impl(const HaroSplatKvState& st, const float* q_f3
                 }
                 if (time_dma) splat_takt_stamp_end_kernel<<<1u, 1u, 0, cs>>>(g_takt_dma.d_buf);
                 splat_check("pr_gather_pcie_dedup_ind_coda");
-                if (!paired_tail(G.src_ptrs))
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+                Window785* fork785=(r0+nb==n_rows)?next785:nullptr;
+                if (fork785) routeOnly785(*fork785,s,coda_v,pin,cs);
+#endif
+                if (!paired_tail(G.src_ptrs) && !ordinary746(G.src_ptrs))
                     pr_attend_ind_phase(st,qb,sb,step_stride,nb,s,G,G.src_ptrs,nullptr,ob,cs,meter);
                 if (!st.private_flight) {
                     if (meter) { meter->begin(Ri716Meter::Commit734); ++meter->commits740; }
-                    haro_coda::commit_step(page_b,cs);
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+                    if (fork785) join785(*fork785,coda_v,cs);
+#endif
+                    if (!next785 || r0+nb!=n_rows) haro_coda::commit_step(page_b,cs);
+                    if (trace746) mark746(cs,"SPLAT_HOST:coda",-1,r0,nb);
                 }
                 if (meter) meter->begin(Ri716Meter::Tail);
             } else {
-                pr_gather_phase(st, nb, G, cs);
-                if (!paired_tail(nullptr))
+                bool owns_pending=false;
+                pr_gather_phase(st, nb, G, cs,pin,&owns_pending);
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+                Window785* fork785=(r0+nb==n_rows)?next785:nullptr;
+                if (fork785) routeOnly785(*fork785,s,coda_v,pin,cs);
+#endif
+                if (!paired_tail(nullptr) && !ordinary746(nullptr))
                     pr_attend_phase(st,qb,sb,step_stride,tm,nb,s,G,ob,cs,meter);
                 if (!st.private_flight) {
                     if (meter) { meter->begin(Ri716Meter::Commit734); ++meter->commits740; }
-                    haro_coda::commit_step(page_b,cs);
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+                    if (fork785) join785(*fork785,coda_v,cs);
+#endif
+                    if (pin) {
+                        const int count=nb*2*kSplatPrMaxSelPages;
+                        const auto view=pinned770(st);
+            if(plan770().parallel800) decision800(8,nb,where778().layer,where778().group);
+            if (plan770().parallel800) {
+                if(count<=0 || count>4096 || uint64_t(view.mask+1)*view.ways!=plan770().slots)
+                    throw std::runtime_error("pinned strip violates queue ABI"); // HW_INVARIANT
+                parallelPin800<<<1,256,256+4*plan770().slots,cs>>>(view,count);
+            } else planPin770<<<1,1,0,cs>>>(view,count);
+                        commitPin770<<<count,256,0,cs>>>(view);
+                        splat_check("pin_commit770");
+                    } else if ((!next785 || r0+nb!=n_rows) && (haro::v095::pf10().owns() ? owns_pending :
+                            (coda_v.ways!=8 || (coda_v.cache_active && G.dup_src && !st.pr_shadow)))) {
+                        haro_coda::commit_step(page_b,cs);
+                    }
+                    if (trace746) mark746(cs,"SPLAT_HOST:coda",-1,r0,nb);
                 }
                 if (meter) meter->begin(Ri716Meter::Tail);
             }
@@ -12166,8 +15980,8 @@ static void splat_attn_decode_impl(const HaroSplatKvState& st, const float* q_f3
 void haro_splat_kv_attn_decode_cuda(const HaroSplatKvState& st, const float* q_f32,
                                     const int32_t* step_dev, int step_stride, int n_rows,
                                     const int32_t* tree_meta, const QsaShapes& s,
-                                    float* scratch, float* out_f32, void* stream) {
-    splat_attn_decode_impl(st, q_f32, step_dev, step_stride, n_rows, tree_meta, s, scratch, out_f32, stream, g_pr_stage);
+                                    float* scratch, float* out_f32, void* stream, Origin746 origin) {
+    splat_attn_decode_impl(st, q_f32, step_dev, step_stride, n_rows, tree_meta, s, scratch, out_f32, stream, g_pr_stage,{},nullptr,false,false,origin);
 }
 
 // The caller gathers the Euler-visible ancestors into this private hot
@@ -12187,10 +16001,80 @@ bool haro_splat_kv_attn_forest_cuda(const HaroSplatKvState& st, const float* q,
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
+bool overlap785(const HaroSplatKvState& a,const HaroSplatKvState& b,const float* q,
+                const int32_t* steps,int stride,int na,int nb,const QsaShapes& s,
+                float* out,void* main_stream,void* route_stream,void* fork,void* join) {
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    // No launches or queue mutation until both complete runs and the fork are certified.
+    auto cs=static_cast<cudaStream_t>(main_stream);
+    auto side=static_cast<cudaStream_t>(route_stream);
+    const auto skip=[](unsigned reason){
+        if(image770.source) { ++image770.serial785; veto800(reason); }
+        return false;
+    };
+    if (!Scope770::active() || !image770.source || !plan770().overlap785() || &a==&b ||
+        na<=0 || nb<=0 || !cs || !side || side==cs || !fork || !join || fork==join ||
+        !lanes785() || !q || !out || !steps || s.n_head!=16 || stride<=kStepPos ||
+        p97.copy || g_takt_dma.enabled || haro_lop3_kv::timer_active() ||
+        haro_splat_ri560_copy_draft_enabled() || std::getenv("HARO_SPLAT_SELECT_SHADOW") ||
+        std::getenv("HARO_SPLAT_ATTEND_SHADOW") || !plan770().dedup800 ||
+        !separate785(q,(size_t(na)+nb)*16384,out,(size_t(na)+nb)*16384) ||
+        !ri716_span(steps,size_t(na)+nb,size_t(stride)*4) || a.d_counts==b.d_counts ||
+        (a.pr_lop3_sticky_super_age && a.pr_lop3_sticky_super_age==b.pr_lop3_sticky_super_age))
+        return skip((1u<<20) | (unsigned(!side || side==cs || !fork || !join || fork==join)<<21) |
+            (unsigned(bool(p97.copy) || g_takt_dma.enabled || haro_lop3_kv::timer_active())<<22) |
+            (unsigned(!plan770().dedup800)<<23) |
+            (unsigned(!lanes785() || !q || !out || !steps || a.d_counts==b.d_counts)<<24));
+    const auto ready=[](const HaroSplatKvState& st,const PrGlobalStage& g,int rows) {
+        const size_t n=size_t(std::min(rows,kSplatPrMaxBatch));
+        const auto v=r7f_view(st);
+        const size_t bank=n*2*kSplatPrMaxSelPages;
+        const bool pinned=st.pin_desc770!=nullptr;
+        const int ns=haro_splat_attend_splits();
+        return st.enabled && st.cfg.page_router_host && !st.private_flight && !st.pr_shadow &&
+            st.pr_max_pages>0 && st.pr_max_pages<=INT32_MAX && st.pr_host_page_bytes==9216 &&
+            st.pr_host_k_dev && st.pr_host_v_dev && !st.pr_use_q3 && st.d_counts &&
+            st.n_head_kv==2 && st.head_dim==256 && st.cfg.hot_cap>0 &&
+            (ns==8 || ns==16 || ns==32) && st.hot_ring_k && st.hot_ring_v &&
+            (!st.cfg.sink_len || (st.hot_sink_k && st.hot_sink_v)) &&
+            bank<=haro_coda::kMaxPending && owned746(g,g.att_shadow,kShadow785) &&
+            owned746(g,g.att_scratch,n*16*size_t(ns)*258*4) &&
+            owned746(g,g.stage_k,bank*9216) && owned746(g,g.stage_v,bank*9216) &&
+            owned746(g,g.sel_ids,n*2*129*4) && owned746(g,g.src_ptrs,bank*sizeof(CascSrc)) &&
+            (!pinned || (st.pin_binding770 && st.pin_epoch770 && pin770.base && !st.pr_cow)) &&
+            (!v.cache_active || (!v.deferred && v.tags && v.n_slots>0 && (!haro_lop3_kv::is_coda_sticky() || size_t(v.n_slots)<=kShadow785/4) &&
+               v.d_pending_n && v.plan_slot && v.d_meta && v.pending && haro_cow::pid_dev(st) &&
+               (rows%kSplatPrMaxBatch!=1 || v.ways==8 ||
+                 (haro_cow::uid_dev(st) && (ns==16 || ns==32) && !std::getenv("HARO_R75_SPLAT_ZERO_COPY")))));
+    };
+    if (!ready(a,g_pr_stage,na) || !ready(b,g_pr_lanes[1],nb)) return skip(1u<<25);
+    const auto av=r7f_view(a),bv=r7f_view(b);
+    if (av.cache_active && bv.cache_active && (av.tags!=bv.tags || av.n_slots!=bv.n_slots)) return skip(1u<<26);
+    const size_t qoff=size_t(na)*4096;
+    Window785 next{b,q+qoff,std::min(nb,kSplatPrMaxBatch),side,
+                   static_cast<cudaEvent_t>(fork),static_cast<cudaEvent_t>(join)};
+    // A's preceding strips retire serially. Only the last gather forks B's first route.
+    splat_attn_decode_impl(a,q,steps,stride,na,nullptr,s,nullptr,out,cs,g_pr_stage,{},nullptr,
+        false,false,Origin746::VerifyDecode,&next,false);
+    if (!next.routed) throw std::runtime_error("RI785 route not consumed");
+    splat_attn_decode_impl(b,next.q,steps+size_t(na)*stride,stride,nb,nullptr,s,nullptr,
+        out+qoff,cs,g_pr_lanes[1],{},nullptr,false,false,Origin746::VerifyDecode,nullptr,true);
+    return true;
+#else
+    return false;
+#endif
+}
 int haro_splat_kv_ensure_lanes(int n_head_kv, int n_lanes) {
     // (F6): lanes 1 .. n_lanes-1 only (always allocated three extra ~150 MB stages)
     const int n = std::max(1, std::min(n_lanes, kSplatPrLanes));
-    p97_init(n_head_kv, n);
+    if (plan770().overlap785() && n>=2 && !g_pr_lanes[1].base) {
+        size_t avail=0,total_b=0;
+        const size_t debt=g_pr_stage.bytes;
+        if (!debt || cudaMemGetInfo(&avail,&total_b)!=cudaSuccess ||
+            avail<=plan770().reserve785 || avail-plan770().reserve785<=debt) return 0;
+    }
+    if (plan770().quiet800() && (p97.copy || g_takt_dma.enabled || haro_lop3_kv::timer_active())) return 0;
+    if (!plan770().quiet800()) p97_init(n_head_kv, n);
     haro_coda::ensure_init(nullptr);
     int ready = 1;
     for (int l = 1; l < n; ++l) {
@@ -12207,7 +16091,7 @@ int haro_splat_kv_ensure_lanes(int n_head_kv, int n_lanes) {
 void haro_splat_kv_attn_decode_lane_cuda(const HaroSplatKvState& st, const float* q_f32,
                                          const int32_t* step_dev, int step_stride, int n_rows,
                                          const int32_t* tree_meta, const QsaShapes& s,
-                                         float* scratch, float* out_f32, void* stream, int lane) {
+                                         float* scratch, float* out_f32, void* stream, int lane, Origin746 origin) {
     PrGlobalStage& G = pr_stage_lane(lane);
     if (G.base == nullptr) {
         static std::atomic<bool> warned{false};
@@ -12217,7 +16101,7 @@ void haro_splat_kv_attn_decode_lane_cuda(const HaroSplatKvState& st, const float
         splat_attn_decode_impl(st, q_f32, step_dev, step_stride, n_rows, tree_meta, s, scratch, out_f32, stream, g_pr_stage);
         return;
     }
-    splat_attn_decode_impl(st, q_f32, step_dev, step_stride, n_rows, tree_meta, s, scratch, out_f32, stream, G);
+    splat_attn_decode_impl(st, q_f32, step_dev, step_stride, n_rows, tree_meta, s, scratch, out_f32, stream, G,{},nullptr,false,false,origin);
 }
 
 void haro_p97_decode(const HaroSplatKvState& st, const float* q_f32,
@@ -13024,6 +16908,7 @@ static void pr_attend_ind_phase(const HaroSplatKvState& st, const float* qb, con
                                          st.cfg.hot_cap, st.pr_use_q3, st.cfg.cold_nope, G.att_scratch);
         splat_check("pr_attend_split_v2ind_s32");
         if (meter) meter->begin(Ri716Meter::Merge);
+        if (policy746().profile && !meter) mark746(cs,"SPLAT_ATTN:stock_split",-1,0,nb);
         splat_pr_attend_merge_kernel<32><<<grid_m, 256u, 0, cs>>>(G.att_scratch, nb, (int) s.n_head, ob);
     } else {
         splat_pr_attend_v2ind_launch<16>(haro_splat_attend_inflight(), grid_ns, cs, qb, st.hot_sink_k, st.hot_sink_v,
@@ -13032,6 +16917,7 @@ static void pr_attend_ind_phase(const HaroSplatKvState& st, const float* qb, con
                                          st.cfg.hot_cap, st.pr_use_q3, st.cfg.cold_nope, G.att_scratch);
         splat_check("pr_attend_split_v2ind_s16");
         if (meter) meter->begin(Ri716Meter::Merge);
+        if (policy746().profile && !meter) mark746(cs,"SPLAT_ATTN:stock_split",-1,0,nb);
         splat_pr_attend_merge_kernel<16><<<grid_m, 256u, 0, cs>>>(G.att_scratch, nb, (int) s.n_head, ob);
     }
     splat_check("pr_attend_merge_ind");
@@ -13267,6 +17153,8 @@ int haro_splat_kv_attn_decode_cascade_cuda(const HaroSplatKvCascRun* runs, int n
         (void) cudaGetLastError();
         return -1;
     };
+    if (plan770().ways782()==8 && (plan770().pin() || C.shadow ||
+        size_t(T.total_rows)*size_t(C.n_kv)*kSplatPrMaxSelPages>haro_coda::kMaxPending)) return 0;
     if (C.pipeline) {   // VM r61 b16: the pipelined pass
         if (att_ns != 16 && att_ns != 32) return 0;   // v2ind has b13's 16- and 32-split forms; nothing launched yet
         if (cudaEventRecord(C.fork, cs) != cudaSuccess) {
@@ -13550,6 +17438,8 @@ void haro_splat_kv_attn_decode_coalesced_cuda(const HaroSplatCoalesceRun* runs, 
                                    stream, g_pr_stage);
         }
     };
+    if (plan770().p2b() && (plan770().coverage782() || plan770().halo782() ||
+        plan770().ways782()==8)) { fallback_seq(); return; }
     if (n_runs < 2 || n_runs > kSplatCoalesceMaxStreams || !runs[0].st || g_pr_coalesce.base == nullptr || g_pr_stage.base == nullptr) {
         fallback_seq();
         return;
@@ -13671,7 +17561,7 @@ void haro_splat_kv_attn_decode_coalesced_cuda(const HaroSplatCoalesceRun* runs, 
         const int sel_bm_words = static_cast<int>((st.pr_max_pages + 31) / 32);
         const bool use_sel_v2 = sel_v2 && sel_bm_words * 4 <= kSplatSelV2MaxBitmapBytes;
         if (use_sel_v2) {
-            splat_pr_select_pages_v2_kernel<<<grid_sel, 256u, static_cast<size_t>(sel_bm_words) * 4u, cs>>>(
+            splat_pr_select_pages_v2_kernel<false><<<grid_sel, 256u, static_cast<size_t>(sel_bm_words) * 4u, cs>>>(
                 G.cand_val, G.cand_id, st.d_counts,
                 st.cfg.gdn_spillover ? st.pr_spill_pages : nullptr,
                 st.cfg.gdn_spillover ? st.pr_spill_vals : nullptr,
@@ -14135,7 +18025,7 @@ int haro_splat_kv_select_selftest(int n_cases, unsigned long long seed) {
         splat_pr_select_pages_kernel<<<(unsigned) n_rows, 256u>>>(
             d_val, d_id, d_cnt, spill ? d_sp : nullptr, spill ? d_sv : nullptr, spill ? d_ss : nullptr,
             n_rows, n_kv, topk, halo, spill_pages, spill_z, fair, d_a);
-        splat_pr_select_pages_v2_kernel<<<(unsigned) n_rows, 256u, (size_t) bm_words * 4u>>>(
+        splat_pr_select_pages_v2_kernel<false><<<(unsigned) n_rows, 256u, (size_t) bm_words * 4u>>>(
             d_val, d_id, d_cnt, spill ? d_sp : nullptr, spill ? d_sv : nullptr, spill ? d_ss : nullptr,
             n_rows, n_kv, topk, halo, spill_pages, spill_z, fair, bm_words, d_b);
         const cudaError_t ce = cudaDeviceSynchronize();
@@ -14493,7 +18383,7 @@ int haro_splat_kv_attend_selftest(int n_cases, unsigned long long seed) {
     return (int) std::min<long long>(bad_words + bad3_words, 0x7fffffffll);
 }
 
-// Keep numerical canaries out of the timed path. The probe uses
+// RI723. Keep numerical canaries out of the timed path. The probe uses
 // integer operands and a nonzero accumulator so every fragment is exact.
 #if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
 namespace {
@@ -14853,6 +18743,204 @@ static void r734_tail_tests() {
 } // namespace
 #endif
 
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+namespace {
+struct Score746 { size_t words=0,tests=0,variants=0; double worst=0; };
+template<typename Fn> static void resource746(Fn fn,int ns,int fmt,int path,int block,bool control) {
+    cudaFuncAttributes a{}; int count=0;
+    r723_ok(cudaFuncGetAttributes(&a,fn));
+    r723_ok(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&count,fn,block,0));
+    std::fprintf(stderr,"RI746_RESOURCE control=%d ns=%d codec=Q%d route=%d regs=%d smem=%zu local=%zu blocks_per_sm=%d\n",
+        int(control),ns,fmt,path,a.numRegs,a.sharedSizeBytes,a.localSizeBytes,count);
+    r723_need(!a.localSizeBytes && count>0 && (control || a.numRegs<=128),"RI746 resource gate");
+}
+
+// Stored data are dyadic. The oracle independently traverses logical keys
+// and does not use the split layout, the stock merge or GPU reductions.
+template<int NS,Route746 R,bool Q3>
+static void canary746(Score746& score,cudaStream_t cs) {
+    constexpr bool ind=R==Route746::Indirect,ss=R==Route746::ScaleShift;
+    constexpr int pitch=Q3?112:144, guard=16, sink=3, cap=129;
+    constexpr int width=kSplatPrMaxBatch, pages=kSplatPrMaxSelPages, cold=sink+pages*64;
+    static_assert(width==16 && pages==128,"HW_INVARIANT: tar30 stage ABI");
+    resource746(v2ind_2h<NS,R,Q3>,NS,Q3?3:4,int(R),128,false);
+    if constexpr (ind) resource746(splat_pr_attend_split_v2ind_kernel<NS,8,4,false>,NS,Q3?3:4,int(R),256,true);
+    else if constexpr (ss) resource746(splat_pr_attend_split_v2_ss_kernel<NS,4,4,false>,NS,Q3?3:4,int(R),256,true);
+    else resource746(splat_pr_attend_split_v2_kernel<NS,8,4,false>,NS,Q3?3:4,int(R),256,true);
+    ++score.variants;
+    constexpr size_t N=width*2*pages*64*pitch, L=width*16*NS*258, O=width*16*256;
+    R723Buffer<uint8_t> pk(N),pv(N),retries(width*16*NS);
+    R723Buffer<CascSrc> table(width*2*pages);
+    R723Buffer<int32_t> ids(width*2*(pages+1)),cnt(4),steps(width*kStepCount),
+        tree(1+std::max({int(haro::tree::position),int(haro::tree::spine),int(haro::tree::general),width}));
+    R723Buffer<uint16_t> sk(sink*512),sv(sink*512),rk(cap*512),rv(cap*512);
+    R723Buffer<float> q(O),a(L+2*guard),b(L+2*guard),ao(O+2*guard),bo(O+2*guard);
+    auto hot=[](int x,int h,int d,bool value) { return ((x*13+h*17+d*9+int(value)*5)%27-13)/1024.f; };
+    for (int i=0;i<sink+cap;++i) for (int h=0;h<2;++h) for (int d=0;d<256;++d) {
+        const int j=(i<sink ? i : i-sink)*512+256*h+d;
+        (i<sink?sk:rk).cpu[j]=r723_bits(hot(i,h,d,false));
+        (i<sink?sv:rv).cpu[j]=r723_bits(hot(i,h,d,true));
+    }
+    sk.send();sv.send();rk.send();rv.send();
+    auto code=[](int t,int h,int d,bool val) {
+        return !val && d==128 ? (Q3?7:15) : (t*11+d*3+(d>>3)+h*7+int(val)*5)&(Q3?7:15);
+    };
+    // Reversed physical page placement on the indirect path detects base errors.
+    const uint16_t bits=r723_bits(1.f/64);
+    for (int rh=0;rh<width*2;++rh) {
+        const int total=rh<2 ? pages : 1;
+        for (int j=0;j<total;++j) {
+            const int idx=rh*pages+(ind ? total-1-j : j);
+            const size_t offset=size_t(idx)*64*pitch;
+            table.cpu[rh*pages+j]={pk.ptr+offset,pv.ptr+offset};
+            for (int t=0;t<64;++t) for (int bl=0;bl<8;++bl) for (int z=0;z<2;++z) {
+                auto dst=(z?pv:pk).cpu.data()+offset+t*pitch+bl*(Q3?14:18);
+                std::memcpy(dst,&bits,2);
+                for (int d=0;d<32;++d) {
+                    const auto sym=code(64*j+t,rh&1,32*bl+d,z!=0);
+                    if (Q3) for (int bit=0;bit<3;++bit) dst[2+4*bit+d/8]|=uint8_t(((sym>>bit)&1)<<(d&7));
+                    else dst[2+(d&15)]|=uint8_t(sym<<(4*(d>>4)));
+                }
+            }
+        }
+    }
+    pk.send(); pv.send(); table.send();
+    cnt.cpu={pages,0,cold,pages}; cnt.send();
+    const int cases[]={0,1,3,32,48,64,96,128};
+    // First cross page-count and retry fixtures. Then exercise every
+    // width in the 1..24 study, including the second physical strip.
+    // This fixture range does not constrain production windows.
+    for (int id=0;id<32;++id) {
+      const int total=id<8 ? (id<3 ? 3 : 1) : id-7;
+      for (int r0=0;r0<total;r0+=width) {
+        const int rows=std::min(total-r0,width);
+        const bool nope=id%2!=0, fork=!ind && id==2;
+        const int first=cold+(id==0?0:63)+r0;
+        const haro::tree::SplatTile tm{fork?tree.ptr:nullptr,r0};
+        tree.cpu[haro::tree::position]=first; tree.cpu[haro::tree::spine]=1;
+        tree.cpu[1]=tree.cpu[2]=0; tree.send();
+        for (int i=0;i<rows*16;++i) for (int d=0;d<256;++d) {
+            // Heads 0/1 retry only one. Heads 2/3 retry both. 4..7 use the fast result.
+            const int h=i%8;
+            q.cpu[i*256+d]=ss && d==128 && (h==0 || h==2 || h==3) ?
+                ((h==2 ? -1.f : 1.f)*(Q3 ? 16384.f : 8192.f)) : ((i*13+7*d+id)%21-10)/64.f;
+        }
+        q.send();
+        const dim3 grid(NS,rows*2);
+        const View746 view{q.ptr,sk.ptr,sv.ptr,rk.ptr,rv.ptr,pk.ptr,pv.ptr,ind?table.ptr:nullptr,
+            ids.ptr,nullptr,cnt.ptr,steps.ptr,kStepCount,sink,cap,rows,nope,tm,b.ptr+guard,retries.ptr};
+        auto exercise=[&]() {
+            if constexpr (ind)
+                splat_pr_attend_v2ind_launch<NS>(8,grid,cs,q.ptr,sk.ptr,sv.ptr,rk.ptr,rv.ptr,table.ptr,
+                    ids.ptr,nullptr,cnt.ptr,steps.ptr,kStepCount,rows,16,2,sink,cap,Q3,nope,a.ptr+guard);
+            else splat_pr_attend_v2_launch<NS>(8,grid,cs,q.ptr,sk.ptr,sv.ptr,rk.ptr,rv.ptr,
+                    pk.ptr,pv.ptr,ids.ptr,cnt.ptr,steps.ptr,kStepCount,tm,rows,16,2,sink,cap,Q3,nope,a.ptr+guard,ss);
+            splat_pr_attend_merge_kernel<NS><<<dim3(rows,16),256,0,cs>>>(a.ptr+guard,rows,16,ao.ptr+guard);
+            v2ind_2h<NS,R,Q3><<<grid,128,0,cs>>>(view);
+            splat_pr_attend_merge_kernel<NS><<<dim3(rows,16),256,0,cs>>>(b.ptr+guard,rows,16,bo.ptr+guard);
+        };
+        cudaGraphExec_t exec=nullptr;
+        for (int pass=0;pass<(id==1?3:1);++pass) {
+            for (int r=0;r<rows;++r) {
+                steps.cpu[r*kStepCount+kStepPos]=first+r+pass;
+                for (int h=0;h<2;++h) {
+                    auto* list=ids.cpu.data()+(r*2+h)*(pages+1);
+                    list[0]=(id<8 && r==0) ? cases[id] : ((r+h+pass)&1);
+                    if (id>=8 && r==0) list[0]=1;
+                    for (int j=0;j<list[0];++j) list[1+j]=j;
+                }
+            }
+            ids.send(); steps.send();
+            for (auto x:{&a,&b,&ao,&bo}) {
+                std::fill(x->cpu.begin(),x->cpu.end(),-1234567.f); x->send();
+            }
+            r723_ok(cudaStreamSynchronize(nullptr)); // selftest H2D before the nonblocking stream
+            if (!pass) exercise();
+            else {
+                if (!exec) {
+                    cudaGraph_t graph=nullptr;
+                    r723_ok(cudaStreamBeginCapture(cs,cudaStreamCaptureModeThreadLocal));
+                    exercise();
+                    r723_ok(cudaStreamEndCapture(cs,&graph));
+                    r723_ok(cudaGraphInstantiate(&exec,graph,0));
+                    r723_ok(cudaGraphDestroy(graph));
+                }
+                r723_ok(cudaGraphLaunch(exec,cs));
+            }
+            r723_ok(cudaStreamSynchronize(cs));
+            a.read(); b.read(); ao.read(); bo.read(); retries.read();
+            auto check=[&](const auto& x,const auto& y,size_t size) {
+                for (size_t j=0;j<x.cpu.size();++j) {
+                    const bool pad=j<guard || j>=size+guard;
+                    r723_need(std::isfinite(y.cpu[j]) && !std::memcmp(&x.cpu[j],&y.cpu[j],4) &&
+                        ((y.cpu[j]==-1234567.f)==pad),"RI746 nonfinite, parity or guard");
+                }
+                score.words+=size;
+            };
+            check(a,b,rows*16*NS*258); check(ao,bo,rows*4096);
+            for (int i=0;i<rows*16;++i) {
+                const int r=i/16,h=(i%16)/8,n=ids.cpu[(r*2+h)*(pages+1)]*64;
+                if constexpr (ss) for (int s=0;s<NS;++s)
+                    r723_need(retries.cpu[i*NS+s]==int(n && (i%8==0 || i%8==2 || i%8==3)),"RI746 retry mask");
+                const int last=first+r+pass;
+                double zmax=-1e300,sum=0.,y[256]={};
+                for (int t=0;t<n+sink+last-cold+1;++t) {
+                    const bool page=t<n;
+                    const int at=t-n<sink ? t-n : sink+(cold+t-n-sink*2)%cap;
+                    if (fork && r==2 && t==n+sink+first-cold+1) continue;
+                    auto val=[&](int d,bool v) {
+                        return page ? (double(code(t,h,d,v))-(Q3?3.5:8.))/64. : double(hot(at,h,d,v));
+                    };
+                    double dot=0;
+                    for (int d=page&&nope?128:0;d<256;++d) dot+=double(q.cpu[i*256+d])*val(d,false);
+                    const double z=dot*(page&&nope?std::sqrt(2.):1.)/16.;
+                    const double mx=std::max(zmax,z),u=std::exp(zmax-mx),w=std::exp(z-mx);
+                    for (int d=0;d<256;++d) y[d]=y[d]*u+w*val(d,true);
+                    sum=sum*u+w; zmax=mx;
+                }
+                for (int d=0;d<256;++d)
+                    score.worst=std::max(score.worst,std::abs(y[d]/sum-bo.cpu[guard+i*256+d]));
+            }
+            ++score.tests;
+        }
+        if (exec) r723_ok(cudaGraphExecDestroy(exec));
+      }
+    }
+}
+template<int NS,Route746 R> static void both746(Score746& score,cudaStream_t cs) {
+    canary746<NS,R,false>(score,cs);
+    canary746<NS,R,true>(score,cs);
+}
+template<int NS> static void variants746(Score746& score,cudaStream_t cs) {
+    both746<NS,Route746::Stage>(score,cs);
+    both746<NS,Route746::ScaleShift>(score,cs);
+    if constexpr (NS!=8) both746<NS,Route746::Indirect>(score,cs);
+}
+}
+int selftest746() {
+    cudaStream_t cs=nullptr;
+    try {
+        int id=0; cudaDeviceProp prop{};
+        r723_ok(cudaGetDevice(&id)); r723_ok(cudaGetDeviceProperties(&prop,id));
+        const int sm=10*prop.major+prop.minor;
+        r723_need(sm==86 || sm==89,"unqualified architecture");
+        r723_ok(cudaStreamCreateWithFlags(&cs,cudaStreamNonBlocking));
+        Score746 r;
+        variants746<8>(r,cs); variants746<16>(r,cs); variants746<32>(r,cs);
+        r723_ok(cudaStreamDestroy(cs)); cs=nullptr;
+        std::fprintf(stderr,"RI746_CANARY sm=%d variants=%zu tests=%zu words=%zu max_fp64=%.12g\n",
+            sm,r.variants,r.tests,r.words,r.worst);
+        r723_need(r.variants==16 && r.tests==16*(10+24+8) && r.worst<=1.e-5,"RI746 qualification tolerance");
+        std::fprintf(stderr,"RI746_DEVICE_PASS bad_words=0 nonfinite=0 retry_bad=0 redzones=pass replay=pass\n");
+        return 0;
+    } catch (const std::exception& e) {
+        if (cs) cudaStreamDestroy(cs);
+        std::fprintf(stderr,"RI746_DEVICE_FAIL %s\n",e.what()); return 2;
+    }
+}
+#else
+int selftest746() {return 2;}
+#endif
 #if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
 template<bool Q3, bool RN>
 static bool ri748_probe_family() {
@@ -15579,7 +19667,7 @@ void haro_splat_shadow_stats_reset() {
 }
 
 
-// CoDA + L2::evict_first public entry points.
+// VM r106/r107/r108 RI-358b CoDA + VM r109 RI-380B L2::evict_first public entry points.
 void haro_splat_kv_coda_set_enabled(bool on) {
     haro_coda::set_enabled(on);
 }
@@ -15590,6 +19678,100 @@ bool haro_splat_kv_coda_enabled() {
 
 bool haro_splat_kv_coda_cache_active() noexcept {
     return haro_coda::is_cache_active();
+}
+
+bool drain782(const HaroSplatKvState& st) {
+    if (!st.enabled || !st.cfg.page_router_host) return true;
+    int n=0;
+    if (!st.d_counts || cudaMemcpy(&n,st.d_counts,sizeof(n),cudaMemcpyDeviceToHost)!=cudaSuccess ||
+        n<0 || int64_t(n)>st.pr_max_pages) return false;
+    const auto route=resolve782(st,haro_lop3_kv::is_two_bit_bilinear(),haro_lop3_kv::is_coda_sticky());
+    const int groups=int((int64_t(n)+63)/64);
+    const int kept=route.implicit?groups:(std::min)(groups,route.cap);
+    std::fprintf(stderr,"RI782_DRAIN pages=%d groups=%d retained=%d cap=%d implicit=%d active=%d physical=%d sticky=%d k=%d\n",
+        n,groups,kept,route.cap,int(route.implicit),route.active,route.physical,int(route.sticky),st.cfg.router_topk_pages);
+    return true;
+}
+
+bool resource785() {
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    const auto& p=plan770();
+    if (p.pair785() &&
+        (!resource778("P16",reinterpret_cast<const void*>(pairCold785<16>),128,0,2,256,0,false,false,nullptr) ||
+         !resource778("P32",reinterpret_cast<const void*>(pairCold785<32>),128,0,2,256,0,false,false,nullptr))) return false;
+    if (p.overlap785() &&
+        (!resource778("Loverlay",reinterpret_cast<const void*>(haro_coda::overlay785),96,0,2,256,0,false,false,nullptr) ||
+         !resource778("Lreset",reinterpret_cast<const void*>(haro_coda::coda_reset_pending_kernel),128,0,1,1,0,false,false,nullptr) ||
+         !resource778("Lindtrue",reinterpret_cast<const void*>(splat_pr_gather_pcie_dedup_ind_coda_kernel<true>),96,16,2,256,0,false,false,nullptr) ||
+         !resource778("Lstagetrue",reinterpret_cast<const void*>(splat_pr_gather_pcie_dedup_coda_kernel<true>),96,16,2,256,0,false,false,nullptr) ||
+         !resource778("Lindfalse",reinterpret_cast<const void*>(splat_pr_gather_pcie_dedup_ind_coda_kernel<false>),96,16,2,256,0,false,false,nullptr) ||
+         !resource778("Lstagefalse",reinterpret_cast<const void*>(splat_pr_gather_pcie_dedup_coda_kernel<false>),96,16,2,256,0,false,false,nullptr) ||
+         !resource778("Lplan",reinterpret_cast<const void*>(haro_coda::coda_plan_commit_kernel),128,0,1,1,0,false,false,nullptr) ||
+         !resource778("Lpublish",reinterpret_cast<const void*>(haro_coda::coda_copy_commit_kernel),96,0,2,256,0,false,false,nullptr))) return false;
+    return true;
+#else
+    return false;
+#endif
+}
+bool resources782(int64_t context,int k) {
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    if (context<=0) return false;
+    const auto& p=plan770();
+    const auto check=[](const char* name,const void* fn,int regs,int threads,size_t bytes,size_t dynamic=0) {
+        return resource778(name,fn,regs,bytes,threads==1?1:2,threads,dynamic,false,false,nullptr);
+    };
+    if (p.ways782()==8) {
+        if (!check("782reset",reinterpret_cast<const void*>(haro_coda::coda_reset_pending_kernel),128,1,0)) return false;
+        if (!check("782plan",reinterpret_cast<const void*>(haro_coda::coda_plan_commit_kernel),128,1,0)) return false;
+        if (!check("782commit",reinterpret_cast<const void*>(haro_coda::coda_copy_commit_kernel),96,256,0)) return false;
+        if (!check("782stagetrue",reinterpret_cast<const void*>(splat_pr_gather_pcie_dedup_coda_kernel<true>),96,256,16)) return false;
+        if (!check("782indtrue",reinterpret_cast<const void*>(splat_pr_gather_pcie_dedup_ind_coda_kernel<true>),96,256,16)) return false;
+        if (!check("782pftrue",reinterpret_cast<const void*>(splat_pr_gather_pcie_dedup_ind_kernel<true,true>),96,256,16)) return false;
+        if (!check("782casctrue",reinterpret_cast<const void*>(splat_pr_casc_gather_pcie_unit_kernel<true>),96,256,0)) return false;
+        if (!check("782stagefalse",reinterpret_cast<const void*>(splat_pr_gather_pcie_dedup_coda_kernel<false>),96,256,16)) return false;
+        if (!check("782indfalse",reinterpret_cast<const void*>(splat_pr_gather_pcie_dedup_ind_coda_kernel<false>),96,256,16)) return false;
+        if (!check("782pffalse",reinterpret_cast<const void*>(splat_pr_gather_pcie_dedup_ind_kernel<true,false>),96,256,16)) return false;
+        if (!check("782cascfalse",reinterpret_cast<const void*>(splat_pr_casc_gather_pcie_unit_kernel<false>),128,256,0)) return false;
+        if (p.pin() && (!check("782pin",reinterpret_cast<const void*>(gather770),96,256,16) ||
+            !check("782publish",reinterpret_cast<const void*>(commitPin770),96,256,0))) return false;
+    }
+    if (p.coverage782() || p.halo782() || (p.ways782()==8 && haro_lop3_kv::is_enabled())) {
+        if (!check("782supertrue",reinterpret_cast<const void*>(haro_lop3_kv::haro_lop3_kv_super_2bit_bilinear_kernel<true>),128,256,8256)) return false;
+        if (!check("782leaftrue",reinterpret_cast<const void*>(haro_lop3_kv::haro_lop3_kv_leaf_2bit_0xEB_kernel<true>),128,256,0)) return false;
+        if (!check("782alltrue",reinterpret_cast<const void*>(haro_lop3_kv::haro_lop3_kv_leaf_2bit_0xEB_kernel<true,true>),128,256,0)) return false;
+        if (!check("782rescoretrue",reinterpret_cast<const void*>(haro_lop3_kv::haro_lop3_kv_rescore_q4_kernel<true>),128,256,0)) return false;
+        if (!check("782superfalse",reinterpret_cast<const void*>(haro_lop3_kv::haro_lop3_kv_super_2bit_bilinear_kernel<false>),128,256,8256)) return false;
+        if (!check("782leaffalse",reinterpret_cast<const void*>(haro_lop3_kv::haro_lop3_kv_leaf_2bit_0xEB_kernel<false>),128,256,0)) return false;
+        if (!check("782allfalse",reinterpret_cast<const void*>(haro_lop3_kv::haro_lop3_kv_leaf_2bit_0xEB_kernel<false,true>),128,256,0)) return false;
+        if (!check("782rescorefalse",reinterpret_cast<const void*>(haro_lop3_kv::haro_lop3_kv_rescore_q4_kernel<false>),128,256,0)) return false;
+        if (!check("782age",reinterpret_cast<const void*>(haro_lop3_kv::haro_lop3_kv_update_sticky_kernel),128,256,0)) return false;
+    }
+    if (p.halo782() || p.coverage782()) {
+        const size_t words=1+(uint64_t(context)-1)/2048;
+        if (words>kSplatSelV2MaxBitmapBytes/4) {
+            // The existing fallback remains available above the V2 bitmap limit.
+            return !p.halo782();
+        }
+        const size_t dynamic=4*words;
+        const bool repair=p.halo782() && k>=16;
+        const void* fn=repair ?
+            (p.route()?reinterpret_cast<const void*>(splat_pr_select_pages_v2_kernel<true,true>):
+                       reinterpret_cast<const void*>(splat_pr_select_pages_v2_kernel<false,true>)):
+            (p.route()?reinterpret_cast<const void*>(splat_pr_select_pages_v2_kernel<true>):
+                       reinterpret_cast<const void*>(splat_pr_select_pages_v2_kernel<false>));
+        // 9220 B, plus ABI alignment padding up to a double word.
+        const auto validate=[&](const char* label,const void* kernel) {
+            return resource778(label,kernel,96,9232+dynamic,2,256,dynamic,false,9232+dynamic>49152,nullptr);
+        };
+        if (!validate("782select",fn)) return false;
+        if (p.route() && !validate("782fallback",repair ?
+            reinterpret_cast<const void*>(splat_pr_select_pages_v2_kernel<false,true>) :
+            reinterpret_cast<const void*>(splat_pr_select_pages_v2_kernel<false>))) return false;
+    }
+    return true;
+#else
+    (void)context; (void)k; return false;
+#endif
 }
 
 void haro_splat_kv_coda_prepare() {
@@ -15618,6 +19800,7 @@ void haro_splat_kv_coda_prepare_policy(int mode, int64_t max_context, int n_kv_l
 }
 
 void haro_splat_kv_coda_report() {
+    reportPin770();
     haro_coda::report_json();
 }
 

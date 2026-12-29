@@ -157,4 +157,4 @@ inline bool coarse_child(Tree& t,const Plan& proposal,int cap,int vocab,Stop sto
     }
     return false;
 }
-} // namespace w11
+} // namespace haro::ri510::w11

@@ -153,6 +153,41 @@ void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
 // capability query returns false.
 bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
+// W8. Immutable per-verifier policy. HW_INVARIANT: native dimensions are signed int.
+enum class Role806 : unsigned { Other, GdnOut, QsaOut, Z, Qkv, Q, Down4 };
+struct Limits806 {
+    int q8_out=0, q5_out=0, q5_in=0;
+    bool pad=false;
+    bool observe=false;
+    int device=-1, arch=0;
+    bool qualified=false;
+    int limit(Role806 r) const {
+        switch (r) {
+            case Role806::GdnOut: return q8_out;
+            case Role806::QsaOut: return q5_out;
+            case Role806::Z: case Role806::Qkv: case Role806::Q: return q5_in;
+            default: return 0;
+        }
+    }
+    bool dense() const { return q8_out || q5_out || q5_in; }
+    bool enabled() const { return dense() || pad || observe; }
+};
+struct Result806 {
+    const char* baseline="PLAIN";
+    const char* path="PLAIN";
+    const char* reason="stock";
+    int panels=0, capacity=0;
+    bool packed=false;
+};
+// HW_INVARIANT: plain launch_multi instantiates widths 2..8. A 9-row suffix is 5+4.
+inline int panel806(int remaining) { return remaining==9 ? 5 : remaining>8 ? 8 : remaining; }
+#if !defined(HARO_GPU_METAL) && !defined(HARO_USE_HIP) && !defined(__HIPCC__)
+unsigned long long registry806();
+bool probe806(Limits806& policy,int device,int arch);
+void native_role806(int ggml_type,const void* weights,const void* x_q8_1,float* y,
+                    int n_in,int n_out,int ncols,void* stream,
+                    Role806 role,const Limits806& policy,Result806& result);
+#endif
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);
 /// S26 HARO_LFUSE: native_mmvq(w1 -> y1) and native_mmvq(w2 -> y2), same type / shape / input, in ONE launch,
@@ -185,7 +220,7 @@ void native_mmvq_il_tune(int rows);
 // HARO_MMVQ_IL_PF; -1: the environment).
 void native_mmvq_il_pf(int pf);
 
-/// DFlash2 v0.6 Two-Stage Shortlist Shared Head (0 B extra lm_head weight copy!):
+/// Vortex-D v0.6 Two-Stage Shortlist Shared Head (0 B extra lm_head weight copy!):
 /// Evaluates only `n_indices` rows selected by `row_indices[0..n_indices-1]` of a Q6_K (14) or Q8_0 (8) weight tensor.
 /// Writes `y[c * n_indices + i]` for column `c in [0..ncols-1]` and shortlist slot `i in [0..n_indices-1]`.
 bool native_mmvq_indexed_supported(int ggml_type) noexcept;

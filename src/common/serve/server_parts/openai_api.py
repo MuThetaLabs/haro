@@ -186,7 +186,10 @@ def openai_collect(chunks) -> dict:
         calls = [c for c in calls if _is_json(c["function"]["arguments"])]   # a call the output ended inside (#211)
     # null content only beside tool calls, as OpenAI sends it; a reply that ran out of tokens while thinking gets ""
     # so strict OpenAI clients and proxies that require a string do not fail on it.
-    msg = {"role": "assistant", "content": "".join(content) or (None if calls else "")}
+    text_body, extra_calls = extract_tool_calls_from_content("".join(content), start_index=len(calls))
+    if extra_calls:
+        calls.extend(extra_calls)
+    msg = {"role": "assistant", "content": text_body or (None if calls else "")}
     if "".join(reasoning).strip() and "".join(reasoning).strip() == "".join(content).strip():
         reasoning = []              # a turn with no </think>: the text is the answer; it is not also reasoning
     if "".join(reasoning):
@@ -196,7 +199,7 @@ def openai_collect(chunks) -> dict:
     if mcp:
         msg["haro_mcp"] = mcp
     out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
-           "choices": [{"index": 0, "message": msg, "finish_reason": last["choices"][0]["finish_reason"]}],
+           "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls" if extra_calls else last["choices"][0]["finish_reason"]}],
            "usage": last["usage"]}
     if lps:
         out["choices"][0]["logprobs"] = {"content": lps.get("content", []), "refusal": None, **(
@@ -274,3 +277,55 @@ def _with_reasoning(lps: dict, entries: list) -> dict:
     if lps.get("reasoning_content"):
         out["reasoning_content"] = lps["reasoning_content"]
     return out
+
+
+# OpenEvals / Harbor compatibility helpers (128K SOTA cap + zero raw <tool_call> leakage).
+import re
+
+DEFAULT_MAX_TOKENS = 131072
+_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
+_STRAY_TOOL_TAG_RE = re.compile(r"</?tool_call>", re.I)
+
+
+def health_response() -> tuple[int, dict]:
+    """Return canonical HTTP 200 payload for harbor-hf-jobs /health polling loops."""
+    return 200, {"status": "ok"}
+
+
+def ensure_sota_max_tokens(req: dict, default_cap: int = DEFAULT_MAX_TOKENS) -> dict:
+    """Default missing/zero/-1 max_tokens to >= 131,072 (128K SOTA rule)."""
+    out = dict(req)
+    cap = out.get("max_tokens")
+    if cap is None or cap == 0 or cap == -1:
+        out["max_tokens"] = max(int(default_cap), DEFAULT_MAX_TOKENS)
+    return out
+
+
+def extract_tool_calls_from_content(text: str, start_index: int = 0) -> tuple[str, list[dict]]:
+    """Extract structured OpenAI tool_calls JSON from <tool_call> blocks and strip raw tags."""
+    if not text or "<tool_call" not in text.lower():
+        return text, []
+    extracted: list[dict] = []
+
+    def _consume(match: re.Match[str]) -> str:
+        raw = match.group(1)
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            return ""
+        name = obj.get("name") if isinstance(obj, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            return ""
+        args = obj.get("arguments", {})
+        args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+        idx = start_index + len(extracted)
+        extracted.append({
+            "id": obj.get("id") or f"call_oe_{idx}",
+            "type": "function",
+            "function": {"name": name.strip(), "arguments": args_str},
+        })
+        return ""
+
+    cleaned = _TOOL_CALL_RE.sub(_consume, text)
+    cleaned = _STRAY_TOOL_TAG_RE.sub("", cleaned).strip()
+    return cleaned, extracted

@@ -1,5 +1,5 @@
 #pragma once
-// haro_unbound_ctx_gate.hpp - Threshold-Gated Unbound Context Router.
+// haro_unbound_ctx_gate.hpp - RI-419 Threshold-Gated Unbound Context Router.
 //
 // Drop-in C++17 header implementing:
 //   - Strictly opt-in default-OFF (--haro-splat-threshold-tok N, HARO_SPLAT_THRESHOLD_TOK=N,
@@ -41,8 +41,8 @@ enum class CtxRouteMode : uint8_t {
 
 struct UnboundCtxGateConfig {
     int64_t splat_threshold_tok = 0;   // Strictly opt-in default-OFF (--haro-splat-threshold-tok 0)
-    int64_t unbound_splat_ctx = 0;     // (--haro-unbound-splat-ctx N, >= N trigger; 0 = off)
-    bool splat_at_or_above = false;    // false = legacy strict > threshold; true = >= threshold
+    int64_t unbound_splat_ctx = 0;     // Haro v13 r5 RI-470 (--haro-unbound-splat-ctx N, >= N trigger; 0 = off)
+    bool splat_at_or_above = false;    // false = legacy strict > threshold; true = RI-470 >= threshold
     int64_t exit_hysteresis_tok = 4096;  // Drop below (threshold - hysteresis) before returning to full_index
     bool enable_splat_tree_above = true;
     bool enable_scaleshift_q4_above = true;
@@ -156,7 +156,7 @@ public:
         const CtxRouteMode prev = stats_.current_mode;
         CtxRouteMode next = prev;
         if (prev != CtxRouteMode::kSplatTreeScaleShiftQ4) {
-            // --haro-unbound-splat-ctx triggers at live_ctx >= N; legacy --haro-splat-threshold-tok uses strict >.
+            // RI-470: --haro-unbound-splat-ctx triggers at live_ctx >= N; legacy --haro-splat-threshold-tok uses strict >.
             const bool should_splat = cfg_.splat_at_or_above
                 ? (live_ctx_tokens >= cfg_.splat_threshold_tok)
                 : (live_ctx_tokens > cfg_.splat_threshold_tok);

@@ -76,8 +76,8 @@ add("4427-todos-json-string-of-an-array", qwen("todo_write", todos=json.dumps(TO
 add("4427-todos-not-json-stays-text", qwen("todo_write", todos="buy milk"), [("todo_write", {"todos": "buy milk"})],
     source="#4427: text that is no array stays the text it is")
 add("4427-one-line", "Let me run ls and read the images.\n\n<tool_call> <function=run_command> <parameter=command> "
-    "ls -la /sample/user/imap-attachments/ 2>&1 | head -30 </parameter> </function> </tool_call>",
-    [("run_command", {"command": " ls -la /sample/user/imap-attachments/ 2>&1 | head -30 "})],
+    "ls -la /home/user/imap-attachments/ 2>&1 | head -30 </parameter> </function> </tool_call>",
+    [("run_command", {"command": " ls -la /home/user/imap-attachments/ 2>&1 | head -30 "})],
     content="Let me run ls and read the images.", source="#4427 miscdebris: the tags on one line")
 add("4427-one-line-in-thinking", "Let me run ls and read the images.\n\n<tool_call> <function=run_command> <parameter=command> "
     "ls -la 2>&1 | head -30 </parameter> </function> </tool_call>", [("run_command", {"command": " ls -la 2>&1 | head -30 "})],

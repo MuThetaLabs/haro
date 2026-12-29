@@ -1669,7 +1669,7 @@ uint64_t ggml_ri739_encoded(bool reuse, uint64_t add) {
     return __atomic_fetch_add(&count[reuse ? 1 : 0], add, __ATOMIC_RELAXED);
 }
 
-// The first failed CB invalidates this single-pair server, including dependent prefix state.
+// RI753. The first failed CB invalidates this single-pair server, including dependent prefix state.
 // Only a fresh process can clear this latch. The submitting thread owns its pass annotation.
 static _Thread_local struct ggml_ri753_scope ri753_scope = { "backend", -1, -1 };
 static uint64_t ri753_first_failure;

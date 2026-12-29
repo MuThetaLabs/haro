@@ -1,4 +1,4 @@
-// haro_trimodal_vad.hpp — Unified Tri-Modal LOP3.LUT VAD & Turn-Epoch Arbiter
+// haro_trimodal_vad.hpp — RI-359 / RI-458 Unified Tri-Modal LOP3.LUT VAD & Turn-Epoch Arbiter
 // Header-only C++17 / CUDA library (strictly default-OFF: --haro-trimodal-vad 0|1,
 // HARO_TRIMODAL_VAD=0, kDefaultOffBytes = 0).
 //

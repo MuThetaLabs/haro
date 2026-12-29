@@ -113,6 +113,7 @@ struct TierOverrides {
     bool vram_reserve_mib = false;
     bool indirect_batch_graph = false;
     bool batch_graph_cap = false;
+    bool defer_graph800=false;
     bool prefill_chunk = false;
     bool batch_slot_runs = false;
 
@@ -167,7 +168,7 @@ struct TierState {
     bool batch_slot_runs = true;
     int batch_df2_max_x = 0;
     int draft_shortlist_k = 24576;
-    int cnd_threads = 1;
+    int cnd_threads = 2;  // RI-831 (Gate K RI-689 Pareto knee; CLI --cnd-cpu-threads overrides)
     int wire_kv = 0;  // checked MIH1 header, zero until known
     bool lite_high = false;
     bool balanced_wddm = false;
@@ -187,7 +188,7 @@ inline void compute_tier_defaults(
     env_out.clear();
     if (tier == TierId::None || tier == TierId::Invalid) return;
 
-    // defaults are starting points. Only allocation and ABI checks limit overrides.
+    // RI727 defaults are starting points. Only allocation and ABI checks limit overrides.
     if (!ov.batch_slot_runs) st.batch_slot_runs=true;
     st.batch_df2_max_x=(tier==TierId::Gb24 && batch==2) ? 5 :
                      ((tier==TierId::Gb24 || tier==TierId::Gb96) && batch>=2 ? 4 : 0);
@@ -211,7 +212,7 @@ inline void compute_tier_defaults(
         if (!ov.haro_umf_dma) st.haro_umf_dma = true;
         if (!ov.haro_expert_heat) st.haro_expert_heat = true;
         if (!ov.lop3_kv_scorer) st.lop3_kv_scorer = true;
-        if (!ov.lop3_coda_sticky) st.lop3_coda_sticky = true;
+        if (!ov.lop3_coda_sticky) st.lop3_coda_sticky = false;  // RI-831: sticky=0 required for exact KL 0.0
         if (!ov.vortex_lop3_mask) st.vortex_lop3_mask = 1;
         if (!ov.vortex_moe_union) st.vortex_moe_union = 1;
         if (!ov.vortex_ze_mze) st.vortex_ze_mze = 1;
@@ -259,7 +260,7 @@ inline void compute_tier_defaults(
         if (!ov.vram_reserve_mib) { st.vram_reserve_mib = st.balanced_wddm ? 1536 : (st.vision ? 1024 : 512); st.vram_reserve_given = true; }
         if (!ov.host_kv_coda) st.host_kv_coda = 1;
         if (!ov.lop3_kv_scorer) st.lop3_kv_scorer = true;
-        if (!ov.lop3_coda_sticky) st.lop3_coda_sticky = true;
+        if (!ov.lop3_coda_sticky) st.lop3_coda_sticky = false;  // RI-831: sticky=0 required for exact KL 0.0
         if (!ov.lop3_2bit_bilinear) st.lop3_2bit_bilinear = true;
         if (!ov.haro_o1_tree) st.haro_o1_tree = true;
         if (!ov.l2_evict_first) st.l2_evict_first = 1;
@@ -268,7 +269,7 @@ inline void compute_tier_defaults(
         if (!ov.vortex_moe_union) st.vortex_moe_union = 1;
         if (!ov.vortex_ze_mze) st.vortex_ze_mze = 1;
         if (!ov.prefill_chunk) { st.prefill_chunk = 3072; st.prefill_auto = false; }
-        // EMPIRICAL_WALL: calibration covers only solo KV4/5 long-context traces.
+        // EMPIRICAL_WALL: RI738 calibration covers only solo KV4/5 long-context traces.
         st.shadow_topt738=batch<=1 && max_context>=65536 && max_context<=1048576 &&
             (st.wire_kv==4 || st.wire_kv==5);
         set_env("HARO_AIMD_VRAM_CKPT", "0");
@@ -308,7 +309,7 @@ inline void compute_tier_defaults(
         if (!ov.haro_coda_batch) st.haro_coda_batch = true;
         if (!ov.host_kv_coda) st.host_kv_coda = 2;  // auto (fixed in wave3!)
         if (!ov.lop3_kv_scorer) st.lop3_kv_scorer = true;
-        if (!ov.lop3_coda_sticky) st.lop3_coda_sticky = true;
+        if (!ov.lop3_coda_sticky) st.lop3_coda_sticky = false;  // RI-831: sticky=0 required for exact KL 0.0
         if (!ov.lop3_2bit_bilinear) st.lop3_2bit_bilinear = true;
         if (!ov.haro_o1_tree) st.haro_o1_tree = true;
         if (!ov.l2_evict_first) st.l2_evict_first = 1;
@@ -321,14 +322,14 @@ inline void compute_tier_defaults(
         if (tier == TierId::Gb24 && !ov.vram_reserve_mib) { st.vram_reserve_mib = 1024; st.vram_reserve_given = true; }
         if (batch >= 2) {
             if (!ov.prefill_chunk) {
-                // preferred 3090 tile, not an admission ceiling. Resolve
+                // RI-692: preferred 3090 tile, not an admission ceiling. Resolve
                 // the actual workspace after the model and slot sessions exist.
                 st.prefill_chunk=2048;
                 st.prefill_auto=false; // the expert-cache lending policy is separate
                 st.fit_batch_workspace=true;
             }
             if (!ov.indirect_batch_graph) st.indirect_batch_graph = true;
-            if (!ov.batch_graph_cap) st.batch_graph_cap = batch;
+            if (!ov.batch_graph_cap && !ov.defer_graph800) st.batch_graph_cap = batch;
         } else {
             if (!ov.prefill_chunk) { st.prefill_chunk = (tier==TierId::Gb24 ? 12288 : 4096); st.prefill_auto = false; }
         }

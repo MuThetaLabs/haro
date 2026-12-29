@@ -2,6 +2,15 @@
 
 All notable changes to **Haro Engine** (`Haro Engine: High-Density CUDA/Metal Inference Engine`) are documented in this file.
 
+## [1.2.1] - 2026-12-29 (Zero-Flag Auto Defaults & Lean Native Runtime)
+
+### Changed
+
+- **Zero-Flag `--tier auto` Defaults:** Promoted `hc-prep-once`, `coda-8way` / `coda-owns-pending` on `>= 128K` contexts (with safe pure-VRAM auto-downgrade at `64K`), `cnd-cpu-threads=2`, exact `KL 0.0` `lop3-coda-sticky=0`, and `q8-out-mmvq-max-t=16` / `q5k-in-mmvq-max-t=16`. Explicit CLI flags always override auto defaults.
+- **OpenAI & OpenEvals Compatibility:** Canonical `GET /health` HTTP `200`, structured `<tool_call>` -> OpenAI `tool_calls` normalization with `finish_reason: "tool_calls"`, and `131,072` (`128K`) default output limit.
+- **Leaner Native Runtime:** Removed `17` unused legacy optional reader files (`425,862` bytes; `-1.45 MB` Windows binary) while preserving BF16 Vision and native CUDA Audio (`HAP1`).
+- **Verified Hardware Gates:** Linux `sm_86` (`250.00 W`, SHA-256 `bfebcefbd6a694ca3c26fda5fe1af9c7a1ae2f51b9e88ed7d5f701e59b926f3c`) and Windows `sm_89` (`80.000 W`, SHA-256 `2c94d14b012d982fe155fc7a87051a864fe64e261b81be6742bfd382800ff73b`), plus `10/10` local `262K` multi-turn terminal coding-agent smoke (`24/24` valid tool calls, `0.00%` truncations, `0.00%` loops). See [RELEASE-v1.2.1.md](RELEASE-v1.2.1.md).
+
 ## [1.0.0] - 2026-12-13 (Clean-Room v1.0 Release)
 
 ### Added & Updated

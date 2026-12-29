@@ -39,7 +39,7 @@ namespace haro::core {
 inline uint64_t gdn_state_s_u32(const ModelGeometry& g) {
     const uint64_t s_elems = (uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads * (uint64_t) g.ssm_state_size;
     const int fmt = haro_gdn_state_fmt();
-    if (fmt == 2) return (s_elems / 4) + (s_elems / 256);   // Q8-128: exact 532,480 B/layer (15,974,400 B / 30L)
+    if (fmt == 2) return (s_elems / 4) + (s_elems / 256);   // RI-351a Q8-128: exact 532,480 B/layer (15,974,400 B / 30L)
     if (fmt == 1) return s_elems / 2;
     return s_elems;
 }
@@ -108,6 +108,7 @@ struct SessionState {
     /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is what every caller had before LEDGER L123.
     PleRun ple;
+    bool hc_bo778 = false;
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because P2.T10

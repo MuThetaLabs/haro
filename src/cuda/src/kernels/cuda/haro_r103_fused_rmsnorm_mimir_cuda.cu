@@ -1,5 +1,5 @@
 // haro_r103_fused_rmsnorm_mimir_cuda.cu - Laptop r103:
-// 1. 1-warp/row vectorized float4 fused Residual + (optional Mimir delta) + RMSNorm (0 spills, 0 smem, 0 barriers)
+//   1. RI-442 1-warp/row vectorized float4 fused Residual + (optional Mimir delta) + RMSNorm (0 spills, 0 smem, 0 barriers)
 //   2. Live 10M Mimir v2 HMPJ v1 projection (d=64 -> 2048, FP16/FP32 proj_up @ e_t * gate) right before lm_head (0 spills)
 
 #include "haro/kernels/haro_r103_fused_rmsnorm_mimir.hpp"
@@ -30,7 +30,7 @@ __device__ __forceinline__ bool r103_aligned16(const void* p) {
     return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 
-// 1 warp per row (4 warps/block = 128 threads), 0 shared memory, 0 __syncthreads,
+// RI-442: 1 warp per row (4 warps/block = 128 threads), 0 shared memory, 0 __syncthreads(),
 // vectorized float4 loads/stores, exact FP32 accumulation, optional fused residual + optional Mimir delta.
 // Supports exact in-place alias (`out == x`).
 template<bool kGroupedGamma, bool kHasRes, bool kHasDelta>

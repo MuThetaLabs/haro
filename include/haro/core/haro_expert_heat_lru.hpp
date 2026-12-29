@@ -1,5 +1,5 @@
 #pragma once
-// haro_expert_heat_lru.hpp - Per-Session Shadow-LRU Expert Heat Tracker with Hysteresis.
+// haro_expert_heat_lru.hpp - RI-366b Per-Session Shadow-LRU Expert Heat Tracker with Hysteresis.
 //
 // Zero-dependency C++17 header implementing:
 //   - Flat Structure-of-Arrays (SoA) per-session expert heat + Shadow-LRU recency + hysteresis

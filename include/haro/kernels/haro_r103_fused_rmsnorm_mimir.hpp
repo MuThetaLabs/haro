@@ -1,6 +1,6 @@
 #pragma once
 // haro_r103_fused_rmsnorm_mimir.hpp - Laptop r103:
-// 1. Real 1-warp/row vectorized float4 fused Residual + (optional Mimir delta) + RMSNorm (sm_89, 0 spills)
+//   1. Real RI-442 1-warp/row vectorized float4 fused Residual + (optional Mimir delta) + RMSNorm (sm_89, 0 spills)
 //   2. Real Live 10M Mimir v2 HMPJ v1 projection (d=64 -> 2048, FP16/FP32 proj_up @ e_t * gate) right before lm_head
 //
 // STRICT DEFAULT-OFF CONTRACT:
@@ -27,13 +27,13 @@ struct HmpjFileHeader {
 };
 static_assert(sizeof(HmpjFileHeader) == 64, "HmpjFileHeader must be 64 bytes");
 
-// Global toggle for fused Residual+RMSNorm path (default OFF = false).
+// Global toggle for RI-442 fused Residual+RMSNorm path (default OFF = false).
 void haro_r103_fused_res_rmsnorm_set(bool enabled) noexcept;
 bool haro_r103_fused_res_rmsnorm_enabled() noexcept;
 uint64_t haro_r103_fused_res_rmsnorm_calls() noexcept;
 void haro_r103_fused_res_rmsnorm_reset_calls() noexcept;
 
-/// 1-warp/row vectorized float4 RMSNorm (optional fused residual add & optional gated Mimir delta).
+/// RI-442 1-warp/row vectorized float4 RMSNorm (optional fused residual add & optional gated Mimir delta).
 /// When `res == nullptr && (delta == nullptr || gate == 0.0f)`, computes exact weighted RMSNorm:
 ///   out[row, c] = x[row, c] * rsqrtf(mean(x[row]^2) + eps) * (w ? w[c] : 1.0f)
 /// Supports exact in-place alias (`out == x`).

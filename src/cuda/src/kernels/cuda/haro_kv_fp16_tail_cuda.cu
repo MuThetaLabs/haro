@@ -1,5 +1,5 @@
 /*
- * haro_kv_fp16_tail_cuda.cu - Instantiates Rolling FP16 KV Tail kernel into haro_kernels.
+ * haro_kv_fp16_tail_cuda.cu - Instantiates RI-462 Rolling FP16 KV Tail kernel into haro_kernels.
  */
 #include "haro/kernels/haro_kv_fp16_tail.hpp"
 #include <cstdio>

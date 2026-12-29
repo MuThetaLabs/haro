@@ -1,5 +1,5 @@
 #pragma once
-// haro_lop3_prmt_shf_unpack.cuh - Dense MoE-to-Dense PTX Primitives.
+// haro_lop3_prmt_shf_unpack.cuh - RI-377 + RI-380 + RI-354 Dense MoE-to-Dense PTX Primitives.
 //
 // Zero-spill inline PTX device helpers (guarded for sm_80/sm_86/sm_89/sm_120) with 100% bit-exact
 // C++17 host fallbacks for deterministic MSVC /W4 /WX CPU unit testing:

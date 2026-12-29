@@ -1,3 +1,5 @@
+#include "haro/core/ri812_policy.hpp"
+#include "haro/kernels/haro_splat_kv.hpp"
 #include "haro/core/v095_draft_pack.hpp"
 // src/core/dflash2.cpp - see include/haro/core/dflash2.hpp.
 #include "haro/core/dflash2.hpp"
@@ -29,6 +31,34 @@
 #include <filesystem>
 
 namespace haro::core {
+static cudaError_t destroyD746(cudaGraphExec_t exec) {
+    if (haro::kernels::keyed770()) haro::kernels::release746(exec);
+    return cudaGraphExecDestroy(exec);
+}
+// An address or a draft width alone never authenticates a graph after a rebind.
+static bool refresh785(cudaGraphExec_t& ex,std::string& err) {
+    if (!ex || !(kernels::plan770().phase785() || kernels::plan770().trialKey800())) return true;
+    const int rc=kernels::recapture770(ex);
+    if (rc<0 || (rc && destroyD746(ex)!=cudaSuccess)) {
+        err="RI785 unsafe draft graph retirement";return false;
+    }
+    if (rc) ex=nullptr;
+    return true;
+}
+static cudaError_t replayD746(cudaGraphExec_t exec,cudaStream_t cs,const char* kind="DRAFT") {
+    if (!haro::kernels::keyed770()) return cudaGraphLaunch(exec,cs);
+    auto pick=(cudaGraphExec_t)haro::kernels::select746(exec,cs,kind);
+    if (!pick) { haro::kernels::finish746(exec,cs,false); return cudaErrorInvalidResourceHandle; }
+    const auto rc=cudaGraphLaunch(pick,cs);
+    haro::kernels::finish746(exec,cs,rc==cudaSuccess);
+    return rc;
+}
+static cudaError_t draftBind746(cudaGraphExec_t* exec,cudaGraph_t graph,unsigned long long flags) {
+    const auto rc=cudaGraphInstantiate(exec,graph,flags);
+    if (rc==cudaSuccess && haro::kernels::keyed770())
+        haro::kernels::bind746(*exec,nullptr,flags,"draft");
+    return rc;
+}
 int64_t Dflash2Drafter::reserve_mib(const std::string& path, int64_t fallback) noexcept {
     if (path.empty()) return fallback;
     try {
@@ -65,16 +95,16 @@ Dflash2Drafter::~Dflash2Drafter() {
     if (cs_) cudaStreamSynchronize(cs_);
     side_abort();
     for(auto& worker : tip_workers_) worker.reset();
-    for (auto graph : side_graph_) if (graph) cudaGraphExecDestroy(graph);
+    for (auto graph : side_graph_) if (graph) destroyD746(graph);
     if (side_stream_) cudaStreamDestroy(side_stream_);
     if (side_ready_) cudaEventDestroy(side_ready_);
     if (side_done_) cudaEventDestroy(side_done_);
     if (side_meta_) cudaFree(side_meta_);
     if (side_host_) cudaFreeHost(side_host_);
     for (cudaGraphExec_t& e : exec_)
-        if (e) cudaGraphExecDestroy(e);
-    if (vxdf_fb_exec_) cudaGraphExecDestroy(vxdf_fb_exec_);
-    if (vxdf_t2_exec_) cudaGraphExecDestroy(vxdf_t2_exec_);
+        if (e) destroyD746(e);
+    if (vxdf_fb_exec_) destroyD746(vxdf_fb_exec_);
+    if (vxdf_t2_exec_) destroyD746(vxdf_t2_exec_);
     auto fr = [](void* p) { if (p) cudaFree(p); };
     if (h_logq_) cudaFreeHost(h_logq_);
     if (h_logd_) cudaFreeHost(h_logd_);
@@ -230,6 +260,7 @@ struct Dflash2Drafter::MultiBatch {
     // Captured CUDA graph cache for Part B (5-layer batched block pass + draft head + topk + selector + D2H readback)
     struct BlockGraphEntry {
         int n_slots = 0;
+        std::vector<uintptr_t> binding812;
         const void* slots[kMaxSlots] = {};
         uint8_t ndrafts[kMaxSlots] = {};
         cudaGraphExec_t exec = nullptr;
@@ -245,7 +276,7 @@ void Dflash2Drafter::free_multi_batch() {
     auto* mb = multi_batch_;
     multi_batch_ = nullptr;
     for (int i = 0; i < MultiBatch::kMaxGraphs; ++i) {
-        if (mb->graphs[i].exec) cudaGraphExecDestroy(mb->graphs[i].exec);
+        if (mb->graphs[i].exec) destroyD746(mb->graphs[i].exec);
     }
     auto fr = [](void* p) { if (p) cudaFree(p); };
     fr(mb->taps_all); fr(mb->pos_ctx); fr(mb->pos_blk); fr(mb->tok_blk); fr(mb->slot_meta);
@@ -310,7 +341,7 @@ bool Dflash2Drafter::ensure_multi_batch(std::string& err) {
         (void) cudaGetLastError();
         multi_batch_ = mb;
         free_multi_batch();
-        err = "DFlash2: multi-slot batch scratch does not fit in VRAM";
+        err = "vortex-d: multi-slot batch scratch does not fit in VRAM";
         return false;
     }
     multi_batch_ = mb;
@@ -364,7 +395,7 @@ void Dflash2Drafter::prof_report() const {
     if (!prof_ || prof_->rounds == 0) return;
     double sum = 0;
     for (const auto& t : prof_->total) sum += t.second;
-    std::fprintf(stderr, "haro DFlash2 profile (%lld rounds, ms per round, total %.3f):", (long long) prof_->rounds, sum / (double) prof_->rounds);
+    std::fprintf(stderr, "haro vortex-d profile (%lld rounds, ms per round, total %.3f):", (long long) prof_->rounds, sum / (double) prof_->rounds);
     for (const auto& t : prof_->total) std::fprintf(stderr, " %s %.3f", t.first.c_str(), t.second / (double) prof_->rounds);
     std::fputc(10, stderr);
 }
@@ -372,19 +403,19 @@ void Dflash2Drafter::prof_report() const {
 const Dflash2Drafter::Tensor& Dflash2Drafter::find(const std::string& name) const {
     for (const Tensor& t : tensors_)
         if (t.name == name) return t;
-    throw std::runtime_error("DFlash2: tensor " + name + " is missing from the pack");
+    throw std::runtime_error("vortex-d: tensor " + name + " is missing from the pack");
 }
 
 bool Dflash2Drafter::load(const std::string& path, int device, std::string& err) {
     device_ = device;
     const OnDevice on_device(device_);
     std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (f == nullptr) { err = "DFlash2: cannot open " + path; return false; }
+    if (f == nullptr) { err = "vortex-d: cannot open " + path; return false; }
     struct Closer { std::FILE* f; ~Closer() { std::fclose(f); } } closer{f};
     uint32_t hdr[3];
-    if (std::fread(hdr, 4, 3, f) != 3) { err = "DFlash2: " + path + " is truncated"; return false; }
+    if (std::fread(hdr, 4, 3, f) != 3) { err = "vortex-d: " + path + " is truncated"; return false; }
 
-    // Native VXDF v5 (DFlash2) binary loader (256B header, 128B entries, 82 mixed tensors, 0B shared lm_head)
+    // Native VXDF v5 (Vortex-D v0.5 / Eolo-v0.5) binary loader (256B header, 128B entries, 82 mixed tensors, 0B shared lm_head)
     if (std::memcmp(hdr, "VXDF", 4) == 0) {
         haro::vxdf::VxdfV5File vf;
         int64_t nf = 0;
@@ -596,7 +627,7 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
             haro::kernels::r106::df2_fp8_24_note_conversion(fp8_orig_sum, fp8_pack_sum, L_);
             haro::kernels::r106::df2_fp8_24_set_active(true);
             std::fprintf(stderr,
-                         "haro r107: DFlash2 FP8 e4m3+2:4 QMMA.SP ACTIVE (%d tensors, %d layers, orig=%.2f MiB -> packed=%.2f MiB, saved=%.2f MiB)\n",
+                         "haro r107: Vortex-D FP8 e4m3+2:4 QMMA.SP ACTIVE (%d tensors, %d layers, orig=%.2f MiB -> packed=%.2f MiB, saved=%.2f MiB)\n",
                          fp8_cnt, L_, (double) fp8_orig_sum / 1048576.0, (double) fp8_pack_sum / 1048576.0,
                          ((double) fp8_orig_sum - (double) fp8_pack_sum) / 1048576.0);
         }
@@ -610,9 +641,9 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         return alloc(err);
     }
 
-    if (std::memcmp(hdr, "DF2P", 4) != 0 || hdr[1] != 1) { err = "DFlash2: " + path + " is not a DF2P v1 or VXDF v5 pack"; return false; }
+    if (std::memcmp(hdr, "DF2P", 4) != 0 || hdr[1] != 1) { err = "vortex-d: " + path + " is not a DF2P v1 or VXDF v5 pack"; return false; }
     std::string index(hdr[2], ' ');
-    if (std::fread(index.data(), 1, hdr[2], f) != hdr[2]) { err = "DFlash2: the pack's index is cut short"; return false; }
+    if (std::fread(index.data(), 1, hdr[2], f) != hdr[2]) { err = "vortex-d: the pack's index is cut short"; return false; }
     const long data_off = 12 + (long) hdr[2];
     uint64_t total = 0;
     for (size_t i = 0; i < index.size();) {
@@ -651,17 +682,17 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
     }
     if (tensors_.empty() || HD_ != 128 || rank_ != 256 || (N_ % 512) != 0 || (NH_ % 4) != 0 || NKV_ <= 0 ||
         (NH_ % (NKV_ * 4)) != 0 || NH_ > 32 || L_ > 8 || window_ + 16 > kRing) {
-        err = "DFlash2: unsupported pack shape (N=" + std::to_string(N_) + ", NH=" + std::to_string(NH_) +
+        err = "vortex-d: unsupported pack shape (N=" + std::to_string(N_) + ", NH=" + std::to_string(NH_) +
               ", NKV=" + std::to_string(NKV_) + ", HD=" + std::to_string(HD_) + ")";
         return false;
     }
-    if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "DFlash2: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
+    if (cudaMalloc((void**) &blob_, total) != cudaSuccess) { err = "vortex-d: the pack does not fit in VRAM (" + std::to_string(total >> 20) + " MiB)"; return false; }
     vram_ += total;
     uint64_t max_bytes = 0;
     for (const Tensor& t : tensors_) max_bytes = std::max(max_bytes, t.bytes);
     std::vector<uint8_t> stage(max_bytes);
     uint8_t* tmp = nullptr;
-    if (cudaMalloc((void**) &tmp, max_bytes) != cudaSuccess) { err = "DFlash2: upload scratch"; return false; }
+    if (cudaMalloc((void**) &tmp, max_bytes) != cudaSuccess) { err = "vortex-d: upload scratch"; return false; }
     struct TmpFree { uint8_t* p; ~TmpFree() { cudaFree(p); } } tmp_free{tmp};
     for (const Tensor& t : tensors_) {
 #if defined(_WIN32)
@@ -669,20 +700,20 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
 #else
         fseeko(f, data_off + (off_t) t.off, SEEK_SET);
 #endif
-        if (std::fread(stage.data(), 1, t.bytes, f) != t.bytes) { err = "DFlash2: the pack is shorter than its index"; return false; }
+        if (std::fread(stage.data(), 1, t.bytes, f) != t.bytes) { err = "vortex-d: the pack is shorter than its index"; return false; }
         if (t.dtype == "q8_0") {   // GGUF blocks -> the tiled qs plane at the tensor's offset, then the d plane (same total bytes)
-            if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "DFlash2: weight upload failed"; return false; }
+            if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "vortex-d: weight upload failed"; return false; }
             kernels::df2_q8_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols, (int) t.cols, t.rows * t.cols / 32, nullptr);
-            if (cudaDeviceSynchronize() != cudaSuccess) { err = "DFlash2: weight conversion failed"; return false; }
+            if (cudaDeviceSynchronize() != cudaSuccess) { err = "vortex-d: weight conversion failed"; return false; }
         } else if (t.dtype == "q4_0" && t.name.find("_codebook") != std::string::npos) {   // the selector's Q4_0 rows stay in block order (read row by row)
-            if (cudaMemcpy(blob_ + t.off, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "DFlash2: weight upload failed"; return false; }
+            if (cudaMemcpy(blob_ + t.off, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "vortex-d: weight upload failed"; return false; }
         } else if (t.dtype == "q4_0") {   // GGML Q4_0 blocks -> the tiled nibble plane at the tensor's offset, then the d plane (same total bytes)
-            if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "DFlash2: weight upload failed"; return false; }
+            if (cudaMemcpy(tmp, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "vortex-d: weight upload failed"; return false; }
             kernels::df2_q4_tile(tmp, blob_ + t.off, blob_ + t.off + (uint64_t) t.rows * (uint64_t) t.cols / 2, (int) t.cols, t.rows * t.cols / 32, nullptr);
-            if (cudaDeviceSynchronize() != cudaSuccess) { err = "DFlash2: weight conversion failed"; return false; }
+            if (cudaDeviceSynchronize() != cudaSuccess) { err = "vortex-d: weight conversion failed"; return false; }
             q4_ = true;
         } else if (cudaMemcpy(blob_ + t.off, stage.data(), t.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-            err = "DFlash2: weight upload failed";
+            err = "vortex-d: weight upload failed";
             return false;
         }
     }
@@ -705,16 +736,16 @@ bool Dflash2Drafter::make_streams(std::string& err) {
     if (cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
         cudaStreamCreateWithPriority(&cs2_, cudaStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess) {
 #endif
-        err = "DFlash2: stream";
+        err = "vortex-d: stream";
         return false;
     }
     for (auto& e : ev_hs_) cudaEventCreateWithFlags(&e, cudaEventDisableTiming);
     if (cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess || cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
-        err = "DFlash2: events";
+        err = "vortex-d: events";
         return false;
     }
     for (int l = 0; l < 8; ++l)
-        if (cudaEventCreateWithFlags(&ev_ctx_[l], cudaEventDisableTiming) != cudaSuccess) { err = "DFlash2: events"; return false; }
+        if (cudaEventCreateWithFlags(&ev_ctx_[l], cudaEventDisableTiming) != cudaSuccess) { err = "vortex-d: events"; return false; }
     if (const char* e = std::getenv("HARO_DF2_PROFILE"); e && e[0] == '1') prof_ = new Prof();
     if (const char* e = std::getenv("HARO_DF2_TIMING"); e && e[0] == '1') {
         timing_ = true;
@@ -752,26 +783,26 @@ bool Dflash2Drafter::alloc(std::string& err) {
     kv_ring_fp16_ = kv_ring_fp16_env();
     const size_t ring_u32 = kv_ring_fp16_ ? ((size_t) kRing * NKV_ * HD_ / 2) : ((size_t) kRing * NKV_ * HD_);
     for (int l = 0; !tip_source_ && ok && l < L_; ++l) ok = dev(&kring_[l], ring_u32) && dev(&vring_[l], ring_u32);
-    if (!ok) { err = "DFlash2: the drafter's buffers do not fit in VRAM"; return false; }
+    if (!ok) { err = "vortex-d: the drafter's buffers do not fit in VRAM"; return false; }
     void* hd = nullptr;
     void* dd = nullptr;
-    if (!mapped(64 * 4, (void**) &hd, &dd)) { err = "DFlash2: mapped staging"; return false; }
+    if (!mapped(64 * 4, (void**) &hd, &dd)) { err = "vortex-d: mapped staging"; return false; }
     h_meta_ = (int32_t*) hd;
     m_meta_ = (int32_t*) dd;
-    if (!mapped(DraftMap::words * sizeof(int32_t), &hd, &dd)) { err = "DFlash2: mapped output"; return false; }
+    if (!mapped(DraftMap::words * sizeof(int32_t), &hd, &dd)) { err = "vortex-d: mapped output"; return false; }
     h_out_ = (int32_t*) hd;
     out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
     out_prob_ = (float*) dd + DraftMap::prob;        // ... and their probabilities at +16 ints
-    if (!mapped(64 * 4, &hd, &dd)) { err = "DFlash2: mapped t2 meta"; return false; }
+    if (!mapped(64 * 4, &hd, &dd)) { err = "vortex-d: mapped t2 meta"; return false; }
     h_t2_meta_ = (int32_t*) hd;
     d_t2_meta_ = (int32_t*) dd;
-    if (!mapped(32 * 4, &hd, &dd)) { err = "DFlash2: mapped tree2 meta"; return false; }
+    if (!mapped(32 * 4, &hd, &dd)) { err = "vortex-d: mapped tree2 meta"; return false; }
     h_tree2_meta_ = (int32_t*) hd;
     d_tree2_meta_ = (int32_t*) dd;
     rt_blk_ = rt_ctx_ + B * 128;
     cudaMemset(rt_ctx_, 0, 2 * B * 128 * 4);
     kernels::df2_rope_inv(theta_, rope_inv_, nullptr);
-    if (cudaMalloc((void**) &tag_, (size_t) kRing * 8) != cudaSuccess) { err = "DFlash2: ring tags"; return false; }
+    if (cudaMalloc((void**) &tag_, (size_t) kRing * 8) != cudaSuccess) { err = "vortex-d: ring tags"; return false; }
     vram_ += (uint64_t) kRing * 8;
     cudaMemset(tag_, 0xff, (size_t) kRing * 8);   // -1: no slot holds a context row yet
     for (int64_t& t : slot_pos_) t = -1;
@@ -871,7 +902,7 @@ bool Dflash2Drafter::init_vxdf_shortlist(const std::string& vocab_file, int64_t 
     std::sort(sl_ids.begin(), sl_ids.end());
     const size_t bytes = sl_ids.size() * sizeof(int32_t);
     if (cudaMalloc((void**) &d_vxdf_shortlist_, bytes) != cudaSuccess) {
-        err = "DFlash2: vxdf shortlist index buffer";
+        err = "vortex-d: vxdf shortlist index buffer";
         return false;
     }
     if (cudaMemcpy(d_vxdf_shortlist_,sl_ids.data(),bytes,cudaMemcpyHostToDevice)!=cudaSuccess) {
@@ -898,13 +929,13 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
         if (dhead_shared_) {   // the MTP drafter's copy of the same vocabulary (checked in bind)
             dvocab_ = const_cast<int32_t*>(shared_.vocab_dev);
         } else {
-            if (cudaMalloc((void**) &dvocab_, vocab.size() * 4) != cudaSuccess) { err = "DFlash2: draft vocabulary"; return false; }
+            if (cudaMalloc((void**) &dvocab_, vocab.size() * 4) != cudaSuccess) { err = "vortex-d: draft vocabulary"; return false; }
             vram_ += vocab.size() * 4;
             cudaMemcpy(dvocab_, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
         }
     }
-    if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "DFlash2: the head has too many rows for the top-k"; return false; }
-    if (!logits_ && cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "DFlash2: the draft logits do not fit"; return false; }
+    if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "vortex-d: the head has too many rows for the top-k"; return false; }
+    if (!logits_ && cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "vortex-d: the draft logits do not fit"; return false; }
     vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
     if (vxdf_ && d_vxdf_shortlist_ == nullptr && !init_vxdf_shortlist("", n_dvocab_, err)) return false;
     if (cli_shortlist_k_>=0 && (!implicit727_ || vxdf_)) {
@@ -923,10 +954,10 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
 #ifndef HARO_DF2_NO_BIND   // the split engine (src/split) binds through bind_raw only: bind() copies head rows between cards with the peer API
 bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err, int head_device) {
     const OnDevice on_device(device_);
-    if (head == nullptr || !head->loaded()) { err = "DFlash2: the drafter needs the native head (--native)"; return false; }
-    if (head->fp8_active()) { err = "DFlash2: shared target head is FP8 e4m3 (incompatible with GGML block drafter)"; return false; }
+    if (head == nullptr || !head->loaded()) { err = "vortex-d: the drafter needs the native head (--native)"; return false; }
+    if (head->fp8_active()) { err = "vortex-d: shared target head is FP8 e4m3 (incompatible with GGML block drafter)"; return false; }
     const WeightRef* we = wt.find("token_embd.weight");
-    if (we == nullptr && native_embed() == nullptr) { err = "DFlash2: token_embd.weight is missing"; return false; }   // (a later stage of a layer split may not carry it: the native table serves)
+    if (we == nullptr && native_embed() == nullptr) { err = "vortex-d: token_embd.weight is missing"; return false; }   // (a later stage of a layer split may not carry it: the native table serves)
     EmbedFn embed = [we](const int32_t* tok, int n, float* out, cudaStream_t cs) {
         if (const NativeEmbed* ne = native_embed()) {
             ne->gather_dev(tok, n, out, cs);
@@ -973,7 +1004,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             const OnDevice on_head(head_device);
             if (cudaMalloc((void**) &dv, vocab.size() * 4) != cudaSuccess || cudaMalloc((void**) &tmp, bytes) != cudaSuccess) {
                 if (dv) cudaFree(dv);
-                err = "DFlash2: the draft vocabulary's head rows do not fit on the head's card";
+                err = "vortex-d: the draft vocabulary's head rows do not fit on the head's card";
                 return false;
             }
             cudaMemcpy(dv, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
@@ -983,19 +1014,19 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         }
         if (cudaMalloc((void**) &dhead_, bytes) != cudaSuccess) {
             { const OnDevice on_head(head_device); cudaFree(tmp); }
-            err = "DFlash2: the draft vocabulary's head rows do not fit";
+            err = "vortex-d: the draft vocabulary's head rows do not fit";
             return false;
         }
         const cudaError_t pe = cudaMemcpyPeer(dhead_, device_, tmp, head_device, bytes);
         { const OnDevice on_head(head_device); cudaFree(tmp); }
-        if (pe != cudaSuccess) { err = std::string("DFlash2: the head rows' copy to the drafter's card: ") + cudaGetErrorString(pe); return false; }
+        if (pe != cudaSuccess) { err = std::string("vortex-d: the head rows' copy to the drafter's card: ") + cudaGetErrorString(pe); return false; }
         vram_ += bytes;
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
     } else if (!vocab.empty() && head->is_split()) {
         const size_t bytes = (size_t) ((int64_t) vocab.size() * row_bytes);
         if (cudaMalloc((void**) &dhead_, bytes) != cudaSuccess) {
-            err = "DFlash2: the draft vocabulary's head rows do not fit";
+            err = "vortex-d: the draft vocabulary's head rows do not fit";
             return false;
         }
         if (!head->gather_rows(vocab.data(), (int64_t) vocab.size(), device_, dhead_, err)) {
@@ -1010,7 +1041,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         int32_t* dv = nullptr;
         if (cudaMalloc((void**) &dv, vocab.size() * 4) != cudaSuccess || cudaMalloc((void**) &dhead_, (size_t) ((int64_t) vocab.size() * row_bytes)) != cudaSuccess) {
             if (dv) cudaFree(dv);
-            err = "DFlash2: the draft vocabulary's head rows do not fit";
+            err = "vortex-d: the draft vocabulary's head rows do not fit";
             return false;
         }
         cudaMemcpy(dv, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
@@ -1028,15 +1059,15 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
     if (vxdf_) {
         std::fprintf(stderr,
-                     "haro vxdf: DFlash2 %lld-token shared target lm_head (+0.0 MiB), drafter %.1f MiB of VRAM (mixed Q8_0/Q6_0/Q4_0 weights, fp16_tc=%d, xqp_f16=1, 0 selector codebooks)\n",
+                     "haro vxdf: Vortex-D %lld-token shared target lm_head (+0.0 MiB), drafter %.1f MiB of VRAM (mixed Q8_0/Q6_0/Q4_0 weights, fp16_tc=%d, xqp_f16=1, 0 selector codebooks)\n",
                      (long long) n_dvocab_, (double) vram_ / 1048576.0, use_vxdf_fp16_tc() ? 1 : 0);
         return true;
     }
-    std::fprintf(stderr, "haro DFlash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
+    std::fprintf(stderr, "haro vortex-d: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
                  (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; haro_control/drafting.py reads this text from the program to know it can use that pack)
     if (find("candidate_selector.predecessor_codebook").dtype == "q4_0")
-        std::fprintf(stderr, "haro DFlash2: selector codebooks: Q4_0 rows (about 174 MiB less than bf16)\n");
+        std::fprintf(stderr, "haro vortex-d: selector codebooks: Q4_0 rows (about 174 MiB less than bf16)\n");
     return true;
 }
 
@@ -1062,7 +1093,7 @@ void Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initial
         }
         const Tensor& t = find(name);
         if (t.off == UINT64_MAX) {
-            throw std::runtime_error("DFlash2: unmapped fp8_24 tensor " + t.name);
+            throw std::runtime_error("vortex-d: unmapped fp8_24 tensor " + t.name);
         }
         const bool is_q4 = (t.dtype == "q4_0");
         if (is_q4 && haro::v095::tracing() && t.name.find(".mlp.") != std::string::npos)
@@ -1078,7 +1109,7 @@ void Dflash2Drafter::gemm(std::initializer_list<const char*> names, std::initial
         float* act_scale = (cs == cs2_ && fp8_act_scale_ctx_) ? fp8_act_scale_ctx_ : fp8_act_scale_;
         const int cap = fp8_act_cap_rows_ > 0 ? fp8_act_cap_rows_ : kRows;
         if (!act_buf || !act_scale || cap <= 0) {
-            throw std::runtime_error("DFlash2: fp8_24 activation scratch not allocated");
+            throw std::runtime_error("vortex-d: fp8_24 activation scratch not allocated");
         }
         const int K = fp8_hits[0]->K;
         const size_t n_sc = static_cast<size_t>(K >> 5);
@@ -1161,7 +1192,7 @@ void Dflash2Drafter::gemm_f32(std::initializer_list<const char*> names, std::ini
         }
         const Tensor& t = find(name);
         if (t.off == UINT64_MAX) {
-            throw std::runtime_error("DFlash2: unmapped fp8_24 tensor " + t.name);
+            throw std::runtime_error("vortex-d: unmapped fp8_24 tensor " + t.name);
         }
         const bool is_q4 = (t.dtype == "q4_0");
         if (is_q4 && haro::v095::tracing() && t.name.find(".mlp.") != std::string::npos)
@@ -1177,7 +1208,7 @@ void Dflash2Drafter::gemm_f32(std::initializer_list<const char*> names, std::ini
         float* act_scale = (cs == cs2_ && fp8_act_scale_ctx_) ? fp8_act_scale_ctx_ : fp8_act_scale_;
         const int cap = fp8_act_cap_rows_ > 0 ? fp8_act_cap_rows_ : kRows;
         if (!act_buf || !act_scale || cap <= 0) {
-            throw std::runtime_error("DFlash2: fp8_24 activation scratch not allocated");
+            throw std::runtime_error("vortex-d: fp8_24 activation scratch not allocated");
         }
         const int K = fp8_hits[0]->K;
         for (int c0 = 0; c0 < ncols; c0 += cap) {
@@ -1249,7 +1280,7 @@ void Dflash2Drafter::gemm_f16(std::initializer_list<const char*> names, std::ini
         }
         const Tensor& t = find(name);
         if (t.off == UINT64_MAX) {
-            throw std::runtime_error("DFlash2: unmapped fp8_24 tensor " + t.name);
+            throw std::runtime_error("vortex-d: unmapped fp8_24 tensor " + t.name);
         }
         const bool is_q4 = (t.dtype == "q4_0");
         if (is_q4 && haro::v095::tracing() && t.name.find(".mlp.") != std::string::npos)
@@ -1265,7 +1296,7 @@ void Dflash2Drafter::gemm_f16(std::initializer_list<const char*> names, std::ini
         float* act_scale = (cs == cs2_ && fp8_act_scale_ctx_) ? fp8_act_scale_ctx_ : fp8_act_scale_;
         const int cap = fp8_act_cap_rows_ > 0 ? fp8_act_cap_rows_ : kRows;
         if (!act_buf || !act_scale || cap <= 0) {
-            throw std::runtime_error("DFlash2: fp8_24 activation scratch not allocated");
+            throw std::runtime_error("vortex-d: fp8_24 activation scratch not allocated");
         }
         const int K = fp8_hits[0]->K;
         const uint8_t* x_u8 = static_cast<const uint8_t*>(x);
@@ -1544,7 +1575,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope, 
 
 bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
     if (exec_[n]) return true;
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "DFlash2: begin capture"; return false; }
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "vortex-d: begin capture"; return false; }
     kernels::copy_i32_from_mapped(d_meta_, m_meta_, 64, cs_);
     kernels::df2_rope_table_inv(d_meta_, 32, rope_inv_, rt_ctx_, cs_);   // 16 context rows + 16 block rows in one launch, before the branches split
     // the context update (fc, the keys and values) and the block's front run side by side: they meet before each layer's attention
@@ -1568,9 +1599,9 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
-    if (ce != cudaSuccess || cudaGraphInstantiate(&exec_[n], graph, 0) != cudaSuccess) {
+    if (ce != cudaSuccess || draftBind746(&exec_[n], graph, 0) != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);
-        err = std::string("DFlash2: capture: ") + cudaGetErrorString(ce);
+        err = std::string("vortex-d: capture: ") + cudaGetErrorString(ce);
         return false;
     }
     cudaGraphDestroy(graph);
@@ -1617,23 +1648,23 @@ bool Dflash2Drafter::alloc_clone_private(const Dflash2Drafter& parent, std::stri
     kv_ring_fp16_ = kv_ring_fp16_env();
     const size_t ring_u32 = kv_ring_fp16_ ? ((size_t) kRing * NKV_ * HD_ / 2) : ((size_t) kRing * NKV_ * HD_);
     for (int l = 0; ok && l < L_; ++l) ok = dev(&kring_[l], ring_u32) && dev(&vring_[l], ring_u32);
-    if (!ok) { err = "DFlash2: the slot drafter's private ring does not fit in VRAM"; return false; }
+    if (!ok) { err = "vortex-d: the slot drafter's private ring does not fit in VRAM"; return false; }
     void* hd = nullptr;
     void* dd = nullptr;
-    if (!mapped(64 * 4, (void**) &hd, &dd)) { err = "DFlash2: mapped staging"; return false; }
+    if (!mapped(64 * 4, (void**) &hd, &dd)) { err = "vortex-d: mapped staging"; return false; }
     h_meta_ = (int32_t*) hd;
     m_meta_ = (int32_t*) dd;
-    if (!mapped(DraftMap::words * sizeof(int32_t), &hd, &dd)) { err = "DFlash2: mapped output"; return false; }
+    if (!mapped(DraftMap::words * sizeof(int32_t), &hd, &dd)) { err = "vortex-d: mapped output"; return false; }
     h_out_ = (int32_t*) hd;
     out_tok_ = (int32_t*) dd;
     out_prob_ = (float*) dd + DraftMap::prob;
-    if (!mapped(64 * 4, &hd, &dd)) { err = "DFlash2: mapped t2 meta"; return false; }
+    if (!mapped(64 * 4, &hd, &dd)) { err = "vortex-d: mapped t2 meta"; return false; }
     h_t2_meta_ = (int32_t*) hd;
     d_t2_meta_ = (int32_t*) dd;
-    if (!mapped(32 * 4, &hd, &dd)) { err = "DFlash2: mapped tree2 meta"; return false; }
+    if (!mapped(32 * 4, &hd, &dd)) { err = "vortex-d: mapped tree2 meta"; return false; }
     h_tree2_meta_ = (int32_t*) hd;
     d_tree2_meta_ = (int32_t*) dd;
-    if (cudaMalloc((void**) &tag_, (size_t) kRing * 8) != cudaSuccess) { err = "DFlash2: ring tags"; return false; }
+    if (cudaMalloc((void**) &tag_, (size_t) kRing * 8) != cudaSuccess) { err = "vortex-d: ring tags"; return false; }
     vram_ += (uint64_t) kRing * 8;
     cudaMemset(tag_, 0xff, (size_t) kRing * 8);
     for (int64_t& t : slot_pos_) t = -1;
@@ -1644,7 +1675,7 @@ bool Dflash2Drafter::alloc_clone_private(const Dflash2Drafter& parent, std::stri
 }
 
 bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err) {
-    if (parent.blob_ == nullptr) { err = "DFlash2: the parent drafter has no pack loaded"; return false; }
+    if (parent.blob_ == nullptr) { err = "vortex-d: the parent drafter has no pack loaded"; return false; }
     device_ = parent.device_;
     const OnDevice on_device(device_);
     N_ = parent.N_; L_ = parent.L_; NH_ = parent.NH_; NKV_ = parent.NKV_; HD_ = parent.HD_; I_ = parent.I_; window_ = parent.window_;
@@ -1667,7 +1698,7 @@ bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err)
 }
 
 bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) {
-    if (!parent.bound_ || !blob_shared_) { err = "DFlash2: the parent drafter is not bound"; return false; }
+    if (!parent.bound_ || !blob_shared_) { err = "vortex-d: the parent drafter is not bound"; return false; }
     const OnDevice on_device(device_);
     embed_ = parent.embed_; head_w_ = parent.head_w_; head_type_ = parent.head_type_; n_dvocab_ = parent.n_dvocab_;
     dvocab_ = parent.dvocab_; dhead_ = parent.dhead_; dhead_shared_ = true;
@@ -1692,7 +1723,7 @@ bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) 
         // Share parent's transient logits_ buffer (+0 B VRAM per slot, serialized on shared FIFO cs_ stream!)
         logits_ = parent.logits_;
     } else {
-        if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "DFlash2: the slot drafter's draft logits do not fit"; return false; }
+        if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "vortex-d: the slot drafter's draft logits do not fit"; return false; }
         vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
     }
     bound_ = true;
@@ -1703,16 +1734,16 @@ bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
     if (&src==this) return vv_idle(err);
     std::scoped_lock ring_guards(lease_.mu,src.lease_.mu);
     if (!lease_.idle(err) || !src.lease_.idle(err)) return false;
-    if (src.device_ != device_ || src.L_ != L_ || src.NKV_ != NKV_) { err = "DFlash2: the two drafters are not alike"; return false; }
+    if (src.device_ != device_ || src.L_ != L_ || src.NKV_ != NKV_) { err = "vortex-d: the two drafters are not alike"; return false; }
     if (!src.vv_idle(err) || !vv_idle(err)) return false;
     const OnDevice on_device(device_);
     v096::SideLease::Update transfer{lease_};
     const size_t ring_bytes = vv_ring_kv_bytes();
     for (int l = 0; l < L_; ++l)
         if (cudaMemcpyAsync(kring_[l], src.kring_[l], ring_bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-            cudaMemcpyAsync(vring_[l], src.vring_[l], ring_bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) { err = "DFlash2: ring copy"; return false; }
-    if (cudaMemcpyAsync(tag_, src.tag_, (size_t) kRing * 8, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) { err = "DFlash2: tag copy"; return false; }
-    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("DFlash2: state copy: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+            cudaMemcpyAsync(vring_[l], src.vring_[l], ring_bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) { err = "vortex-d: ring copy"; return false; }
+    if (cudaMemcpyAsync(tag_, src.tag_, (size_t) kRing * 8, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) { err = "vortex-d: tag copy"; return false; }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("vortex-d: state copy: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     copy_log_state_from(src);   // history, the log (shared copy-on-write), the tag shadow, the epoch, ring_hi_ and have_ctx_
     return transfer.done();
 }
@@ -1725,7 +1756,7 @@ float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err) {
         if (cudaHostAlloc((void**) &dpend_, (size_t) kRing2048 * taps_.size() * (size_t) N_ * 4, cudaHostAllocPortable) != cudaSuccess) {
             (void) cudaGetLastError();
             dpend_ = nullptr;
-            err = "DFlash2: the deferred-rows buffer does not fit in pinned memory";
+            err = "vortex-d: the deferred-rows buffer does not fit in pinned memory";
             return nullptr;
         }
     }
@@ -1751,7 +1782,7 @@ bool Dflash2Drafter::catch_up(int64_t upto, std::string& err) {
         if (!context_wait(err)) return false;
         for (int i = 0; i < m; ++i)   // (the held run wraps at 2048 positions: row by row)
             if (cudaMemcpyAsync(landing_ + (size_t) i * row, dpend_ + (size_t) ((from + i) % kRing2048) * row, row * 4, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-                err = "DFlash2: the deferred rows' upload";
+                err = "vortex-d: the deferred rows' upload";
                 return false;
             }
         if (!context(landing_, m, from, err)) return false;   // (waits for the stream, so the next chunk may reuse the landing)
@@ -1775,13 +1806,13 @@ void Dflash2Drafter::set_max_drafts(int n) {
     if (lease_.poisoned || launched_ || guess_.pos>=0) return;
     if (cudaDeviceSynchronize()!=cudaSuccess) { lease_.poisoned=true; return; }
     for (auto& graph : side_graph_) if (graph) {
-        cudaGraphExecDestroy(graph);
+        destroyD746(graph);
         graph=nullptr;
     }
     for (auto& e : exec_)
-        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
-    if (vxdf_t2_exec_) { cudaGraphExecDestroy(vxdf_t2_exec_); vxdf_t2_exec_ = nullptr; }
-    if (vxdf_fb_exec_) { cudaGraphExecDestroy(vxdf_fb_exec_); vxdf_fb_exec_ = nullptr; }
+        if (e) { destroyD746(e); e = nullptr; }
+    if (vxdf_t2_exec_) { destroyD746(vxdf_t2_exec_); vxdf_t2_exec_ = nullptr; }
+    if (vxdf_fb_exec_) { destroyD746(vxdf_fb_exec_); vxdf_fb_exec_ = nullptr; }
     graph_taps_ = nullptr;
     ndraft_ = n;
 }
@@ -1789,7 +1820,7 @@ void Dflash2Drafter::set_max_drafts(int n) {
 bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
     auto lease_guard=lease_.lock();
     if (!lease_.idle(err)) return false;
-    if (!bound_) { err = "DFlash2: not bound"; return false; }
+    if (!bound_) { err = "vortex-d: not bound"; return false; }
     if (prof_ != nullptr) return true;   // the profile runs without graphs
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
@@ -1872,7 +1903,7 @@ void Dflash2Drafter::init_ring_log() {
     log_on_ = h_logq_ != nullptr && h_logd_ != nullptr;
     if (!log_on_) {
         (void) cudaGetLastError();
-        std::fprintf(stderr, "haro DFlash2: the ring log's staging does not fit in pinned memory: the log is off\n");
+        std::fprintf(stderr, "haro vortex-d: the ring log's staging does not fit in pinned memory: the log is off\n");
     }
 }
 
@@ -1989,7 +2020,7 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
             if (rb_d_) cudaFree(rb_d_);
             rb_q_ = nullptr; rb_d_ = nullptr; rb_pos_ = nullptr;
             (void) cudaGetLastError();
-            err = "DFlash2: the ring rebuild's scratch does not fit";
+            err = "vortex-d: the ring rebuild's scratch does not fit";
             return false;
         }
         cudaMemset(rb_q_, 0, (cap + kRows) * (size_t) N_);
@@ -2013,7 +2044,7 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     cudaMemcpyAsync(rb_d_, d.data(), d.size() * sizeof(float), cudaMemcpyHostToDevice, cs_);
     cudaMemcpyAsync(rb_pos_, pos.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice, cs_);
     // (the host vectors die with this scope: wait for the copies)
-    if (cudaStreamSynchronize(cs_) != cudaSuccess) { lease_.poisoned=true; err = std::string("DFlash2: ring rebuild: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { lease_.poisoned=true; err = std::string("vortex-d: ring rebuild: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     const bool was_fork = fork_;
     fork_ = false;
     bool ok = true;
@@ -2024,7 +2055,7 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
     }
     fork_ = was_fork;
     if (!ok) return false;
-    if (cudaStreamSynchronize(cs_) != cudaSuccess) { lease_.poisoned=true; err = std::string("DFlash2: ring rebuild: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { lease_.poisoned=true; err = std::string("vortex-d: ring rebuild: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     for (int32_t p : pos) slot_pos_[(size_t) (p % kRing)] = ((int64_t) epoch_ << 32) | p;
     *rebuilt = (int64_t) rows;
     return true;
@@ -2091,7 +2122,7 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
     if (hi > lo) {
         if (!rebuild(lo, hi, &rebuilt, &missing, err)) {
             if (lease_.poisoned) return false;
-            std::fprintf(stderr, "haro DFlash2: %s: the ring starts over for this request\n", err.c_str());
+            std::fprintf(stderr, "haro vortex-d: %s: the ring starts over for this request\n", err.c_str());
             invalidate_ring();
             missing = hi - lo;
             rebuilt = 0;
@@ -2151,7 +2182,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
             if (!slot_pend[s]) return true;
             slot_pend[s] = false;
             if (cudaEventSynchronize(cb->ev[s]) != cudaSuccess) {
-                err = std::string("DFlash2: ") + cudaGetErrorString(cudaGetLastError());
+                err = std::string("vortex-d: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
             if (log_on_) {
@@ -2207,7 +2238,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
             return false;
         }
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("DFlash2: ") + cudaGetErrorString(cudaGetLastError());
+            err = std::string("vortex-d: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
         if (log_on_ && (!flush_slot(0) || !flush_slot(1))) return false;
@@ -2223,7 +2254,7 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
         kernels::copy_i32_from_mapped(d_meta_, m_meta_, 64, cs_);
         log_stage(pos0 + r0, m);
         if (!record_context(taps + (size_t) r0 * (size_t) tap_n, m, cs_, err)) return false;
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("DFlash2: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("vortex-d: ") + cudaGetErrorString(cudaGetLastError()); return false; }
         log_flush();
     }
     have_ctx_ = std::max<int64_t>(have_ctx_, pos0 + n);
@@ -2232,9 +2263,12 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
 }
 
 bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, std::string& err) {
+    if (haro::w9::policy().suffix && (!taps || pos0<0 || n<1 || n>kRows || pos0>INT32_MAX-n)) {
+        err="DFlash2: invalid committed context lease";return false;
+    }
     auto lease_guard=lease_.lock();
     if (!lease_.idle(err)) return false;
-    if (n < 1 || n > kRows) { err = "DFlash2: context_async rows out of range"; return false; }
+    if (n < 1 || n > kRows) { err = "vortex-d: context_async rows out of range"; return false; }
     if (!context_wait(err)) return false;   // h_meta_ is read by the queued copy: the previous call must be done
     v096::SideLease::Update update_ring{lease_};
     const OnDevice on_device(device_);
@@ -2256,7 +2290,10 @@ bool Dflash2Drafter::context_wait(std::string& err) {
     if (!ctx_pending_) return true;
     ctx_pending_ = false;
     const OnDevice on_device(device_);
-    if (cudaStreamSynchronize(cs_) != cudaSuccess) { lease_.poisoned=true; err = std::string("DFlash2: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (haro::w9::policy().suffix) {
+        const cudaError_t result=cudaStreamSynchronize(cs_);
+        if (result!=cudaSuccess) { lease_.poisoned=true;err=cudaGetErrorString(result);return false; }
+    } else if (cudaStreamSynchronize(cs_) != cudaSuccess) { lease_.poisoned=true; err = std::string("vortex-d: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     log_flush();
     return true;
 }
@@ -2306,6 +2343,12 @@ bool Dflash2Drafter::side_launch(int64_t prefix,int64_t position,int anchor,int 
     if (!side_ready_ || !side_done_ || !side_map_ || !side_meta_)
         return fail("DFlash2 incomplete side bank");
     auto& graph=side_graph_[rows];
+    if ((kernels::plan770().phase785() || kernels::plan770().trialKey800())) kernels::draft785()={
+        78001u,1u,uintptr_t(this),uintptr_t(device_),uintptr_t(cs_),uintptr_t(blob_),
+        uintptr_t(landing_),uintptr_t(dpend_),uintptr_t(h_meta_),uintptr_t(d_meta_),
+        uintptr_t(d_vxdf_shortlist_),uintptr_t(hot_dev_),uintptr_t(vxdf_shortlist_n()),
+        uintptr_t(rows),uintptr_t(side_stream_),uintptr_t(side_map_),uintptr_t(side_meta_)};
+    if (!refresh785(graph,err)) return fail("RI785 side graph retirement");
     if (!graph) {
         if (cudaStreamBeginCapture(side_stream_,cudaStreamCaptureModeThreadLocal)!=cudaSuccess)
             return fail("DFlash2 side capture");
@@ -2313,7 +2356,7 @@ bool Dflash2Drafter::side_launch(int64_t prefix,int64_t position,int anchor,int 
         const bool ok=record_block(side_stream_,err,true,rows);
         cudaGraph_t raw=nullptr;
         const auto rc=cudaStreamEndCapture(side_stream_,&raw);
-        if (!ok || rc!=cudaSuccess || !raw || cudaGraphInstantiate(&graph,raw,0)!=cudaSuccess) {
+        if (!ok || rc!=cudaSuccess || !raw || draftBind746(&graph,raw,0)!=cudaSuccess) {
             if (raw) cudaGraphDestroy(raw);
             return fail("DFlash2 side graph construction");
         }
@@ -2333,7 +2376,7 @@ bool Dflash2Drafter::side_launch(int64_t prefix,int64_t position,int anchor,int 
     std::atomic_thread_fence(std::memory_order_release);
     if (cudaEventRecord(side_ready_,tip_source_ ? tip_source_->cs_ : cs_)!=cudaSuccess ||
         cudaStreamWaitEvent(side_stream_,side_ready_,0)!=cudaSuccess ||
-        cudaGraphLaunch(graph,side_stream_)!=cudaSuccess ||
+        replayD746(graph,side_stream_)!=cudaSuccess ||
         cudaEventRecord(side_done_,side_stream_)!=cudaSuccess)
         return fail("DFlash2 side dispatch");
     lease_.ticket=ticket;
@@ -2518,7 +2561,7 @@ bool Dflash2Drafter::guess_collect(int64_t pos,int anchor,int32_t* ids,float* pr
 bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, int32_t anchor, std::string& err) {
     auto lease_guard=lease_.lock();
     if (!lease_.idle(err)) return false;
-    if (!bound_) { err = "DFlash2: not bound"; return false; }
+    if (!bound_) { err = "vortex-d: not bound"; return false; }
     if (!context_wait(err)) return false;
     // Only committed target taps update the ring. Split >16 accepted rows
     // without rebinding the fixed tap address captured by ordinary graphs.
@@ -2532,11 +2575,17 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
         pos0+=lead;
         n_new=kRows;
     }
-    if (n_new < 1 || n_new > kRows) { err = "DFlash2: draft rows out of range"; return false; }
+    if (n_new < 1 || n_new > kRows) { err = "vortex-d: draft rows out of range"; return false; }
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     const bool private_taps=split_taps || (wave2::options().rows && graph_taps_ && graph_taps_!=taps);
-    if (!private_taps && graph_taps_ != nullptr && graph_taps_ != taps) { err = "DFlash2: the taps buffer moved after capture"; return false; }
+    if (!private_taps && graph_taps_ != nullptr && graph_taps_ != taps) { err = "vortex-d: the taps buffer moved after capture"; return false; }
+    if ((kernels::plan770().phase785() || kernels::plan770().trialKey800())) kernels::draft785()={
+        78001u,2u,uintptr_t(this),uintptr_t(device_),uintptr_t(cs_),uintptr_t(blob_),
+        uintptr_t(landing_),uintptr_t(dpend_),uintptr_t(h_meta_),uintptr_t(d_meta_),
+        uintptr_t(d_vxdf_shortlist_),uintptr_t(hot_dev_),uintptr_t(vxdf_shortlist_n()),
+        uintptr_t(n_new),uintptr_t(taps)};
+    if (!private_taps && !prof_ && !eager_only_ && !refresh785(exec_[n_new],err)) return false;
     if (!private_taps && !prof_ && !eager_only_ && !exec_[n_new]) {
         // the staging must hold valid positions while the capture runs the (empty) kernels' parameter checks
         for (int i = 0; i < kRows; ++i) { h_meta_[i] = (int32_t) (pos0 + i); h_meta_[16 + i] = (int32_t) (pos0 + n_new + i); }
@@ -2565,13 +2614,15 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
         prof_->name.clear();
         kernels::copy_i32_from_mapped(d_meta_, m_meta_, 64, cs_);
         stamp("start");
+            if (kernels::policy746().profile) kernels::eager790(true);
         if (!record_context(taps, n_new, cs_, err) || !record_block(cs_, err)) return false;
         prof_collect();
     } else if (private_taps || eager_only_) {   // high-concurrency slot drafter runs eagerly on cs_ (0 graph memory)
+            if (kernels::policy746().profile) kernels::eager790(true);
         kernels::copy_i32_from_mapped(d_meta_, m_meta_, 64, cs_);
         if (!record_context(taps, n_new, cs_, err) || !record_block(cs_, err)) return false;
     } else
-    if (cudaGraphLaunch(exec_[n_new], cs_) != cudaSuccess) { err = std::string("DFlash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (replayD746(exec_[n_new], cs_) != cudaSuccess) { err = std::string("vortex-d draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     if (timing_) cudaEventRecord(ev_b_, cs_);
     (void) cudaStreamQuery(cs_);
     launch_t0_ = t0;
@@ -2610,14 +2661,14 @@ bool Dflash2Drafter::record_vxdf_fallback_head(cudaStream_t cs, std::string& err
 bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& err) {
     auto lease_guard=lease_.lock();
     if (!lease_.idle(err)) return false;
-    if (!launched_) { err = "DFlash2: draft_finish without draft_launch"; return false; }
+    if (!launched_) { err = "vortex-d: draft_finish without draft_launch"; return false; }
     v096::SideLease::Update update_ring{lease_};
     launched_ = false;
     const OnDevice on_device(device_);
     const int n_new = launch_n_;
     const int64_t pos0 = launch_pos0_, s = pos0 + n_new;
     const Clock::time_point t0 = launch_t0_;
-    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("DFlash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("vortex-d draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     // Retry uncertain proposals on the full draft head. Only the target can accept them.
     bool full_hot_fallback=false;
     if (vxdf_ && vxdf_shortlist_n_ > 0) {
@@ -2629,15 +2680,22 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
             full_hot_fallback=hot_dev_!=nullptr;
             if (full_hot_fallback) haro::v095::trace("df2_retry_full",n_dvocab_,ndraft_);
             if (prof_ != nullptr || eager_only_) {
+            if (kernels::policy746().profile) kernels::eager790(true);
                 if (!record_vxdf_fallback_head(cs_, err)) return false;
             } else {
+                if ((kernels::plan770().phase785() || kernels::plan770().trialKey800())) kernels::draft785()={
+                    78001u,3u,uintptr_t(this),uintptr_t(device_),uintptr_t(cs_),uintptr_t(blob_),
+                    uintptr_t(landing_),uintptr_t(dpend_),uintptr_t(h_meta_),uintptr_t(d_meta_),
+                    uintptr_t(d_vxdf_shortlist_),uintptr_t(hot_dev_),uintptr_t(vxdf_shortlist_n()),
+                    uintptr_t(launch_n_),uintptr_t(graph_taps_)};
+                if (!refresh785(vxdf_fb_exec_,err)) return false;
                 if (vxdf_fb_exec_ == nullptr) {
                     cudaGraph_t gr = nullptr;
                     cudaError_t ce = cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal);
                     bool ok = (ce == cudaSuccess) && record_vxdf_fallback_head(cs_, err);
                     cudaError_t ee = cudaStreamEndCapture(cs_, &gr);
                     if (ok && ee == cudaSuccess && gr != nullptr) {
-                        ce = cudaGraphInstantiate(&vxdf_fb_exec_, gr, 0);
+                        ce = draftBind746(&vxdf_fb_exec_, gr, 0);
                         cudaGraphDestroy(gr);
                         if (ce == cudaSuccess && vxdf_fb_exec_ != nullptr) cudaGraphUpload(vxdf_fb_exec_, cs_);
                         else vxdf_fb_exec_ = nullptr;
@@ -2649,24 +2707,24 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
                         if (!record_vxdf_fallback_head(cs_, err)) return false;
                     }
                 }
-                if (vxdf_fb_exec_ != nullptr && cudaGraphLaunch(vxdf_fb_exec_, cs_) != cudaSuccess) {
-                    err = std::string("DFlash2 vxdf fallback launch: ") + cudaGetErrorString(cudaGetLastError());
+                if (vxdf_fb_exec_ != nullptr && replayD746(vxdf_fb_exec_, cs_) != cudaSuccess) {
+                    err = std::string("vortex-d vxdf fallback launch: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
             }
             if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-                err = std::string("DFlash2 vxdf fallback sync: ") + cudaGetErrorString(cudaGetLastError());
+                err = std::string("vortex-d vxdf fallback sync: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
         }
     }
-    // DFlash2 T=2 confidence-gated parallel remasking (default-OFF)
+    // Laptop r104 (RI-457): Vortex-D T=2 confidence-gated parallel remasking (default-OFF)
     if (!full_hot_fallback && vxdf_ && vortex_t2_enabled_ && d_t2_meta_ != nullptr && h_t2_meta_ != nullptr && ndraft_ > 0) {
         kernels::df2_vortex_t2_remask_lop3(
             out_tok_, out_prob_, mask_token_, ndraft_, vortex_t2_plock_,
             d_meta_ + 40, d_t2_meta_, d_t2_meta_ + 16, reinterpret_cast<float*>(d_t2_meta_ + 32), cs_);
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("DFlash2 t2 remask sync: ") + cudaGetErrorString(cudaGetLastError());
+            err = std::string("vortex-d t2 remask sync: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
         const int n_locked = ((volatile int32_t*) h_t2_meta_)[1];
@@ -2690,15 +2748,22 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
             };
             bool t2_ok = true;
             if (prof_ != nullptr || eager_only_) {
+            if (kernels::policy746().profile) kernels::eager790(true);
                 t2_ok = run_t2_pass2();
             } else {
+                if ((kernels::plan770().phase785() || kernels::plan770().trialKey800())) kernels::draft785()={
+                    78001u,4u,uintptr_t(this),uintptr_t(device_),uintptr_t(cs_),uintptr_t(blob_),
+                    uintptr_t(landing_),uintptr_t(dpend_),uintptr_t(h_meta_),uintptr_t(d_meta_),
+                    uintptr_t(d_vxdf_shortlist_),uintptr_t(hot_dev_),uintptr_t(vxdf_shortlist_n()),
+                    uintptr_t(launch_n_),uintptr_t(graph_taps_)};
+                if (!refresh785(vxdf_t2_exec_,err)) return false;
                 if (vxdf_t2_exec_ == nullptr) {
                     cudaGraph_t gr = nullptr;
                     cudaError_t ce = cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal);
                     bool ok = (ce == cudaSuccess) && run_t2_pass2();
                     cudaError_t ee = cudaStreamEndCapture(cs_, &gr);
                     if (ok && ee == cudaSuccess && gr != nullptr) {
-                        ce = cudaGraphInstantiate(&vxdf_t2_exec_, gr, 0);
+                        ce = draftBind746(&vxdf_t2_exec_, gr, 0);
                         cudaGraphDestroy(gr);
                         if (ce == cudaSuccess && vxdf_t2_exec_ != nullptr) cudaGraphUpload(vxdf_t2_exec_, cs_);
                         else vxdf_t2_exec_ = nullptr;
@@ -2710,20 +2775,20 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
                         t2_ok = run_t2_pass2();
                     }
                 }
-                if (t2_ok && vxdf_t2_exec_ != nullptr && cudaGraphLaunch(vxdf_t2_exec_, cs_) != cudaSuccess) {
-                    err = std::string("DFlash2 t2 pass2 launch: ") + cudaGetErrorString(cudaGetLastError());
+                if (t2_ok && vxdf_t2_exec_ != nullptr && replayD746(vxdf_t2_exec_, cs_) != cudaSuccess) {
+                    err = std::string("vortex-d t2 pass2 launch: ") + cudaGetErrorString(cudaGetLastError());
                     t2_ok = false;
                 }
             }
             fork_ = was_fork;
             if (!t2_ok) return false;
             if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-                err = std::string("DFlash2 t2 pass2 sync: ") + cudaGetErrorString(cudaGetLastError());
+                err = std::string("vortex-d t2 pass2 sync: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
         }
     }
-    // (Option B): Parallel Top-2 Branch Tree-16 GPU selector (strictly default-OFF)
+    // Laptop r105 (RI-457 Option B): Parallel Top-2 Branch Tree-16 GPU selector (strictly default-OFF)
     // The gap selector already has mapped top-k rows after draft_finish.
     // With p_fork=0 the legacy selector emitted no leaves but fenced the stream.
     if (!haro::v095::tree_limit() && vxdf_ && vortex_tree2_enabled_ && d_tree2_meta_ != nullptr && h_tree2_meta_ != nullptr && ndraft_ > 0) {
@@ -2733,7 +2798,7 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
             ndraft_, vortex_tree2_max_nodes_, vortex_tree2_pfork_,
             d_tree2_meta_, cs_);
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("DFlash2 tree2 select sync: ") + cudaGetErrorString(cudaGetLastError());
+            err = std::string("vortex-d tree2 select sync: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
     }
@@ -2788,7 +2853,7 @@ bool Dflash2Drafter::build_last_vxdf_tree2(int32_t anchor_tok, int max_nodes, ha
         out.ancestor_mask[idx] = (uint16_t) (out.ancestor_mask[i] | (1u << idx));
         const float p1 = std::clamp(static_cast<float>(hf[DraftMap::prob + i]), 1e-6f, 1.0f);
         out.cum_prob[idx] = out.cum_prob[i] * p1;
-        out.origin[idx] = haro::vxdf::NodeOrigin::NeuralDraft;
+        out.origin[idx] = haro::vxdf::NodeOrigin::VortexD;
     }
 
     if (haro::v095::tree_limit()) {
@@ -2841,7 +2906,7 @@ bool Dflash2Drafter::build_last_vxdf_tree2(int32_t anchor_tok, int max_nodes, ha
         out.depth[idx] = (uint8_t) (slot + 1);
         out.ancestor_mask[idx] = (uint16_t) (((1u << (slot + 1)) - 1u) | (1u << idx));
         out.cum_prob[idx] = out.cum_prob[slot] * std::clamp(lprob, 1e-6f, 1.0f);
-        out.origin[idx] = haro::vxdf::NodeOrigin::NeuralDraft;
+        out.origin[idx] = haro::vxdf::NodeOrigin::VortexD;
     }
     return true;
 }
@@ -2873,9 +2938,9 @@ bool Dflash2Drafter::last_vxdf_topk(int32_t* toptok_out, float* topval_out, floa
 
 bool Dflash2Drafter::draft_slots_batched(BatchSlotItem* items, int n_slots, std::string& err) {
     using namespace kernels;
-    if (!bound_) { err = "DFlash2: not bound"; return false; }
+    if (!bound_) { err = "vortex-d: not bound"; return false; }
     if (!items || n_slots < 2 || n_slots > MultiBatch::kMaxSlots) {
-        err = "DFlash2: draft_slots_batched n_slots out of range";
+        err = "vortex-d: draft_slots_batched n_slots out of range";
         return false;
     }
     v096::SideLease::Guard banks[MultiBatch::kMaxSlots+1];
@@ -2912,7 +2977,7 @@ bool Dflash2Drafter::draft_slots_batched(BatchSlotItem* items, int n_slots, std:
     for (int s = 0; s < n_slots; ++s) {
         BatchSlotItem& it = items[s];
         if (!it.slot || !it.taps_dev || it.n_new < 1 || it.n_new > kB || it.n_drafts < 1 || it.n_drafts >= kB) {
-            err = "DFlash2: invalid BatchSlotItem";
+            err = "vortex-d: invalid BatchSlotItem";
             return false;
         }
         if (!it.slot->context_wait(err)) return false;
@@ -2922,7 +2987,7 @@ bool Dflash2Drafter::draft_slots_batched(BatchSlotItem* items, int n_slots, std:
             return false;
         }
         if (total_ctx + it.n_new > MultiBatch::kMaxCtx || total_head + it.n_drafts > MultiBatch::kMaxHead) {
-            err = "DFlash2: batch exceeds MultiBatch capacity";
+            err = "vortex-d: batch exceeds MultiBatch capacity";
             return false;
         }
         ctx_off[s] = total_ctx;
@@ -2998,6 +3063,7 @@ bool Dflash2Drafter::draft_slots_batched(BatchSlotItem* items, int n_slots, std:
         }
 
         // 3 & 4. Batched Block Forward Pass + Draft Head + Candidate Selector (CUDA-graph captured per slot layout!)
+        if (kernels::policy746().profile) kernels::eager790(false);
         static const bool use_mb_graph = [] {
             const char* e = std::getenv("HARO_BATCH_DF2_GRAPH");
             return !(e != nullptr && e[0] == '0');
@@ -3034,6 +3100,27 @@ bool Dflash2Drafter::draft_slots_batched(BatchSlotItem* items, int n_slots, std:
                 gemm({qp.c_str(), kp.c_str(), vp.c_str()}, {mb->q, mb->k, mb->v}, total_B, cs_, mb->xqp, mb->xdp);
                 df2_norm_rope_qk(mb->q, mb->k, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"),
                                  mb->rt_blk, mb->qn, mb->kblk, total_B, NH_, NKV_, eps_, cs_);
+            bool ran812=false;
+            if (haro::w9::policy().draft) {
+                kernels::Table812 table812{};
+                static_assert(MultiBatch::kMaxSlots==sizeof(table812.slot)/sizeof(table812.slot[0]),
+                              "HW_INVARIANT: one bank of inline draft descriptors");
+                bool same812=n_slots>=2 && n_slots<=MultiBatch::kMaxSlots && HD_==128 && kB==8;
+                for (int i=0;i<n_slots && same812;++i) {
+                    const auto* sl=items[i].slot;
+                    same812=sl && sl->device_==device_ && sl->L_==L_ && sl->NH_==NH_ && sl->NKV_==NKV_ &&
+                        sl->HD_==HD_ && sl->window_==window_ && sl->kv_ring_fp16_==kv_ring_fp16_;
+                    if (!same812) break;
+                    const size_t qbase=size_t(i)*kB*NH_*HD_,kbase=size_t(i)*kB*NKV_*HD_;
+                    table812.slot[i]={mb->qn+qbase,sl->kring_[l],sl->vring_[l],mb->kblk+kbase,mb->v+kbase,
+                        mb->slot_meta+i*4+1,sl->part_,reinterpret_cast<int8_t*>(mb->xqp+qbase),
+                        mb->xdp+qbase/32,sl->tag_,mb->slot_meta+i*4+2,sl,
+                        kRing,window_,NH_,NKV_,kB,int(use_causal),int(sl->kv_ring_fp16_),i};
+                }
+                ran812=same812 && kernels::df2_slots812(table812,n_slots,cs_);
+                haro::w9::witness(haro::w9::Draft,n_slots,cs_,ran812);
+            }
+            if (!ran812) {
                 for (int s = 0; s < n_slots; ++s) {
                     Dflash2Drafter* sl = items[s].slot;
                     df2_attention(mb->qn + (size_t) s * kB * NH_ * HD_, sl->kring_[l], sl->vring_[l],
@@ -3042,6 +3129,7 @@ bool Dflash2Drafter::draft_slots_batched(BatchSlotItem* items, int n_slots, std:
                                   mb->xqp + (size_t) s * kB * NH_ * HD_, mb->xdp + (size_t) s * kB * (NH_ * HD_ / 32),
                                   cs_, sl->tag_, mb->slot_meta + s * 4 + 2, NH_, NKV_, use_causal, kB, sl->kv_ring_fp16_);
                 }
+            }
                 gemm({op.c_str()}, {mb->o}, total_B, cs_, mb->xqp, mb->xdp);
                 const float* post_norm = f32(p + "post_attention_layernorm.weight");
                 for (int s = 0; s < n_slots; ++s) {
@@ -3125,20 +3213,61 @@ bool Dflash2Drafter::draft_slots_batched(BatchSlotItem* items, int n_slots, std:
         };
 
         if (use_mb_graph && prof_ == nullptr) {
+        if ((kernels::plan770().phase785() || kernels::plan770().trialKey800())) {
+            // Window tokens/positions and context row counts are uploaded through slot_meta.
+            // Only the live binding/shape belongs in the graph identity.
+            auto& desc=kernels::draft785();
+            desc={78001u,5u,uintptr_t(this),uintptr_t(device_),uintptr_t(cs_),uintptr_t(mb),
+                  uintptr_t(mb->slot_meta),uintptr_t(mb->taps_all),uintptr_t(mb->h_int_stage),
+                  uintptr_t(blob_),uintptr_t(d_vxdf_shortlist_),uintptr_t(n_slots)};
+            for (int j=0;j<n_slots;++j) {
+                const auto& item=items[j];
+                const auto* sl=item.slot;
+                desc.insert(desc.end(),{uintptr_t(sl),uintptr_t(item.n_drafts),uintptr_t(item.taps_dev),
+                    uintptr_t(sl->landing_),uintptr_t(sl->dpend_),uintptr_t(sl->d_vxdf_shortlist_),
+                    uintptr_t(sl->hot_dev_),uintptr_t(sl->vxdf_shortlist_n()),uintptr_t(sl->tag_)});
+            }
+        }
             int hit = -1;
             int victim = 0;
             uint64_t best_lru = UINT64_MAX;
             for (int i = 0; i < MultiBatch::kMaxGraphs; ++i) {
                 const auto& ge = mb->graphs[i];
                 if (ge.exec != nullptr && ge.n_slots == n_slots) {
-                    bool match = true;
+                    bool match = !haro::w9::policy().draft || ge.binding812==[&] {
+                std::vector<uintptr_t> key{81201u,uintptr_t(haro::w9::policy().generation),
+                    uintptr_t(haro::w9::policy().stream_key),uintptr_t(this),uintptr_t(device_),
+                    uintptr_t(cs_),uintptr_t(blob_),uintptr_t(head_w_),uintptr_t(rope_inv_),uintptr_t(mb),
+                    uintptr_t(mb->slot_meta),uintptr_t(mb->h_int_stage),uintptr_t(mb->qn),uintptr_t(mb->kblk),
+                    uintptr_t(mb->v),uintptr_t(mb->xqp),uintptr_t(mb->xdp),uintptr_t(mb->tok_blk),
+                    uintptr_t(mb->pos_blk),uintptr_t(mb->rt_blk),uintptr_t(mb->taps_all),uintptr_t(total_B),
+                    uintptr_t(NH_),uintptr_t(NKV_),uintptr_t(HD_),uintptr_t(L_),uintptr_t(window_),
+                    uintptr_t(kB),uintptr_t(kRing),uintptr_t(use_causal),uintptr_t(kv_ring_fp16_),
+                    uintptr_t(n_slots),uintptr_t(use_mb_graph),uintptr_t(head_type_),uintptr_t(hot_dev_),
+                    uintptr_t(d_vxdf_shortlist_),uintptr_t(vxdf_shortlist_n_)};
+                for (int j=0;j<n_slots;++j) {
+                    const auto* sl=items[j].slot;
+                    key.insert(key.end(),{uintptr_t(sl),uintptr_t(j),uintptr_t(items[j].n_drafts),
+                        uintptr_t(items[j].taps_dev),uintptr_t(sl->part_),uintptr_t(sl->tag_),
+                        uintptr_t(sl->kv_ring_fp16_),uintptr_t(sl->hot_dev_),uintptr_t(sl->device_),
+                        uintptr_t(sl->landing_),uintptr_t(sl->dpend_),uintptr_t(sl->vxdf_shortlist_n()),
+                        uintptr_t(sl->d_vxdf_shortlist_),uintptr_t(sl->epoch_),uintptr_t(sl->window_),
+                        uintptr_t(sl->L_),uintptr_t(sl->NH_),uintptr_t(sl->NKV_),uintptr_t(sl->HD_)});
+                    for(int layer=0;layer<sl->L_;++layer) {
+                        key.push_back(uintptr_t(sl->kring_[layer]));
+                        key.push_back(uintptr_t(sl->vring_[layer]));
+                    }
+                }
+                return key;
+            }();
                     for (int s = 0; s < n_slots; ++s) {
                         if (ge.slots[s] != items[s].slot || ge.ndrafts[s] != (uint8_t) items[s].n_drafts) {
                             match = false;
                             break;
                         }
                     }
-                    if (match) { hit = i; break; }
+                    if (match && !refresh785(mb->graphs[i].exec,err)) return false;
+                if (match && ge.exec) { hit = i; break; }
                 }
                 if (ge.exec == nullptr && best_lru != 0) {
                     victim = i;
@@ -3159,7 +3288,7 @@ bool Dflash2Drafter::draft_slots_batched(BatchSlotItem* items, int n_slots, std:
                 }
                 cudaGraphExec_t ex = nullptr;
                 if (ce == cudaSuccess && gr != nullptr) {
-                    ce = cudaGraphInstantiate(&ex, gr, 0);
+                    ce = draftBind746(&ex, gr, 0);
                     cudaGraphDestroy(gr);
                 } else if (gr != nullptr) {
                     cudaGraphDestroy(gr);
@@ -3167,8 +3296,34 @@ bool Dflash2Drafter::draft_slots_batched(BatchSlotItem* items, int n_slots, std:
                 if (ce == cudaSuccess && ex != nullptr) {
                     cudaGraphUpload(ex, cs_);
                     auto& dst_e = mb->graphs[victim];
-                    if (dst_e.exec) cudaGraphExecDestroy(dst_e.exec);
-                    dst_e.n_slots = n_slots;
+                    if (dst_e.exec) destroyD746(dst_e.exec);
+                    if (haro::w9::policy().draft) dst_e.binding812=[&] {
+                std::vector<uintptr_t> key{81201u,uintptr_t(haro::w9::policy().generation),
+                    uintptr_t(haro::w9::policy().stream_key),uintptr_t(this),uintptr_t(device_),
+                    uintptr_t(cs_),uintptr_t(blob_),uintptr_t(head_w_),uintptr_t(rope_inv_),uintptr_t(mb),
+                    uintptr_t(mb->slot_meta),uintptr_t(mb->h_int_stage),uintptr_t(mb->qn),uintptr_t(mb->kblk),
+                    uintptr_t(mb->v),uintptr_t(mb->xqp),uintptr_t(mb->xdp),uintptr_t(mb->tok_blk),
+                    uintptr_t(mb->pos_blk),uintptr_t(mb->rt_blk),uintptr_t(mb->taps_all),uintptr_t(total_B),
+                    uintptr_t(NH_),uintptr_t(NKV_),uintptr_t(HD_),uintptr_t(L_),uintptr_t(window_),
+                    uintptr_t(kB),uintptr_t(kRing),uintptr_t(use_causal),uintptr_t(kv_ring_fp16_),
+                    uintptr_t(n_slots),uintptr_t(use_mb_graph),uintptr_t(head_type_),uintptr_t(hot_dev_),
+                    uintptr_t(d_vxdf_shortlist_),uintptr_t(vxdf_shortlist_n_)};
+                for (int j=0;j<n_slots;++j) {
+                    const auto* sl=items[j].slot;
+                    key.insert(key.end(),{uintptr_t(sl),uintptr_t(j),uintptr_t(items[j].n_drafts),
+                        uintptr_t(items[j].taps_dev),uintptr_t(sl->part_),uintptr_t(sl->tag_),
+                        uintptr_t(sl->kv_ring_fp16_),uintptr_t(sl->hot_dev_),uintptr_t(sl->device_),
+                        uintptr_t(sl->landing_),uintptr_t(sl->dpend_),uintptr_t(sl->vxdf_shortlist_n()),
+                        uintptr_t(sl->d_vxdf_shortlist_),uintptr_t(sl->epoch_),uintptr_t(sl->window_),
+                        uintptr_t(sl->L_),uintptr_t(sl->NH_),uintptr_t(sl->NKV_),uintptr_t(sl->HD_)});
+                    for(int layer=0;layer<sl->L_;++layer) {
+                        key.push_back(uintptr_t(sl->kring_[layer]));
+                        key.push_back(uintptr_t(sl->vring_[layer]));
+                    }
+                }
+                return key;
+            }();
+                dst_e.n_slots = n_slots;
                     for (int s = 0; s < n_slots && s < MultiBatch::kMaxSlots; ++s) {
                         dst_e.slots[s] = items[s].slot;
                         dst_e.ndrafts[s] = (uint8_t) items[s].n_drafts;
@@ -3177,17 +3332,19 @@ bool Dflash2Drafter::draft_slots_batched(BatchSlotItem* items, int n_slots, std:
                     hit = victim;
                 } else {
                     (void) cudaGetLastError();
+            if (kernels::policy746().profile) kernels::eager790(true);
                     record_block_and_head();
                 }
             }
             if (hit >= 0) {
                 mb->graphs[hit].lru = ++mb->graph_tick;
-                if (cudaGraphLaunch(mb->graphs[hit].exec, cs_) != cudaSuccess) {
+                if (replayD746(mb->graphs[hit].exec, cs_) != cudaSuccess) {
                     err = std::string("dflash2 batched graph launch: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
             }
         } else {
+            if (kernels::policy746().profile) kernels::eager790(true);
             record_block_and_head();
         }
     } catch (const std::exception& e) {
@@ -3212,6 +3369,7 @@ bool Dflash2Drafter::draft_slots_batched(BatchSlotItem* items, int n_slots, std:
                                              mb->h_out_prob[j],vxdf_fallback_prob_)) continue;
                 ++vxdf_fallback_steps_;
                 again=true;
+            if (kernels::policy746().profile) kernels::eager790(true);
                 batch_indexed(s,true);
             }
         } catch (const std::exception& e) {
@@ -3267,7 +3425,7 @@ bool Dflash2Drafter::debug_ring(std::vector<float>& kv, std::vector<int64_t>& ta
     const size_t per = (size_t) kRing * NKV_ * HD_;
     kv.resize((size_t) L_ * 2 * per);
     tags.resize((size_t) kRing);
-    if (cudaDeviceSynchronize() != cudaSuccess) { err = "DFlash2: debug ring sync"; return false; }
+    if (cudaDeviceSynchronize() != cudaSuccess) { err = "vortex-d: debug ring sync"; return false; }
     if (kv_ring_fp16_) {
         auto f16_to_f32 = [](uint16_t h) -> float {
             const uint32_t s = (uint32_t) (h & 0x8000u) << 16;
@@ -3289,18 +3447,18 @@ bool Dflash2Drafter::debug_ring(std::vector<float>& kv, std::vector<int64_t>& ta
         };
         std::vector<uint16_t> tmp(per);
         for (int l = 0; l < L_; ++l) {
-            if (cudaMemcpy(tmp.data(), kring_[l], per * 2, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "DFlash2: debug ring copy"; return false; }
+            if (cudaMemcpy(tmp.data(), kring_[l], per * 2, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "vortex-d: debug ring copy"; return false; }
             for (size_t i = 0; i < per; ++i) kv[((size_t) l * 2) * per + i] = f16_to_f32(tmp[i]);
-            if (cudaMemcpy(tmp.data(), vring_[l], per * 2, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "DFlash2: debug ring copy"; return false; }
+            if (cudaMemcpy(tmp.data(), vring_[l], per * 2, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "vortex-d: debug ring copy"; return false; }
             for (size_t i = 0; i < per; ++i) kv[((size_t) l * 2 + 1) * per + i] = f16_to_f32(tmp[i]);
         }
     } else {
         for (int l = 0; l < L_; ++l) {
             if (cudaMemcpy(kv.data() + ((size_t) l * 2) * per, kring_[l], per * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
-                cudaMemcpy(kv.data() + ((size_t) l * 2 + 1) * per, vring_[l], per * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "DFlash2: debug ring copy"; return false; }
+                cudaMemcpy(kv.data() + ((size_t) l * 2 + 1) * per, vring_[l], per * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "vortex-d: debug ring copy"; return false; }
         }
     }
-    if (cudaMemcpy(tags.data(), tag_, (size_t) kRing * 8, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "DFlash2: debug tag copy"; return false; }
+    if (cudaMemcpy(tags.data(), tag_, (size_t) kRing * 8, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "vortex-d: debug tag copy"; return false; }
     return true;
 }
 
@@ -3308,7 +3466,7 @@ bool Dflash2Drafter::debug_rows(std::vector<float>& rows, std::string& err) {
     auto lease_guard=lease_.lock();
     if (!lease_.idle(err)) return false;
     rows.resize((size_t) kRows * (size_t) N_);
-    if (cudaMemcpy(rows.data(), fn_, rows.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "DFlash2: debug copy"; return false; }
+    if (cudaMemcpy(rows.data(), fn_, rows.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = "vortex-d: debug copy"; return false; }
     return true;
 }
 

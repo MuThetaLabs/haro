@@ -18,7 +18,7 @@
 
 namespace haro::core {
 
-// (HARO_SLOT_STATE_MIH=0|1, default 0):
+// RI-351a (HARO_SLOT_STATE_MIH=0|1, default 0):
 // Active per-slot VRAM compaction:
 //   (1) 8-bit block-128 GDN recurrent state (128 int8 + 2B FP16 scale per column = 15,974,400 B / 30L)
 //   (2) Pre-load Splat-KV hot-ring shrink (9216 -> 3072 solo / 1024 batch slots = -160 MiB/slot, bit-exact)
@@ -43,14 +43,14 @@ inline bool haro_gdn_state_q8() {
 
 inline bool haro_gdn_state_bf16() {
     static const bool on = [] {
-        if (haro_gdn_state_q8()) return false;   // Q8 supersedes BF16 when is active
+        if (haro_gdn_state_q8()) return false;   // Q8 supersedes BF16 when RI-351a is active
         const char* e = std::getenv("HARO_GDN_STATE_BF16");
         return e != nullptr && e[0] != '\0' && e[0] != '0';
     }();
     return on;
 }
 
-// 0 = FP32, 1 = BF16, 2 = Q8-128 (: int8[128*h_v*128] + uint16_t scale[h_v*128])
+// 0 = FP32, 1 = BF16, 2 = Q8-128 (RI-351a: int8[128*h_v*128] + uint16_t scale[h_v*128])
 inline int haro_gdn_state_fmt() {
     if (haro_gdn_state_q8()) return 2;
     if (haro_gdn_state_bf16()) return 1;

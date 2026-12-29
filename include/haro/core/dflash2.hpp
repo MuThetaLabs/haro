@@ -97,7 +97,7 @@ public:
     int vxdf_shortlist_n() const noexcept { return hot_dev_ ? hot_.cap : vxdf_shortlist_n_; }
     int64_t vxdf_shortlist_steps() const noexcept { return vxdf_shortlist_steps_; }
     int64_t vxdf_fallback_steps() const noexcept { return vxdf_fallback_steps_; }
-    /// DFlash2 T=2 confidence-gated parallel remasking (default-OFF).
+    /// Laptop r104 (RI-457): Vortex-D T=2 confidence-gated parallel remasking (default-OFF).
     void set_vortex_t2_config(bool enabled, float p_lock) noexcept {
         vortex_t2_enabled_ = enabled;
         vortex_t2_plock_ = p_lock;
@@ -108,7 +108,7 @@ public:
     uint64_t vortex_t2_early_skips() const noexcept { return vortex_t2_early_skips_; }
     uint64_t vortex_t2_locked_slots_total() const noexcept { return vortex_t2_locked_slots_total_; }
     uint64_t vortex_t2_remasked_slots_total() const noexcept { return vortex_t2_remasked_slots_total_; }
-    /// (Option B): Parallel Top-2 Branch Tree with budgeted <=8-node trim (default-OFF).
+    /// Laptop r105/r106 (RI-457 Option B): Parallel Top-2 Branch Tree with budgeted <=8-node trim (default-OFF).
     void set_vortex_tree2_config(bool enabled, int max_nodes, float p_fork) noexcept {
         vortex_tree2_enabled_ = enabled;
         vortex_tree2_max_nodes_ = std::max(4, std::min(16, max_nodes));
@@ -343,7 +343,7 @@ private:
     bool make_streams(std::string& err);
     uint64_t vram_ = 0;
     bool q4_ = false;   // the pack's matrices are Q4_0 (tools/dflash2_pack.py --q4_0)
-    bool vxdf_ = false; // native VXDF v5 (DFlash2 v0.5) container loaded (0 B shared full lm_head, 0 selector codebooks)
+    bool vxdf_ = false; // native VXDF v5 (Vortex-D v0.5) container loaded (0 B shared full lm_head, 0 selector codebooks)
     float vxdf_cal_temp_ = 1.05f;
     float vxdf_gamma_branch_ = 0.55f;
     float vxdf_ent_blend_ = 0.20f;
@@ -392,7 +392,7 @@ private:
     float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr;
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
-    // DFlash2 v0.6 Two-Stage Shortlist + Full-248K Shared Fallback + Exact Full-Logit LSE
+    // Vortex-D v0.6 Two-Stage Shortlist + Full-248K Shared Fallback + Exact Full-Logit LSE
     // Stable private row map per slot, including batched graph replays.
     haro::v095::Shortlist hot_;
     int32_t* hot_dev_ = nullptr;
@@ -421,7 +421,7 @@ private:
     cudaGraphExec_t vxdf_fb_exec_ = nullptr;
     int64_t vxdf_shortlist_steps_ = 0;
     int64_t vxdf_fallback_steps_ = 0;
-    // DFlash2 T=2 confidence-gated parallel remasking (strictly default-OFF)
+    // Laptop r104 (RI-457): Vortex-D T=2 confidence-gated parallel remasking (strictly default-OFF)
     bool vortex_t2_enabled_ = false;
     float vortex_t2_plock_ = 0.85f;
     uint64_t vortex_t2_pass2_runs_ = 0;
@@ -431,13 +431,13 @@ private:
     int32_t* h_t2_meta_ = nullptr;      ///< mapped 256 B: [0..3]={lock_mask,n_locked,n_remasked,valid_mask}, [16..31]=save_tok, [32..47]=save_prob
     int32_t* d_t2_meta_ = nullptr;
     cudaGraphExec_t vxdf_t2_exec_ = nullptr;
-    // (Option B): Parallel Top-2 Branch Tree (strictly default-OFF)
+    // Laptop r105/r106 (RI-457 Option B): Parallel Top-2 Branch Tree (strictly default-OFF)
     bool vortex_tree2_enabled_ = false;
     int vortex_tree2_max_nodes_ = 8;
     float vortex_tree2_pfork_ = 0.85f;
     int32_t* h_tree2_meta_ = nullptr;   ///< mapped 128 B: [0..4]={fork_mask,n_leaves,n_nodes,spine_len,budget_trims}, [8..15]=slot, [16..23]=tok2, [24..31]=prob2
     int32_t* d_tree2_meta_ = nullptr;
-    // (r3): DFlash2 FP8 e4m3 + 2:4 QMMA.SP weights (strictly default-OFF)
+    // Laptop r106/r108 (RI-449/RI-450 r3): Vortex-D FP8 e4m3 + 2:4 QMMA.SP weights (strictly default-OFF)
     bool df2_fp8_24_active_ = false;
     std::unordered_map<std::string, haro::kernels::r106::Fp8_24Weight> fp8_24_mats_;
     uint8_t* fp8_act_buf_ = nullptr;

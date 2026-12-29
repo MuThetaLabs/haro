@@ -30,7 +30,7 @@ struct MihLayerDispatch {
     uint32_t res_codes_off[3] = {};         // gate, up, down (active res_tier)
     uint32_t res_scales_off[3] = {};        // gate, up, down (active res_tier)
     const uint8_t* base_layer_dev = nullptr;
-    const uint8_t* base_layer_host = nullptr; // CPU pointer for host-resident Base TQT layers 
+    const uint8_t* base_layer_host = nullptr; // CPU pointer for host-resident Base TQT layers (RI-350/RI-352)
     const uint8_t* res_layer_dev = nullptr; // nullptr when res_tier == 0 (contiguous layer fallback)
     const uint8_t* const* res_expert_ptrs = nullptr;       // optional device [n_experts] per-expert VRAM/mapped-RAM pointers
     const uint8_t* const* res_expert_ptrs_host = nullptr;  // optional host [n_experts] mirror for host-launched prefill decode
@@ -40,7 +40,7 @@ struct MihLayerDispatch {
     const uint8_t* platonic_slab_dev = nullptr;
     uint64_t platonic_slab_bytes = 0;
     const int32_t* platonic_exp_id = nullptr;
-    // (HARO_SHADOW_RAM_FRAME=1): Contiguous VRAM shadow bank slab for cold host-resident layers
+    // RI-352 (HARO_SHADOW_RAM_FRAME=1): Contiguous VRAM shadow bank slab for cold host-resident layers
     const uint8_t* shadow_slab_dev = nullptr;
     uint64_t shadow_slab_bytes = 0;
     const int32_t* shadow_exp_id = nullptr;
@@ -92,6 +92,8 @@ int mih_expert_compact_cuda(const MihLayerDispatch& disp,
 /// Part B (D2): the grouped expert pass, v2 (same contract and the same output bits as
 /// `mih_expert_grouped_cuda`; see mih_tqt_fgemv2.cu for the schedule). The engine's verify path takes it when
 /// HARO_MIH_GROUPED_V2=1.
+enum class Choice800 : unsigned { Legacy, Direct, TrialMma };
+bool resources800(int maxRows);
 int mih_expert_grouped_v2_cuda(const MihLayerDispatch& disp,
                                const unsigned long long* grp_ptr,
                                const int32_t* grp_start,
@@ -103,7 +105,8 @@ int mih_expert_grouped_v2_cuda(const MihLayerDispatch& disp,
                                const float* x_f32,
                                void* scratch,
                                float* out_f32,
-                               void* stream);
+                               void* stream, Choice800 choice=Choice800::Legacy,
+                                const int32_t* ids=nullptr,uint32_t* fault=nullptr);
 
 /// v2b: creates the auxiliary stream + events of the overlapped residual Gate/Up (call outside stream capture,
 /// e.g. at verifier init). Returns 0 when ready.
@@ -209,15 +212,15 @@ int mih_decode_gu_interleaved_f16_cuda(const MihLayerDispatch& disp, int expert_
 int mih_decode_down_f16_cuda(const MihLayerDispatch& disp, int expert_idx,
                              uint16_t* out_d_f16, void* stream, uint64_t resolved = 0);
 
-// is a chunk-major base MIH1 prefill probe. Set before worker startup.
+// RI-690 is a chunk-major base MIH1 prefill probe. Set before worker startup.
 struct Ri690Options {
     // Active only after command-line parsing. No process environment mutation.
     int gu=0, min_m=48, down=0, profile=0;
     bool ri698_v3=false;
     int resident_only=1;
-    bool kv5_copy_m64=false; //, only the aligned integer M64 schedule
+    bool kv5_copy_m64=false; // RI738, only the aligned integer M64 schedule
     static constexpr int sub=1; // A8/128. EMPIRICAL_WALL: sm_86 DOWN 128x64 SUB=4 spilled 48-120 B.
-    // Count permanent expert placements only. No DMA or mapped host pages.
+    // RI727. Count permanent expert placements only. No DMA or mapped host pages.
     uint64_t permanent=0, total=0;
     bool eligible() const noexcept {
         return total!=0 && permanent<=total && permanent>=total-total/10;
@@ -292,7 +295,7 @@ int mih_repack_tqt_layer_to_5trit_cuda(int kv, int n_experts, int d_model, int d
                                        uint8_t* dst_layer_dev,
                                        void* stream);
 
-/// (HARO_SHADOW_RAM_FRAME=1): CUDA-graph-safe shadow-bank pointer remap for cold host-resident MIH1 layers.
+/// RI-352 (HARO_SHADOW_RAM_FRAME=1): CUDA-graph-safe shadow-bank pointer remap for cold host-resident MIH1 layers.
 int mih_shadow_remap_ptrs_cuda(const unsigned long long* p_ptr_in,
                                const int32_t* p_counts,
                                const uint8_t* base_layer_dev,
@@ -305,7 +308,7 @@ int mih_shadow_remap_ptrs_cuda(const unsigned long long* p_ptr_in,
                                unsigned long long* d_stats,
                                void* stream);
 
-/// CUDA-graph-safe coalesced uint4 cold-miss bulk staging kernel for MIH1 partial-VRAM tiers.
+/// RI-569b: CUDA-graph-safe coalesced uint4 cold-miss bulk staging kernel for MIH1 partial-VRAM tiers.
 int mih1_stage_cold_groups_cuda(const unsigned long long* p_ptr_in,
                                 const int32_t* p_counts,
                                 const uint8_t* vram_slab_base,
@@ -318,7 +321,7 @@ int mih1_stage_cold_groups_cuda(const unsigned long long* p_ptr_in,
                                 unsigned long long* p_ptr_out,
                                 void* stream);
 
-/// r88 DFlash2 verification (--vortex-moe-union 1, default OFF): Single-load multi-slice KV=5/6/8 grouped Gate+Up
+/// r88 4-Pillar Vortex-D (--vortex-moe-union 1, default OFF): Single-load multi-slice KV=5/6/8 grouped Gate+Up
 /// kernel (eliminates 2x-4x duplicate VRAM/PCIe weight reloads across cnt=5..16 tokens per unique expert)
 /// + real device router coalescing telemetry counters (0 host syncs on hot path).
 struct VortexMoeTally {
@@ -340,7 +343,7 @@ bool haro_l2_evict_first_on() noexcept;
 void haro_widem_dense_set(bool on) noexcept;
 bool haro_widem_dense_on() noexcept;
 
-// Compute-Near-Data Split-MoE shared POD mailbox (zero OS headers; NVCC + MSVC safe).
+// RI-586/RI-590 Compute-Near-Data Split-MoE shared POD mailbox (zero OS headers; NVCC + MSVC safe).
 inline constexpr uint32_t kCndMaxGroups = 32u;
 inline constexpr uint32_t kCndMaxEnts = 32u;
 inline constexpr uint32_t kCndMaxToks = 16u;

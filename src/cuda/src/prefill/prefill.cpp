@@ -14,6 +14,7 @@ static const char* capture_dir() {
 #endif
 // src/prefill/prefill.cpp - see include/haro/prefill/prefill.hpp.
 #include "haro/kernels/fused_gr.hpp"
+#include "haro/audio/hap1.hpp"
 #if defined(HARO_R7F_NATIVE_AUDIO)
 #include "../audio/haro_audio_mel.hpp"
 #endif
@@ -84,7 +85,6 @@ static const char* capture_dir() {
 #include "haro/core/native_head.hpp"
 #if defined(HARO_MIH5_CUDA)
 #include "haro/core/mih7_ordinary.hpp"
-#include "haro/core/fitq2_ordinary.hpp"
 #endif
 #include "haro/kernels/verify_kernels.hpp"
 #include "haro/kernels/qsa_decode_attn.hpp"
@@ -2451,7 +2451,7 @@ constexpr size_t GEMM_WS = 32u << 20;               // cuBLAS workspace
 // of the largest holds them all.  That is ~260 KB of the ~680 KB a prompt token cost - which is what lets a chunk
 // grow (every expert is streamed once per chunk, so a bigger chunk streams fewer bytes per token).  The sizes are
 // counted with the same `take` sequence `init` uses; a mismatch makes `init` fail with "do not fit", never overlap.
-// Alloc::take adds a 256 B guard even for aligned requests. Use a single
+// RI742. Alloc::take adds a 256 B guard even for aligned requests. Use a single
 // allocation for joined and split views. Its extra 64 floats preserve the
 // previous second guard, AB address and region size. Also used on relayout.
 static void views742(Alloc& a,size_t rows,bool& ok,float*& qkv,float*& z) {
@@ -3356,11 +3356,14 @@ bool Prefill::carve(size_t T, void* alloc) {
     Alloc& o = *static_cast<Alloc*>(alloc);
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = *m.ss;
+    if (ss.hc_bo778 && (m.src || m.pp || next_ || hand_in_ || helper_ ||
+        !ring_bytes_on() || hc_pad() || gr_unfused() || bf16x2(m.f16_io) ||
+        gemm_dequant_side() || mmq_plan().any || m.f16_io!=prompt_f16())) return false;
     bool ok = true;
     m.emb = o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
     m.xn = gr_unfused() ? o.take<float>(T * D, ok) : nullptr;   // F-1: not needed (gr_mix_r reads R)
     m.grs = o.take<float>(T * HC, ok);
-    const bool hcr = pf_hc_region();   // HARO_PF_HC_REGION: xn16 / lo / lo16 / gated (and their _lo) are taken in the region
+    const bool hcr = ss.hc_bo778 || pf_hc_region();   // HARO_PF_HC_REGION: xn16 / lo / lo16 / gated (and their _lo) are taken in the region
     if (!hcr) {
         m.xn16 = o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); m.lo = o.take<float>(T * LR, ok); m.lo16 = o.take<uint16_t>(T * LR, ok);
         m.gated = o.take<float>(T * D, ok);
@@ -3436,6 +3439,16 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.xn16 = h.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); m.lo = h.take<float>(T * LR, ok);
             m.lo16 = h.take<uint16_t>(T * LR, ok); m.gated = h.take<float>(T * D, ok);
             if (bf16x2_hc(m.f16_io)) { m.xn16_lo = h.take<uint16_t>(T * D, ok); m.lo16_lo = h.take<uint16_t>(T * LR, ok); }
+            if (ss.hc_bo778) {
+                // HW_INVARIANT: each inner view is carved without spill in one aligned arena.
+                if (!ok || (uintptr_t(base)&255) || m.emb!=m.bo || !m.emb ||
+                    a.spilled || b.spilled || c.spilled || h.spilled || a.used>region ||
+                    b.used>region || c.used>region || h.used>region ||
+                    h.used!=hc_set_bytes(T,m.f16_io) || (void*)m.xn16!=(void*)base) return false;
+                std::fprintf(stderr,"RI778_CARVE tile=%zu hc=%llu gdn=%llu qsa=%llu moe=%llu arena=%llu ring=%d bo_alias=1 spill=0\n",
+                    T,(unsigned long long)h.used,(unsigned long long)a.used,(unsigned long long)b.used,
+                    (unsigned long long)c.used,(unsigned long long)region,int(stage_slots(T)));
+            }
         }
         if (base == nullptr) ok = false;
     }
@@ -4324,6 +4337,8 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
                                     bool owned_pages, bool src, int64_t tail) {
     // the same allocation sequence as `init` (`carve`), counted - with the MoE layout `carve` picks for the same source
     const size_t T = (size_t) chunk;
+    if (ss.hc_bo778 && (src || !ring_bytes_on() || gr_unfused() || hc_pad() ||
+        bf16x2(prompt_f16()) || gemm_dequant_side() || mmq_plan().any)) return 0;
     bool ok = true;
     Alloc o;
     o.count_only = true;
@@ -4344,10 +4359,10 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     } else {   // HARO_RING_BYTES=0: 0.1.39's count
         f(T * N); f(T * D); f(T * D);
     }
-    const bool hcr = pf_hc_region();
+    const bool hcr = ss.hc_bo778 || pf_hc_region();
     if (!hcr) { o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); f(T * LR); o.take<uint16_t>(T * LR, ok); f(T * D); }
     f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
-    if (!emb_reuse_account()) f(T * N);   // bo: aliases emb in carve; still counted unless HARO_EMB_REUSE_ACCOUNT=1
+    if (!ss.hc_bo778 && !emb_reuse_account()) f(T * N);   // bo: aliases emb in carve; still counted unless HARO_EMB_REUSE_ACCOUNT=1
     const bool f16_io = prompt_f16();   // the current device's mode (the stage's), as Prefill::init will decide it
     if (!hcr && bf16x2_hc(f16_io)) { o.take<uint16_t>(T * D, ok); o.take<uint16_t>(T * LR, ok); }
     if (bf16x2(f16_io)) o.take<uint16_t>(T * N, ok);
@@ -4386,6 +4401,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     f((size_t) haro::kernels::NG_HC_DIM);
     haro::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
+    if (ss.hc_bo778 && (!ok || o.used>UINT64_MAX-(8u<<20))) return 0;
     return o.used + (8u << 20);   // alignment slack
 }
 
@@ -4573,8 +4589,6 @@ ColdTrace g_cold;
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy = 0, int64_t ldx = 0, Gemm::Trace728* trace728=nullptr) {
 #if defined(HARO_MIH5_CUDA)
-    if (w->fitq2_proj)
-        return w->fitq2_proj->prompt(X, 1, nullptr, ldx, Y, ldy, T, gm.stream(), err);
     if (w->ordinary7)
         return w->ordinary7->prompt(X, kernels::mih7::f16, nullptr, ldx, Y, ldy, T, gm.stream(), err);
 #endif
@@ -4588,9 +4602,6 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
                std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr, int64_t ldx = 0,
                void* stream = nullptr, bool x_f16 = false) {
 #if defined(HARO_MIH5_CUDA)
-    if (w->fitq2_proj)
-        return w->fitq2_proj->prompt(X, x_f16 ? 1 : 2, X_lo, ldx, Y, ldy, T,
-                                     stream ? stream : gm.stream(), err);
     if (w->ordinary7)
         return w->ordinary7->prompt(X, x_f16 ? kernels::mih7::f16 : kernels::mih7::bf16, X_lo, ldx, Y, ldy, T,
                                     stream ? stream : gm.stream(), err);
@@ -4671,7 +4682,7 @@ struct PfTimer {
     uint64_t generation=0;
     // Separate from the exclusive phase partition. These overlapping product
     // diagnostics must never be added to the compute-stream timeline.
-    // Per-product snapshots follow the same event records as .
+    // RI742. Per-product snapshots follow the same event records as RI728.
     struct Decision742 {
         unsigned mask=0;
         long long gap=0;
@@ -4889,7 +4900,7 @@ struct PfTimer {
     }
     haro::kernels::Ri716Meter counters;
     using Part716=haro::kernels::Ri716Meter;
-    // One sticky device word per private prefill, never per tile.
+    // RI723. One sticky device word per private prefill, never per tile.
     // Optional page counts use the same copies on both instrumented arms.
     struct Lease723 { haro::kernels::HaroSplatKvState* slot; uint64_t generation; };
     std::vector<Lease723> leases723;
@@ -5033,7 +5044,7 @@ struct PfTimer {
             w->ne0<=0 || w->ne0%32 || w->ne0>INT32_MAX || w->ne1<=0 || (w->ne1&1) || w->ne1>=248320 ||
             w->native_bytes!=uint64_t(w->ne0/32)*34u*uint64_t(w->ne1)) return false;
 #if defined(HARO_MIH5_CUDA)
-        if (w->fitq2_proj || w->ordinary7) return false;
+        if (w->ordinary7) return false;
 #endif
         return true;
     }
@@ -5052,7 +5063,7 @@ struct PfTimer {
     std::vector<int> ph;
     size_t used = 0;
     double ms[kPfCount] = {};
-    // Keep the original parent attribution alongside the finer cuts.
+    // Keep the original RI519 parent attribution alongside the finer cuts.
     std::vector<int> legacy_ph;
     double legacy_ms[kPfCount]={};
     static int parent(int phase) {
@@ -5120,8 +5131,16 @@ struct PfTimer {
     }
     // Adjacent boundaries on one compute stream form a partition. H charges
     // exposed stalls only. Side-stream work overlapped by another phase is
-    // never added again. sub-timers are diagnostic, not additive.
+    // never added again. RI690 sub-timers are diagnostic, not additive.
     bool emit708(int64_t n_tok) const {
+        if (detailed && haro::v095::pf10().stages()) {
+            double wait815=0,expand815=0,proj815=0;
+            for(const auto& r815:done728) if (!std::strcmp(r815.tag.family,"ssm_out.weight")) {
+                wait815+=r815.wait; expand815+=r815.expand; proj815+=r815.gemm;
+            }
+            std::fprintf(stderr,"RI815_PHASE hc_up_ms=%.9f out_ms=%.9f out_wait_ms=%.9f out_conversion_ms=%.9f out_product_ms=%.9f\n",
+                double(ms[kPfHcUp]),double(ms[kPfGdnOut]+q8_by_parent[parent(kPfGdnOut)]),wait815,expand815,proj815);
+        }
         if (!detailed) return true;
         if (failed || !used) return false;
         double d=0,q=0,g=0,e=0,h=0,x=0,total=0;
@@ -5217,7 +5236,7 @@ static bool separated728(const void* a,uint64_t na,const void* b,uint64_t nb) {
 static bool ordinary728(const core::WeightRef* w) {
     if (!w || w->q8_scale) return false;
 #if defined(HARO_MIH5_CUDA)
-    if (w->fitq2_proj || w->ordinary7) return false;
+    if (w->ordinary7) return false;
 #endif
     return true;
 }
@@ -5821,18 +5840,6 @@ static bool resident_mih6(Buffers& m,const core::MihRuntime& rt,int layer,int64_
                           haro::kernels::mih5::v42::Result& result,std::string& err) {
     namespace m6=haro::kernels::mih6;
     namespace fence=haro::kernels::mih5::v42;
-    if (rt.is_fitq2()) {
-        if (rows < 1 || !x || !ids || !weights || !shared || !out) {
-            err = "FITQ2 invalid prefill MoE stripe";
-            return false;
-        }
-        if (!rt.run_fitq2_moe(unsigned(layer), unsigned(rows), x, ids, weights, shared, gates, out, /*is_prefill=*/true, m.cs)) {
-            err = "FITQ2 prefill MoE launch failed";
-            return false;
-        }
-        result = fence::Result::ok;
-        return true;
-    }
     if(rt.is_mih7()){
         namespace m7=haro::kernels::mih7;
         if(rows<1 || uint64_t(rows)>UINT64_MAX/8192 || !x || !ids || !weights || !shared || !out ||
@@ -6040,7 +6047,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         err="RI716 prompt exceeds signed position ABI"; return false;
     }
     int64_t C = forced > 0 ? forced : planned_C > 0 ? planned_C : m.T;
-    // A borrower or resumed slot may have a different usable span.
+    // RI718. A borrower or resumed slot may have a different usable span.
     // Replan before the first mutation. Never seal early or replay advanced GDN.
     for (int j=0;j<ss.qsa_alloc;++j) {
         const auto& z=ss.qsa_states[ss.qsa_ord0+j].splat;
@@ -6096,12 +6103,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const bool ple_batch_env = ple_batch_enabled();
     const bool ple_batch = ple_on && ple_batch_env && haro::kernels::ple_native_postops_enabled() &&
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr ||
-                            (m.wt->find("blk.1.ple_key.weight") != nullptr && (m.wt->find("blk.1.ple_key.weight")->ordinary7 != nullptr || m.wt->find("blk.1.ple_key.weight")->fitq2_proj != nullptr)) ||
-                            (m.wt->find("blk.1.ple_value.weight") != nullptr && (m.wt->find("blk.1.ple_value.weight")->ordinary7 != nullptr || m.wt->find("blk.1.ple_value.weight")->fitq2_proj != nullptr))) &&
+                            (m.wt->find("blk.1.ple_key.weight") != nullptr && m.wt->find("blk.1.ple_key.weight")->ordinary7 != nullptr) ||
+                            (m.wt->find("blk.1.ple_value.weight") != nullptr && m.wt->find("blk.1.ple_value.weight")->ordinary7 != nullptr)) &&
                            m.region_bytes / ((uint64_t) (3 * haro::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
     // HW_INVARIANT: C is the allocated physical tile, including grid and
     // hot-ring bounds. Never straddle a larger logical chunk boundary.
+    haro::v095::Request815 work815(n);
     const auto tile692=[C,n,logical=logical692_](int64_t at) {
         const int64_t room=logical>C ? logical-at%logical : C;
         return std::min({room,C,n-at});
@@ -6177,7 +6185,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             std::fflush(stderr);
         }
         const int64_t T = tile692(c0), p0 = pos0 + c0;
-        // Check all destination layers before writing the first row.
+        // RI716. Check all destination layers before writing the first row.
         {
             for (int j=0;j<ss.qsa_alloc;++j) {
                 auto& z=ss.qsa_states[ss.qsa_ord0+j].splat;
@@ -6259,7 +6267,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         // C-4: the whole chunk's rows in one gather (the same per-element arithmetic as the per-token path, so the
         // same bits); a chunk with picture rows, or a token outside the table, takes the per-token path
+#ifdef HARO_R7F_NATIVE_AUDIO
+    if (hap791 && hand_in_) { err="HAP1 needs single-device prefill"; return false; }
+#endif
         bool batched = hand_in_ == nullptr && m.tok_dev != nullptr;
+#ifdef HARO_R7F_NATIVE_AUDIO
+    if (hap791) batched=false;
+#endif
         const core::NativeEmbed* nemb = core::native_embed();
         const core::WeightRef* wemb = nemb ? nullptr : m.wt->find("token_embd.weight");
         if (batched && nemb == nullptr &&
@@ -6336,6 +6350,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 ++t;
             }
         }
+#ifdef HARO_R7F_NATIVE_AUDIO
+    if (hap791 && !haro::audio::hap1::inject(hap791,p0,T,N,m.emb,m.cs)) {
+        err="HAP1 placement or finite check failed"; return false;
+    }
+#endif
         if (hand_in_ == nullptr) gr_broadcast(m.emb, m.R, T, m.cs);
         // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
         // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
@@ -6849,16 +6868,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(HARO_MIH5_CUDA)
                     const core::WeightRef* pwk = m.wt->find("blk.1.ple_key.weight");
                     const core::WeightRef* pwv = m.wt->find("blk.1.ple_value.weight");
-                    const bool pk7 = pwk && (pwk->ordinary7 || pwk->fitq2_proj);
-                    const bool pv7 = pwv && (pwv->ordinary7 || pwv->fitq2_proj);
+                    const bool pk7 = pwk && pwk->ordinary7;
+                    const bool pv7 = pwv && pwv->ordinary7;
 #else
                     const bool pk7 = false, pv7 = false;
 #endif
                     if (pk7) {
 #if defined(HARO_MIH5_CUDA)
-                        if (pwk->fitq2_proj) {
-                            if (!pwk->fitq2_proj->prompt(emb, 0, nullptr, 0, key, 0, nb, m.cs, err)) return false;
-                        } else if (!pwk->ordinary7->prompt(emb, kernels::mih7::f32, nullptr, 0, key, 0, nb, m.cs, err)) return false;
+                        if (!pwk->ordinary7->prompt(emb, kernels::mih7::f32, nullptr, 0, key, 0, nb, m.cs, err)) return false;
 #endif
                     } else if (pw.key_bf16 != nullptr) {
                         to_bf16(emb, e16, nb * N, m.cs, e16_lo);
@@ -6871,9 +6888,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     if (pv7) {
 #if defined(HARO_MIH5_CUDA)
-                        if (pwv->fitq2_proj) {
-                            if (!pwv->fitq2_proj->prompt(emb, 0, nullptr, 0, val, 0, nb, m.cs, err)) return false;
-                        } else if (!pwv->ordinary7->prompt(emb, kernels::mih7::f32, nullptr, 0, val, 0, nb, m.cs, err)) return false;
+                        if (!pwv->ordinary7->prompt(emb, kernels::mih7::f32, nullptr, 0, val, 0, nb, m.cs, err)) return false;
 #endif
                     } else {
                         if (pk7) to_bf16(emb, e16, nb * N, m.cs, e16_lo);
@@ -6954,6 +6969,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (pt.detailed) pt.expansions+=2;
                     if (!wd_q8.data || !wu_q8.data) { err = "prefill: the Q8_0 hyper-connection projections could not be dequantized"; return false; }
                     wd = &wd_q8; wu = &wu_q8;
+                }
+                // The owned HC overlay has one stream for all arena reads and writes.
+                // The copy stream only stages weights outside the arena. Peer/helper
+                // layouts are excluded. Reject stream substitution before writing xn16.
+                if (m.ss->hc_bo778 && (m.pp || next_ || hand_in_ || helper_ || cs!=m.cs)) {
+                    err="RI778 arena producer stream changed"; return false;
                 }
                 pt.mark(kPfHc, cs);
                 // the xn16 token stride of this chunk (the writers of both halves and of the fused write-backs use it)
@@ -7053,10 +7074,27 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 pt.bf_begin728(l,half,"hc_up",T,LR,D,LR,D,lease728.up?1:-1);
                 bool upmixed = false;
                 // on the FP16 prompt path (m.f16_io) lo16 holds FP16 bits (act16) and gr_upmix reads it on the FP16 matrix-core builtin (g_act_f16)
-                if (!(wu->hc_q8 && haro::v095::q8_on()) && wu->q8_scale == nullptr && hc_upmix() && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
+                        const bool hc815=haro::v095::pf10().hc() && !kva_run && !kva.capture &&
+                            !haro::kernels::cvec().covers(l) && m.lo16 && m.R && m.grs && wn && wn->data &&
+                            m.mixed && T>0 && (T-1)/128<65535 &&
+                            !((uintptr_t(m.lo16)|uintptr_t(wu->data))&15u);
+                if (!(wu->hc_q8 && haro::v095::q8_on()) && wu->q8_scale == nullptr && (hc_upmix() || hc815) && T >= std::max(pf_switch_min_t(), hc_upmix_min_t()) && !gr_unfused() && !m.lo16_lo && !m.mixed_bf_lo &&
                     wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
                     static int checks = [] { const char* e = std::getenv("HARO_HC_UPMIX_CHECK"); return e ? std::atoi(e) : 0; }();
-                    if (checks > 0) {   // the default pair first, kept for the comparison
+                    if (hc815) {
+                                auto& meter815=haro::v095::stats815();
+                                struct Site815 {
+                                    bool& site;
+                                    explicit Site815(bool& flag):site(flag){site=true;}
+                                    ~Site815(){site=false;}
+                                } site815(meter815.hc_site);
+                                upmixed=gr_upmix(m.lo16,(const uint16_t*)wu->data,m.R,m.grs,(const float*)wn->data,
+                                    m.mixed,m.mixed_bf,m.mixed_h,T,m.cs);
+                                if (!upmixed) {
+                                    meter815.note(haro::v095::Hc815,true,false,0,true);
+                                    err="RI815 HC image or resource veto"; return false;
+                                }
+                            } else if (checks > 0) {   // the default pair first, kept for the comparison
                         --checks;
                         if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err)) return false;
                         gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
@@ -7079,6 +7117,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                            m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
                     }
                 }
+                        if (haro::v095::pf10().hc())
+                            haro::v095::stats815().note(haro::v095::Hc815,hc815 && upmixed,hc815 && upmixed,T);
                 if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
                 if (upmixed && haro::v095::ri708().upmix742) {
                     ++pt.up_calls742;
@@ -7100,6 +7140,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                              m.mixed_bf_lo);
                 }
 
+                // gr_mix reads gated on m.cs before the first new arena writer on cs.
                 lease728.release(); // after upmix and the last read of the appended BF16 image
                 if (lease742.lock.owns_lock()) lease742.lock.unlock();
 #if defined(HARO_HAVE_DFLASH2)
@@ -7221,8 +7262,70 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     pt.mark(kPfGdnOut, cs);
                     if (!kva_state_only)   // KVA: the out projection feeds only the residual write and the MoE half
                         {
+                            bool panel815=false;
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+                            if (haro::v095::pf10().out()) {
+                                auto& a815=haro::v095::stats815();
+                                const bool legal815=!kva_run && !kva.capture && !haro::kernels::cvec().covers(l) &&
+                                    PfTimer::raw_q8(wo) && wo->ne0==ZV && wo->ne1==N &&
+                                    m.y_h && m.bo && !(uintptr_t(m.y_h)&15u) && !(uintptr_t(m.bo)&7u) &&
+                                    !(uintptr_t(wo->native_data)&1u) && (!ld_y || (ld_y>=ZV && !(ld_y&7)));
+                                if (legal815 && !a815.sampled) {
+                                    // Calibrate with the real product once. Its output is consumed
+                                    // normally. No duplicate projection or hidden W16 allocation.
+                                    struct Probe815 {
+                                        Gemm::Trace728 trace{};
+                                        ~Probe815() {
+                                            for (auto e:trace.event) if(e) cudaEventDestroy(static_cast<cudaEvent_t>(e));
+                                        }
+                                    } probe815;
+                                    auto* tm815=pt.tag728(kPfGdnOut,l,"ssm_out.weight",wo,T,ld_y);
+                                    if (!tm815) {
+                                        if (pt.detailed) {err="RI815 timer exhausted";return false;}
+                                        tm815=&probe815.trace;
+                                        for (auto& e:tm815->event) {
+                                            cudaEvent_t event815=nullptr;
+                                            if (cudaEventCreate(&event815)!=cudaSuccess) {err="RI815 event allocation";return false;}
+                                            e=event815;
+                                        }
+                                    }
+                                    if (pt.detailed) pt.matrix(l,"ssm_out.weight",wo,T,false,false);
+                                    if (!native_proj(m.gemm,wo,m.y_h,m.bo,T,v.name("ssm_out.weight"),err,0,ld_y,tm815)) return false;
+                                    ++a815.sampled;
+                                    if (tm815->failed) {err="RI815 timing fault";return false;}
+                                    if (tm815->slot>=0 && tm815->slot<=2) {
+                                        auto ev815=[&](int j){return static_cast<cudaEvent_t>(tm815->event[j]);};
+                                        float expand815=0,wait815=0,proj815=0;
+                                        if (cudaEventSynchronize(ev815(4))!=cudaSuccess ||
+                                            cudaEventElapsedTime(&expand815,ev815(0),ev815(1))!=cudaSuccess ||
+                                            (tm815->slot<2 && cudaEventElapsedTime(&wait815,ev815(2),ev815(3))!=cudaSuccess) ||
+                                            cudaEventElapsedTime(&proj815,ev815(3),ev815(4))!=cudaSuccess) {
+                                            err="RI815 baseline events";return false;
+                                        }
+                                        a815.expand=expand815; a815.wait=wait815; a815.projection=proj815;
+                                        a815.exposed=tm815->slot==2 ? expand815 : wait815;
+                                    }
+                                    panel815=true; // baseline already computed, no trial credit
+                                    a815.note(haro::v095::Out815,false,false,0);
+                                } else if (legal815 && a815.exposed>0) {
+                                    if (pt.detailed) {
+                                        pt.matrix(l,"ssm_out.weight",wo,T,false,false);
+                                        pt.mark(kPfInputQ8,cs,kPfGdnOut);
+                                    }
+                                    auto* timing815=pt.tag728(kPfGdnOut,l,"ssm_out.weight",wo,T,ld_y);
+                                    if (timing815) {timing815->slot=3;timing815->edge(3,m.cs);}
+                                    panel815=ri810_output815(m.y_h,wo->native_data,m.bo,T,ZV,N,ld_y?ld_y:ZV,m.cs);
+                                    if (timing815) timing815->edge(4,m.cs);
+                                    if (pt.detailed) pt.mark(kPfGdnOut,cs);
+                                    a815.note(haro::v095::Out815,true,panel815,T,!panel815);
+                                    if (!panel815) {err="RI815 GDN Q8 image or resource veto";return false;}
+                                } else a815.note(haro::v095::Out815,false,false,0);
+                            }
+#endif
+                            if (!panel815) {
                             const Projection708 single[]={{wo,m.bo,"ssm_out.weight",true}};
                             if (!dense708(pt,kPfGdnOut,m.gemm,v,l,m.y_h,T,ld_y,single,err)) return false;
+                            }
                         }
                     ++gdn_index;
                     if (kva_state_only) {
@@ -7369,7 +7472,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     }
                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
-                    // state-only has no Qf or query-index producer.
+                    // RI721: state-only has no Qf or query-index producer.
                     if (!kva_state_only) {
                         if (qsa_fuse_nr() && st.kv_tqt > 0 && kHeadDim == 256) {
                             rms_rope_tqt_rot128_rows(m.Qf, kNHead * 2 * kHeadDim, 2 * kHeadDim, m.q, kQW, (const float*) wqn->data, T, kNHead, kHeadDim, EPS, p0, haro::kernels::rope_scaling(), m.cs);
@@ -7822,8 +7925,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     };
                     // QQ-03: MIH1 overlay prefill path: 100% routed MoE experts from MihRuntime (TQT-c2 + optional Lloyd-Max residual)
 #if defined(HARO_MIH5_CUDA)
-                    if (mih_ && (mih_->indexed() || mih_->is_fitq2())) {
-                        if (K!=8 || N!=2048) {err="prefill: MIH6/FITQ2 geometry";return false;}
+                    if (mih_ && mih_->indexed()) {
+                        if (K!=8 || N!=2048) {err="prefill: MIH6 geometry";return false;}
                         pt.mark(kPfRouter,cs);
                         if (!shared_expert()) return false;
                         if (!resident_mih6(m,*mih_,int(l),T,m.mixed,m.ids,m.w,m.shared,m.sg,
@@ -10101,7 +10204,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                             cudaMemcpyHostToDevice, m.cs);
                         stats_.experts_cpu += n_cpu;
                     } else if (cpu_x_async) {
-                        cudaStreamWaitEvent(m.cs, m.cpu_x_done, 0);
+                        const auto wait778=cudaStreamWaitEvent(m.cs,m.cpu_x_done,0);
+                        if (m.ss->hc_bo778 && wait778!=cudaSuccess) {
+                            err="RI778 async copy join failed"; return false;
+                        }
                     }
                     // no reading from a layer the share could not change (nothing taken) or with one-time costs
                     if (cpu_set >= 0 && n_stream > 0 && (!cpu_arm || n_cpu > 0) && !cpu_cold) {
@@ -10152,6 +10258,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     }
                     } // end else (non-MIH1 GGUF MoE path)
+                }
+                // This, not the next norm call, is the earliest HC producer.
+                // QSA joins kv_ready above. All MIH1 consumers precede this on m.cs.
+                if (m.ss->hc_bo778 && (m.pp || cs!=m.cs)) {
+                    err="RI778 arena write-back stream changed"; return false;
                 }
                 pt.mark(kPfHcWrite, cs);   // the write-back (and the next half's norm) on its own line; it used to be charged to the phase before
                 // ---- the hyper-connection write of this half; F-2: fused with the next half's norm when nothing else
@@ -10963,7 +11074,7 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     std::string why;
     if (hand_in_ != nullptr || !impl_) { err = "prefill: multi-prompt read declined (chunk hand-off in use)"; return false; }
     if (!tap_layers_.empty()) { err = "prefill: multi-prompt read declined (the DFlash2 prompt taps are for one prompt)"; return false; }
-    // (#879): decline BCO co-read when any target slot uses a compacted Splat-KV hot ring
+    // RI-649 (#879): decline BCO co-read when any target slot uses a compacted Splat-KV hot ring
     // smaller than the prefill chunk (append wraps before compress_ready flushes live entries).
     {
         int64_t main_hot_cap = 0;
@@ -10981,7 +11092,7 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
                     sss->qsa_states[sss->qsa_ord0].splat.enabled) {
                     const int64_t cap = (int64_t) sss->qsa_states[sss->qsa_ord0].splat.cfg.hot_cap;
                     if (cap < min_t || (main_hot_cap > 0 && cap != main_hot_cap)) {
-                        err = "prefill: multi-prompt read declined (asym-pool Splat-KV hot_cap < chunk)";
+                        err = "prefill: multi-prompt read declined (asym-pool Splat-KV hot_cap < chunk; RI-649/#879)";
                         return false;
                     }
                 }
@@ -11047,8 +11158,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     const bool ple_batch_env = ple_batch_enabled();
     const bool ple_batch = ple_on && ple_batch_env && haro::kernels::ple_native_postops_enabled() &&
                            (m.ss->ple.w.key_bf16 != nullptr || m.ss->ple.w.key_native_data != nullptr ||
-                            (m.wt->find("blk.1.ple_key.weight") != nullptr && (m.wt->find("blk.1.ple_key.weight")->ordinary7 != nullptr || m.wt->find("blk.1.ple_key.weight")->fitq2_proj != nullptr)) ||
-                            (m.wt->find("blk.1.ple_value.weight") != nullptr && (m.wt->find("blk.1.ple_value.weight")->ordinary7 != nullptr || m.wt->find("blk.1.ple_value.weight")->fitq2_proj != nullptr))) &&
+                            (m.wt->find("blk.1.ple_key.weight") != nullptr && m.wt->find("blk.1.ple_key.weight")->ordinary7 != nullptr) ||
+                            (m.wt->find("blk.1.ple_value.weight") != nullptr && m.wt->find("blk.1.ple_value.weight")->ordinary7 != nullptr)) &&
                            m.region_bytes / ((uint64_t) (3 * haro::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     // ---- the plan.  A segment is cut into pieces of at most S tokens (the usual super-chunks), each piece into
     // sub-chunks of m.T tokens from the piece's start; pieces of several segments are packed into one super-chunk while
@@ -11227,8 +11338,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const auto th0 = Clock::now();
         const int64_t rows = Sn * K;
 #if defined(HARO_MIH5_CUDA)
-        if (mih_ && (mih_->indexed() || mih_->is_fitq2())) {
-            if (K!=8 || N!=2048) {err="prefill: MIH6/FITQ2 layered geometry";return false;}
+        if (mih_ && mih_->indexed()) {
+            if (K!=8 || N!=2048) {err="prefill: MIH6 layered geometry";return false;}
             if (!resident_mih6(m,*mih_,int(l),Sn,lb.mixed,lb.ids,lb.w,lb.acc,
                     reinterpret_cast<const float*>(lb.tab),lb.acc,projection_,err)) return false;
             lm_groups+=(Sn+511)/512;
@@ -11961,16 +12072,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #if defined(HARO_MIH5_CUDA)
                         const core::WeightRef* pwk = m.wt->find("blk.1.ple_key.weight");
                         const core::WeightRef* pwv = m.wt->find("blk.1.ple_value.weight");
-                        const bool pk7 = pwk && (pwk->ordinary7 || pwk->fitq2_proj);
-                        const bool pv7 = pwv && (pwv->ordinary7 || pwv->fitq2_proj);
+                        const bool pk7 = pwk && pwk->ordinary7;
+                        const bool pv7 = pwv && pwv->ordinary7;
 #else
                         const bool pk7 = false, pv7 = false;
 #endif
                         if (pk7) {
 #if defined(HARO_MIH5_CUDA)
-                            if (pwk->fitq2_proj) {
-                                if (!pwk->fitq2_proj->prompt(emb, 0, nullptr, 0, key, 0, nb, cs, err)) return false;
-                            } else if (!pwk->ordinary7->prompt(emb, kernels::mih7::f32, nullptr, 0, key, 0, nb, cs, err)) return false;
+                            if (!pwk->ordinary7->prompt(emb, kernels::mih7::f32, nullptr, 0, key, 0, nb, cs, err)) return false;
 #endif
                         } else if (pw.key_bf16 != nullptr) {
                             to_bf16(emb, e16, nb * N, cs, e16_lo);
@@ -11983,9 +12092,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         }
                         if (pv7) {
 #if defined(HARO_MIH5_CUDA)
-                            if (pwv->fitq2_proj) {
-                                if (!pwv->fitq2_proj->prompt(emb, 0, nullptr, 0, val, 0, nb, cs, err)) return false;
-                            } else if (!pwv->ordinary7->prompt(emb, kernels::mih7::f32, nullptr, 0, val, 0, nb, cs, err)) return false;
+                            if (!pwv->ordinary7->prompt(emb, kernels::mih7::f32, nullptr, 0, val, 0, nb, cs, err)) return false;
 #endif
                         } else {
                             if (pk7) to_bf16(emb, e16, nb * N, cs, e16_lo);
@@ -12383,7 +12490,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
                         if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, 1.0f);
 #if defined(HARO_MIH5_CUDA)
-                        if (mih_ && (mih_->indexed() || mih_->is_fitq2() || (mih_->is_mih5() && haro::kernels::mih5::v3::canonical()))) {
+                        if (mih_ && (mih_->indexed() || (mih_->is_mih5() && haro::kernels::mih5::v3::canonical()))) {
                             // The canonical path bypasses the group table. Park raw gate logits
                             // there until the last stripe has consumed them on this same stream.
                             if (K!=8 || N!=2048 || t0<0 || T<1 || uint64_t(t0)>lb.tab_n ||

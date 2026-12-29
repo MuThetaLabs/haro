@@ -1,5 +1,5 @@
 #pragma once
-// include/haro/core/cnd_split_moe.hpp - Compute-Near-Data Split-MoE CPU Co-Processor (p2p-v2).
+// include/haro/core/cnd_split_moe.hpp - RI-586/RI-590 Compute-Near-Data Split-MoE CPU Co-Processor (p2p-v2).
 //
 // Zero-copy, CUDA-Graph-safe, DDR5-bandwidth-bound Q4_0_32 x Q8_0 VPMADDUBSW host mirror evaluator
 // for cold host-resident MIH1 MoE expert groups (cnt <= cnd_max_ta) during partial-VRAM decode/verify.

@@ -1,12 +1,12 @@
 /*
- * haro_train_zero_pytorch.cu - Unified Zero-PyTorch C++/CUDA Training Library (haro-train).
+ * haro_train_zero_pytorch.cu - RI-460 Unified Zero-PyTorch C++/CUDA Training Library (haro-train).
  *
  * Unifies 3 live-proven Zero-PyTorch CUDA kernel families into ONE standalone .so:
- * 1. r3: MoE SwiGLU (sm_89+ FP8 e4m3 + 2:4 mma.sp::ordered_metadata.m16n8k64;
- * sm_80..86 BF16 + 2:4 mma.sp.m16n8k16) + RMSNorm + SiLU-Mul + k=8 Reduce.
- * 2. r2: Fused Chunked 248K lm_head + Online Softmax CE + Reverse-KL
- * (explicit row_stride + contiguous tail buffer; 0 full-vocab HBM logit tensor).
- * 3.: 1-Pass Polar-Ozaki RC-Muon + Vectorized float2 GPU Sparse Mimir AdamW (d=64).
+ *   1. RI-450 r3: MoE SwiGLU (sm_89+ FP8 e4m3 + 2:4 mma.sp::ordered_metadata.m16n8k64;
+ *                 sm_80..86 BF16 + 2:4 mma.sp.m16n8k16) + RMSNorm + SiLU-Mul + k=8 Reduce.
+ *   2. RI-452 r2: Fused Chunked 248K lm_head + Online Softmax CE + Reverse-KL
+ *                 (explicit row_stride + contiguous tail buffer; 0 full-vocab HBM logit tensor).
+ *   3. RI-453:    1-Pass Polar-Ozaki RC-Muon + Vectorized float2 GPU Sparse Mimir AdamW (d=64).
  */
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
@@ -50,7 +50,7 @@ static __device__ __forceinline__ void haro_cp_async_cg_16b_l2_128(void* smem_pt
 }
 
 /* ===========================================================================
- * 1. r3: MoE SwiGLU (FP8 e4m3 2:4 QMMA.SP / BF16 2:4 HMMA.SP)
+ * 1. RI-450 r3: MoE SwiGLU (FP8 e4m3 2:4 QMMA.SP / BF16 2:4 HMMA.SP)
  * =========================================================================== */
 __global__ __launch_bounds__(32)
 void haro_train_res_rmsnorm_fp8_kernel(
@@ -314,7 +314,7 @@ void haro_train_weighted_reduce_k8_bf16_kernel(
 }
 
 /* ===========================================================================
- * 2. r2: Fused Chunked 248K lm_head + Online CE + Reverse-KL
+ * 2. RI-452 r2: Fused Chunked 248K lm_head + Online CE + Reverse-KL
  * =========================================================================== */
 __global__ __launch_bounds__(128)
 void haro_train_online_ce_rkl_fwd_chunk_kernel(
@@ -447,7 +447,7 @@ void haro_train_ce_rkl_bwd_dz_inplace_kernel(
 }
 
 /* ===========================================================================
- * 3.: 1-Pass Polar-Ozaki RC-Muon + GPU Sparse Mimir AdamW (d=64)
+ * 3. RI-453: 1-Pass Polar-Ozaki RC-Muon + GPU Sparse Mimir AdamW (d=64)
  * =========================================================================== */
 __global__ void haro_train_rc_muon_mom_norm_kernel(
     float* __restrict__ Mom_all,

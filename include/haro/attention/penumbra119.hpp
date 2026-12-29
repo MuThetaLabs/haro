@@ -30,7 +30,7 @@ struct Identity {
     bool valid() const noexcept;
 };
 
-// Orthogonal Householder chain for paired hidden-state self-refinement.
+// RI-337: Orthogonal Householder chain for paired hidden-state self-refinement.
 struct ReflectorConfig {
     Identity id{};
     U width = default_width;
@@ -60,7 +60,7 @@ public:
     const ReflectorConfig& config() const noexcept { return cfg_; }
 };
 
-// Penumbra adaptive-K certified attention stopping predicate.
+// RI-338: Penumbra adaptive-K certified attention stopping predicate.
 int q12_convert_up(I natural_q12);
 int q12_convert_down(I natural_q12);
 Z q24_unread_upper_weight(U n_tokens, U gap_q12);

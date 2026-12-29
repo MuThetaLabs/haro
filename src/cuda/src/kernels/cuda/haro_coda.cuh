@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Coda 100%-Lossless Speculative Host-KV Verification (--host-kv-coda 0|1, default 0).
+// RI-358b Coda 100%-Lossless Speculative Host-KV Verification (--host-kv-coda 0|1, default 0).
 // Bounded 4-way set-associative VRAM prefix-reuse cache keyed by immutable globally-unique COW page ID (pid > 0),
 // with read-only lookup during gather + single-step exact commit after attend (100% CUDA-graph-safe & bit-exact).
 #pragma once
 
+#include "haro/core/ri812_policy.hpp"
 #include "haro/kernels/haro_splat_cow_policy.hpp"
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -11,10 +12,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <cstddef>
 
 namespace haro_coda {
 
-constexpr int kWays = 4;
+constexpr int kDefaultWays782 = 4;
 constexpr int kMaxPending = 4096;
 constexpr size_t kSlotPlaneBytes = 9216ull;  // max(Q4_0=9216, Q3_0=7168)
 
@@ -38,13 +40,87 @@ struct DeviceView {
     uint32_t set_mask = 0;
     int32_t n_sets = 0;
     int32_t n_slots = 0;
+    int ways=kDefaultWays782;
     bool cache_active = false;
     bool deferred = false;
 };
 
+// HW_INVARIANT: Q4 plane 64 * 144. A tile is bounded by the existing
+// 16 x 2 x 128 stage. Larger windows use successive complete strips.
+struct alignas(8) Key770 {
+    uint64_t store_uid, page_generation;
+    uint32_t kv_head, page_idx;
+};
+struct Pending770 { Key770 key; const uint8_t* k; const uint8_t* v; };
+static_assert(sizeof(void*)==8 && sizeof(Key770)==24 && alignof(Key770)==8 &&
+    offsetof(Key770,page_generation)==8 && offsetof(Key770,kv_head)==16 && offsetof(Key770,page_idx)==20);
+static_assert(sizeof(Pending770)==40 && offsetof(Pending770,k)==24 && offsetof(Pending770,v)==32);
+struct PinnedView770 {
+    uint8_t* k=nullptr;
+    uint8_t* v=nullptr;
+    Key770* tags=nullptr;
+    Pending770* queue=nullptr;
+    unsigned long long* stats=nullptr; // U H dup stale evicted rejected transfer committed
+    uint32_t *mark=nullptr,*rr=nullptr,*meta=nullptr;
+    int32_t* plan=nullptr;
+    uint32_t mask=0;
+    uint32_t ways=kDefaultWays782;
+    uint64_t *desc=nullptr,*stamp=nullptr;
+    uint32_t pages=0;
+};
+__device__ __forceinline__ bool equal770(Key770 a,Key770 b) {
+    return a.store_uid==b.store_uid && a.page_generation==b.page_generation &&
+        a.kv_head==b.kv_head && a.page_idx==b.page_idx;
+}
+__device__ __forceinline__ unsigned set770(Key770 k,unsigned mask) {
+    uint64_t x=k.store_uid*0x9e3779b97f4a7c15ull;
+    x^=k.page_generation*0xd6e8feb86659fd93ull;
+    x^=(uint64_t(k.kv_head)<<32)|k.page_idx;
+    x=(x^(x>>30))*0xbf58476d1ce4e5b9ull;
+    x=(x^(x>>27))*0x94d049bb133111ebull;
+    return unsigned(x^(x>>31)) & mask;
+}
+__device__ __forceinline__ Key770 key770(const PinnedView770& v,unsigned h,unsigned pg) {
+    if (!v.desc || !v.stamp || h>=2 || pg>=v.pages) return {};
+    return {v.desc[0],v.stamp[pg],h,pg};
+}
+__device__ __forceinline__ int probe770(const PinnedView770& v,Key770 key,bool* stale=nullptr) {
+    if (!key.store_uid || !key.page_generation || key.kv_head>=2 || key.page_idx>=v.pages) return -1;
+    const int base=int(v.ways)*int(set770(key,v.mask));
+    for (unsigned i=0;i<v.ways;++i) {
+        const Key770 x=v.tags[base+i];
+        if (equal770(x,key)) return base+i;
+        if (stale && x.store_uid==key.store_uid && x.page_idx==key.page_idx &&
+            x.kv_head==key.kv_head) *stale=true;
+    }
+    return -1;
+}
+// Converged warp 0 only. HW_INVARIANT: 32 lanes; key alignment is 8, not 16.
+// Read the three fields in memory order. Each warp touches 24 64-bit words.
+__device__ __forceinline__ int ballotPin782(const PinnedView770& v,Key770 k,bool& stale) {
+    const unsigned lane=threadIdx.x&31u;
+    if (!k.store_uid || !k.page_generation || k.kv_head>=2 || k.page_idx>=v.pages) return -1;
+    const unsigned base=8u*set770(k,v.mask);
+    unsigned long long word=0;
+    if (lane<24) {
+        const auto& src=v.tags[base+lane/3];
+        if (lane%3==0) word=src.store_uid;
+        else if (lane%3==1) word=src.page_generation;
+        else word=(uint64_t(src.page_idx)<<32)|src.kv_head;
+    }
+    const int i=3*int(lane&7u);
+    const auto uid=__shfl_sync(0xffffffffu,word,i);
+    const auto gen=__shfl_sync(0xffffffffu,word,i+1);
+    const auto hp=__shfl_sync(0xffffffffu,word,i+2);
+    const bool same=lane<8 && uid==k.store_uid && hp==((uint64_t(k.page_idx)<<32)|k.kv_head);
+    const unsigned hit=__ballot_sync(0xffffffffu,same && gen==k.page_generation);
+    stale=__ballot_sync(0xffffffffu,same && gen!=k.page_generation)!=0;
+    return hit ? int(base)+__ffs(int(hit))-1 : -1;
+}
 struct State {
     std::mutex mu;
     bool enabled = false;
+    bool force_off770=false;
     bool stats_only = false;
     bool initialized = false;
     bool l2_evict_first = false;
@@ -68,7 +144,7 @@ inline bool is_cow_d_pid_ready() {
     return state().cow_d_pid_ready;
 }
 
-// (VM r109): Ampere sm_86 L2::evict_first streaming cache hint (LDG.E.EF.128)
+// RI-380B (VM r109): Ampere sm_86 L2::evict_first streaming cache hint (LDG.E.EF.128)
 // Protects RTX 3090's 6 MiB L2 cache from cold PCIe/streaming Host-KV reads (1.40x L2 preservation).
 __device__ __forceinline__ uint64_t make_evict_first_policy() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -120,11 +196,10 @@ __device__ __forceinline__ uint32_t hash_pid(int32_t pid) {
     return x;
 }
 
-__device__ __forceinline__ int probe_slot_fast(const int32_t* __restrict__ tags, uint32_t set_mask, int32_t pid) {
+__device__ __forceinline__ int probe_slot_fast(const int32_t* __restrict__ tags, uint32_t set_mask, int ways, int32_t pid) {
     if (tags == nullptr || pid <= 0) return -1;
-    const uint32_t base = (hash_pid(pid) & set_mask) * (uint32_t) kWays;
-    #pragma unroll
-    for (int w = 0; w < kWays; ++w) {
+    const uint32_t base = (hash_pid(pid) & set_mask) * (uint32_t) ways;
+        for (int w = 0; w < ways; ++w) {
         if (tags[base + (uint32_t) w] == pid) return (int) (base + (uint32_t) w);
     }
     return -1;
@@ -132,7 +207,22 @@ __device__ __forceinline__ int probe_slot_fast(const int32_t* __restrict__ tags,
 
 __device__ __forceinline__ int probe_slot(const DeviceView& v, int32_t pid) {
     if (!v.cache_active || pid <= 0) return -1;
-    return probe_slot_fast(v.tags, v.set_mask, pid);
+    return probe_slot_fast(v.tags, v.set_mask, v.ways, pid);
+}
+
+// All lanes of the CTA agree on pid. Divergent score and cascade lookups
+// continue to use probe_slot_fast with the same by-value placement.
+__device__ __forceinline__ int collective782(const DeviceView& v,int32_t pid,int* broadcast) {
+    if (!v.cache_active || pid<=0 || !v.tags) return -1;
+    if (v.ways!=8) return probe_slot(v,pid);
+    if (threadIdx.x<32) {
+        const int base=8*int(hash_pid(pid)&v.set_mask);
+        const int lane=int(threadIdx.x);
+        const unsigned m=__ballot_sync(0xffffffffu,lane<8 && v.tags[base+lane]==pid);
+        if (!lane) *broadcast=m ? base+__ffs(int(m))-1 : -1;
+    }
+    __syncthreads();
+    return *broadcast;
 }
 
 __device__ __forceinline__ void enqueue_pending(const DeviceView& v, int32_t pid,
@@ -148,9 +238,10 @@ __global__ void coda_reset_pending_kernel(int32_t* d_pending_n) {
     if (threadIdx.x == 0 && blockIdx.x == 0) *d_pending_n = 0;
 }
 
-__global__ void coda_plan_commit_kernel(DeviceView v) {
+__global__ void coda_plan_commit_kernel(DeviceView v, bool split785) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
     int n = *v.d_pending_n;
+    if (split785 && (n<0 || n>kMaxPending)) { asm volatile("trap;"); return; }
     if (n <= 0) {
         v.d_meta[1] = 0u;
         return;
@@ -158,9 +249,8 @@ __global__ void coda_plan_commit_kernel(DeviceView v) {
     if (n > kMaxPending) n = kMaxPending;
     // VM r109 determinism: sort pending entries by immutable global pid (Shell sort, 0 extra memory, 0 spills)
     // so Coda cache state & eviction order are 100% run-to-run bit-exact regardless of CTA completion order!
-    constexpr int kGaps[8] = {701, 301, 132, 57, 23, 10, 4, 1};
     for (int gi = 0; gi < 8; ++gi) {
-        const int gap = kGaps[gi];
+        const int gap=gi==0?701:gi==1?301:gi==2?132:gi==3?57:gi==4?23:gi==5?10:gi==6?4:1;
         if (gap >= n) continue;
         for (int i = gap; i < n; ++i) {
             const PendingEntry key = v.pending[i];
@@ -172,20 +262,25 @@ __global__ void coda_plan_commit_kernel(DeviceView v) {
             v.pending[j] = key;
         }
     }
-    const uint32_t bseq = v.d_meta[0] + 1u;
+    const int ways=v.ways;
+    uint32_t bseq=v.d_meta[0]+1u;
+    if (!bseq) {
+        for (int j=0;j<v.n_slots;++j) v.batch_mark[j]=0;
+        bseq=1;
+    }
     v.d_meta[0] = bseq;
     unsigned long long commits = 0ull;
     for (int i = 0; i < n; ++i) {
         const int32_t pid = v.pending[i].pid;
-        if (pid <= 0) {
+        if (pid <= 0 || (ways==8 && i && pid==v.pending[i-1].pid)) {
             v.plan_slot[i] = -1;
             continue;
         }
         const uint32_t set = hash_pid(pid) & v.set_mask;
-        const uint32_t base = set * (uint32_t) kWays;
+        const uint32_t base = set * (uint32_t) ways;
         bool exists = false;
         int empty_w = -1;
-        for (int w = 0; w < kWays; ++w) {
+        for (int w = 0; w < ways; ++w) {
             const int32_t t = v.tags[base + (uint32_t) w];
             if (t == pid) {
                 exists = true;
@@ -202,11 +297,11 @@ __global__ void coda_plan_commit_kernel(DeviceView v) {
         int chosen_w = empty_w;
         if (chosen_w < 0) {
             const uint32_t cur = v.rr[set];
-            for (int k = 0; k < kWays; ++k) {
-                const int w = (int) ((cur + (uint32_t) k) & (uint32_t) (kWays - 1));
+            for (int k = 0; k < ways; ++k) {
+                const int w = (int) ((cur + (uint32_t) k) & (uint32_t) (ways - 1));
                 if (v.batch_mark[base + (uint32_t) w] != bseq) {
                     chosen_w = w;
-                    v.rr[set] = (uint32_t) (w + 1);
+                    v.rr[set] = (uint32_t) ((w + 1) & (ways-1));
                     break;
                 }
             }
@@ -217,6 +312,7 @@ __global__ void coda_plan_commit_kernel(DeviceView v) {
         }
         const int slot = (int) (base + (uint32_t) chosen_w);
         v.batch_mark[slot] = bseq;
+        if (ways==8 && !split785) v.tags[slot]=0; // all readers drained, publish only after the K + V copy
         v.plan_slot[i] = slot;
         ++commits;
     }
@@ -224,6 +320,15 @@ __global__ void coda_plan_commit_kernel(DeviceView v) {
     if (v.stats != nullptr && commits > 0ull) atomicAdd(v.stats + 3, commits);
 }
 
+// Plan destinations are unique. Never revoke a still-readable tag during the overlap.
+__global__ void overlay785(DeviceView v,int32_t* dst,bool revoke) {
+    const int i=int(blockIdx.x*blockDim.x+threadIdx.x);
+    if (i>=int(v.d_meta[1])) return;
+    const int j=v.plan_slot[i];
+    if (j<0) return;
+    if (j>=v.n_slots || v.pending[i].pid<=0) { asm volatile("trap;"); return; }
+    dst[j]=revoke?0:v.pending[i].pid;
+}
 __global__ void __launch_bounds__(256) coda_copy_commit_kernel(DeviceView v, size_t page_b) {
     const int n = (int) v.d_meta[1];
     if (n <= 0) return;
@@ -257,6 +362,7 @@ inline void set_enabled(bool on) {
 
 inline bool is_enabled() {
     State& s = state();
+    if (s.force_off770) return false;
     if (s.enabled) return true;
     static const bool env_on = [] {
         const char* e = std::getenv("HARO_HOST_KV_CODA");
@@ -270,6 +376,7 @@ inline bool is_cache_active() noexcept {
 }
 
 inline bool is_stats_active() {
+    if (state().force_off770) return false;
     if (is_enabled()) return true;
     static const bool st_on = [] {
         const char* e = std::getenv("HARO_HOST_KV_CODA_STATS");
@@ -320,27 +427,95 @@ inline void ensure_init(cudaStream_t cs) {
         s.initialized = true;
         return;
     }
+    const int ways=haro::kernels::plan770().ways782();
+    const int exact812=haro::w9::policy().slots;
+    if (exact812) {
+        static_assert(sizeof(void*)==8 && sizeof(PendingEntry)==24 && kMaxPending==4096 &&
+                      kSlotPlaneBytes==9216,"HW_INVARIANT: PID pool ABI");
+        auto& budget=haro::w9::quote;
+        const int n_slots=exact812,n_sets=n_slots/8;
+        const size_t plane_bytes=size_t(n_slots)*kSlotPlaneBytes;
+        cudaStreamCaptureStatus capture=cudaStreamCaptureStatusNone;
+        if (ways!=8 || !s.view.stats || !haro::w9::shape(n_slots) || budget.done ||
+            (cs && cudaStreamIsCapturing(cs,&capture)!=cudaSuccess) || capture!=cudaStreamCaptureStatusNone ||
+            free_b<=haro::w9::plus(budget.reserve(),haro::w9::cost(n_slots))) return;
+        auto tmp812=s.view;
+    bool ok = cudaMalloc(&tmp812.data_k, plane_bytes) == cudaSuccess &&
+              cudaMalloc(&tmp812.data_v, plane_bytes) == cudaSuccess &&
+              cudaMalloc(&tmp812.tags, (size_t) n_slots * sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&tmp812.rr, (size_t) n_sets * sizeof(uint32_t)) == cudaSuccess &&
+              cudaMalloc(&tmp812.batch_mark, (size_t) n_slots * sizeof(uint32_t)) == cudaSuccess &&
+              cudaMalloc(&tmp812.d_meta, 2 * sizeof(uint32_t)) == cudaSuccess &&
+              cudaMalloc(&tmp812.d_pending_n, sizeof(int32_t)) == cudaSuccess &&
+              cudaMalloc(&tmp812.pending, (size_t) kMaxPending * sizeof(PendingEntry)) == cudaSuccess &&
+              cudaMalloc(&tmp812.plan_slot, (size_t) kMaxPending * sizeof(int32_t)) == cudaSuccess;
+        size_t after=0,total_after=0;
+        ok=ok && (uintptr_t(tmp812.tags)&31u)==0 &&
+            cudaMemset(tmp812.tags, 0, (size_t) n_slots * sizeof(int32_t))==cudaSuccess &&
+            cudaMemset(tmp812.rr, 0, (size_t) n_sets * sizeof(uint32_t))==cudaSuccess &&
+            cudaMemset(tmp812.batch_mark, 0, (size_t) n_slots * sizeof(uint32_t))==cudaSuccess &&
+            cudaMemset(tmp812.d_meta, 0, 2 * sizeof(uint32_t))==cudaSuccess &&
+            cudaMemset(tmp812.d_pending_n, 0, sizeof(int32_t))==cudaSuccess &&
+            cudaDeviceSynchronize()==cudaSuccess &&
+            cudaMemGetInfo(&after,&total_after)==cudaSuccess && after>budget.reserve();
+        if (!ok) {
+        if (tmp812.data_k) cudaFree(tmp812.data_k);
+        if (tmp812.data_v) cudaFree(tmp812.data_v);
+        if (tmp812.tags) cudaFree(tmp812.tags);
+        if (tmp812.rr) cudaFree(tmp812.rr);
+        if (tmp812.batch_mark) cudaFree(tmp812.batch_mark);
+        if (tmp812.d_meta) cudaFree(tmp812.d_meta);
+        if (tmp812.d_pending_n) cudaFree(tmp812.d_pending_n);
+        if (tmp812.pending) cudaFree(tmp812.pending);
+        if (tmp812.plan_slot) cudaFree(tmp812.plan_slot);
+            return;
+        }
+        tmp812.n_sets = n_sets;
+        tmp812.n_slots = n_slots;
+        tmp812.set_mask = (uint32_t) (n_sets - 1);
+        tmp812.ways=ways;
+        tmp812.cache_active = true;
+        s.view=tmp812;
+        s.initialized=true;
+        budget.done=true;
+        budget.paid=haro::w9::cost(n_slots);
+        std::fprintf(stderr,"RI812_POOL slots=%d bytes=%llu remaining=%zu\n",n_slots,
+            (unsigned long long)budget.paid,after);
+        return;
+    }
     int req_slots = 8192;
     if (const char* es = std::getenv("HARO_HOST_KV_CODA_SLOTS"); es && es[0]) {
-        const int v = std::atoi(es);
-        if (v >= 512 && v <= 32768) req_slots = v;
+        if (ways==8) {
+            int x=0;
+            for (;*es;++es) {
+                const int digit=*es-'0';
+                if (digit<0 || digit>9 || x>(INT32_MAX-digit)/10) return;
+                x=10*x+digit;
+            }
+            if (x<512) return;
+            req_slots=x;
+        } else {
+            const int v=std::atoi(es);
+            if (v>=512 && v<=32768) req_slots=v;
+        }
     }
-    // Pick largest power-of-2 n_sets fitting cleanly within free VRAM with >= 256 MiB headroom
-    int n_sets = req_slots / kWays;
-    int p2 = 128;
-    while (p2 * 2 <= n_sets) p2 *= 2;
-    n_sets = p2;
-    while (n_sets >= 128) {
-        const size_t need = (size_t) n_sets * (size_t) kWays * (2ull * kSlotPlaneBytes + 8ull) + 64ull * 1024ull * 1024ull;
-        if (free_b > need + 256ull * 1024ull * 1024ull) break;
-        n_sets /= 2;
+    // Preserve W2's physical 512-slot fallback floor for either associativity.
+    const int floor_sets=512/ways;
+    int n_sets=floor_sets;
+    while (n_sets<=req_slots/ways/2) n_sets*=2;
+    while (n_sets>=floor_sets) {
+        const size_t metadata=ways==8 ? size_t(n_sets)*4+12+size_t(kMaxPending)*(sizeof(PendingEntry)+4) : 0;
+        // Existing stats were already allocated before the free-memory sample.
+        const size_t need=size_t(n_sets)*ways*(2ull*kSlotPlaneBytes+8ull)+metadata+64ull*1024ull*1024ull;
+        if (free_b>need+256ull*1024ull*1024ull) break;
+        n_sets/=2;
     }
-    if (n_sets < 128) {
+    if (n_sets<floor_sets) {
         std::fprintf(stderr, "[haro_host_kv_coda] disabled: insufficient free VRAM (%.1f MiB)\n", (double) free_b / 1048576.0);
         s.initialized = true;
         return;
     }
-    const int n_slots = n_sets * kWays;
+    const int n_slots = n_sets * ways;
     const size_t plane_bytes = (size_t) n_slots * kSlotPlaneBytes;
     bool ok = cudaMalloc(&s.view.data_k, plane_bytes) == cudaSuccess &&
               cudaMalloc(&s.view.data_v, plane_bytes) == cudaSuccess &&
@@ -361,10 +536,11 @@ inline void ensure_init(cudaStream_t cs) {
         s.view.n_sets = n_sets;
         s.view.n_slots = n_slots;
         s.view.set_mask = (uint32_t) (n_sets - 1);
+        s.view.ways=ways;
         s.view.cache_active = true;
         s.initialized = true;
         std::fprintf(stderr, "[haro_host_kv_coda] initialized: enabled=true slots=%d sets=%d ways=%d vram_mib=%.2f free_before_mib=%.1f\n",
-                     n_slots, n_sets, kWays, (double) (2ull * plane_bytes) / 1048576.0, (double) free_b / 1048576.0);
+                     n_slots, n_sets, ways, (double) (2ull * plane_bytes) / 1048576.0, (double) free_b / 1048576.0);
         std::fflush(stderr);
     } else {
         (void) cudaGetLastError();
@@ -468,7 +644,7 @@ inline void reset_pending(cudaStream_t cs) {
 inline void commit_step(size_t page_b, cudaStream_t cs) {
     const DeviceView v = get_view();
     if (!v.cache_active) return;
-    coda_plan_commit_kernel<<<1u, 1u, 0, cs>>>(v);
+    coda_plan_commit_kernel<<<1u, 1u, 0, cs>>>(v,false);
     coda_copy_commit_kernel<<<128u, 256u, 0, cs>>>(v, page_b);
 }
 

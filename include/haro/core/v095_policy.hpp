@@ -12,8 +12,85 @@
 #include <cstring>
 #include <vector>
 namespace haro::v095 {
-// immutable after CLI parsing. -1 inherits the original v095 policy.
+// RI708: immutable after CLI parsing. -1 inherits the original v095 policy.
 inline bool enabled(const char* key);
+// W10 has no automatic promotions. Zero is the incumbent for every option.
+struct Pf10 {
+    enum Bit : unsigned { HC10=1, Out10=2, Oct10=4, Gu10=8, Own10=16 };
+    unsigned bits=0,seen=0;
+    int sm=0,dev=-1;
+    int64_t ceiling=0;
+    uint64_t generation=0;
+    bool hc() const {return (bits&HC10)!=0;}
+    bool out() const {return (bits&Out10)!=0;}
+    bool oct() const {return (bits&Oct10)!=0;}
+    bool gu() const {return (bits&Gu10)!=0;}
+    bool owns() const {return (bits&Own10)!=0;}
+    bool stages() const {return (bits&15u)!=0;}
+    int parse(const char* arg,const char* value) {
+        const char* const keys[]={"--pf10-hc","--pf10-out","--pf10-8q","--pf10-gu","--coda-owns-pending"};
+        for (unsigned k=0;k<sizeof(keys)/sizeof(keys[0]);++k) if (std::strcmp(arg,keys[k])==0) {
+            if (generation || (seen&(1u<<k)) || !value ||
+                (value[0]!='0' && value[0]!='1') || value[1]) return -1;
+            seen|=1u<<k;
+            if (*value=='1') bits|=1u<<k;
+            return 1;
+        }
+        return 0;
+    }
+};
+// The only mutable owner is the startup thread. Graphs and workers read a
+// process-lifetime snapshot. A different plan requires a new process.
+inline Pf10& pending815() { static Pf10 opt; return opt; }
+inline const Pf10& pf10() {return pending815();}
+inline int reject815(const char* why) {
+    std::fprintf(stderr,"RI815_TOTAL requested=%u veto=1 reason=%s\n",pf10().bits,why);
+    return 2;
+}
+enum Stage815 : int { Hc815, Out815, Oct815, Gu815, Count815 };
+struct Work815 {
+    unsigned long long selected=0,eligible=0,executed=0,fallback=0,veto=0,units=0;
+};
+struct Stats815 {
+    Work815 work[Count815]{};
+    bool in_request=false, hc_site=false;
+    double exposed=0,expand=0,wait=0,projection=0;
+    unsigned long long sampled=0;
+    void note(Stage815 s,bool eligible,bool launched,uint64_t units,bool veto=false) {
+        if (!in_request) return;
+        auto& w=work[s]; ++w.selected; w.eligible+=eligible; w.executed+=launched;
+        w.fallback+=!launched; w.veto+=veto;
+        if (launched) w.units+=units;
+    }
+    void emit(int64_t n) const {
+        const char* const name[Count815]={"hc","ssm_out","8q","gu128"};
+        for (int i=0;i<Count815;++i) if (pf10().bits&(1u<<i)) {
+            const auto& w=work[i];
+            std::fprintf(stderr,"RI815_TOTAL stage=%s tokens=%lld selected=%llu eligible=%llu executed=%llu fallback=%llu veto=%llu units=%llu status=%s\n",
+                name[i],(long long)n,w.selected,w.eligible,w.executed,w.fallback,w.veto,w.units,
+                w.executed?"DISPATCHED":"NOT_EXERCISED");
+        }
+        if (pf10().out()) std::fprintf(stderr,
+            "RI815_Q8 baseline=%llu expansion_ms=%.9f exposed_wait_ms=%.9f baseline_projection_ms=%.9f\n",
+            sampled,expand,wait,projection);
+    }
+};
+inline Stats815& stats815() {static thread_local Stats815 t;return t;}
+struct Request815 {
+    Stats815* p=nullptr;
+    int64_t n=0;
+    explicit Request815(int64_t tokens):n(tokens) {
+        if (pf10().stages() && !stats815().in_request) {
+            p=&stats815(); *p=Stats815{}; p->in_request=true;
+        }
+    }
+    ~Request815() {if(p) {p->in_request=false; p->emit(n);}}
+};
+} // namespace haro::v095
+namespace haro::prefill {
+bool ri810_output815(const uint16_t*,const void*,float*,int64_t,int64_t,int64_t,int64_t,void*);
+}
+namespace haro::v095 {
 struct Ri708Policy {
     int phase=0, shared=0, q8=-1, approx=-1, wy=-1;
     bool routed_trace=false;

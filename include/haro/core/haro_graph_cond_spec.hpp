@@ -1,5 +1,5 @@
 #pragma once
-// haro_graph_cond_spec.hpp - CUDA 12.4+ / 13.0 cudaGraphConditional Speculative Loop Wrapper.
+// haro_graph_cond_spec.hpp - RI-424 CUDA 12.4+ / 13.0 cudaGraphConditional Speculative Loop Wrapper.
 //
 // Live Colab L4 (sm_89, nvcc V13.0.88, cudart 13000) proven basis:
 //   - colab-s1-hidden-treasures-l4-r5 Probe A (0 LDL/STL spills, leak=0 B):

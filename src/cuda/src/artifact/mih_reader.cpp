@@ -457,13 +457,13 @@ bool MihReader::open(const std::string& path, std::string& err, bool verify_all_
                 e.base_offset != expected_cur_off ||
                 next_end > file_size_ ||
                 (l > 0u && e.base_offset < layers_[l - 1u].base_offset + layers_[l - 1u].base_bytes)) {
-                err = "MIH1: per-layer mixed-K layer " + std::to_string(l) + " base_offset/base_bytes invalid or overlapping";
+                err = "MIH1 (RI-653): per-layer mixed-K layer " + std::to_string(l) + " base_offset/base_bytes invalid or overlapping";
                 close();
                 return false;
             }
             const uint64_t aligned_next = mih_align64(next_end);
             if (aligned_next < next_end || aligned_next > file_size_) {
-                err = "MIH1: per-layer mixed-K cursor overflow at layer " + std::to_string(l);
+                err = "MIH1 (RI-653): per-layer mixed-K cursor overflow at layer " + std::to_string(l);
                 close();
                 return false;
             }

@@ -23,6 +23,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include "haro/core/ri812_policy.hpp"
+#include "haro/kernels/haro_splat_kv.hpp"
 #include "haro/kernels/native_mmvq.hpp"
 #include "haro/kernels/dense_i8_tc.hpp"
 #include "haro/kernels/dp4a.hpp"
@@ -2753,6 +2755,7 @@ __global__ void native_q8_0_packed_kernel(const int8_t* __restrict__ qs, const h
 }
 
 struct Q8Packed { const int8_t* qs; const half* d; int n_in, n_out; };
+static unsigned long long epoch806=1;
 std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
     static std::unordered_map<const void*, Q8Packed> registry;
     return registry;
@@ -3157,6 +3160,7 @@ bool q8_sm60_pack_impl(const void* weights, int n_in, int n_out, const char* wha
         std::fprintf(stderr, "haro q8 sm60: packing the %s failed; it keeps the GGUF layout\n", what);
         return false;
     }
+    ++epoch806;
     q8_packed_registry()[weights] = Q8Packed{qs, d, n_in, n_out};
     q8_sm60_owned()[weights] = packed;
     if (!quiet)
@@ -3171,6 +3175,7 @@ void native_q8_0_sm60_release(const void* weights) {
     auto& owned = q8_sm60_owned();
     const auto it = owned.find(weights);
     if (it == owned.end()) return;
+    ++epoch806;
     q8_packed_registry().erase(weights);
     if (it->second) cudaFree(it->second);
     owned.erase(it);
@@ -3192,11 +3197,12 @@ void native_q8_0_packed_register(const void* gguf_weights, const void* packed, i
     validate_pointer(packed);
     if (!native_q8_0_packed_eligible(n_in, n_out)) throw std::invalid_argument("Q8_0 packed: ineligible shape");
     const auto* qs = static_cast<const int8_t*>(packed);
+    ++epoch806;
     q8_packed_registry()[gguf_weights] =
         Q8Packed{qs, reinterpret_cast<const half*>(qs + std::size_t(n_in) * n_out), n_in, n_out};
 }
 
-void native_q8_0_packed_unregister(const void* gguf_weights) { q8_packed_registry().erase(gguf_weights); }
+void native_q8_0_packed_unregister(const void* gguf_weights) { ++epoch806; q8_packed_registry().erase(gguf_weights); }
 
 bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const char* what) {
 #if defined(__HIPCC__)
@@ -3716,6 +3722,81 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     launch_check();
 }
 
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+// HW_INVARIANT: one output per CTA, 8 Q6_K blocks of 210 bytes,
+// four 32-lane warps. Two 16-column tiles share a staged row.
+// The two loads per warp follow the stock B6X block and reduction order.
+__global__ void __launch_bounds__(128,4) wideQ6812(const Q6KBlock* w,const Q81Block* x,float* y,int n) {
+    using Traits=B6X<Q6KTraits>;
+    __shared__ __align__(16) Q6KBlock tiles[8];
+    __shared__ float sums[3][16][32];
+    const int tid=int(threadIdx.x),warp=tid>>5,lane=tid&31;
+    const size_t row=blockIdx.x;
+    const auto* src=reinterpret_cast<const unsigned char*>(w+row*8);
+    auto* buf=reinterpret_cast<unsigned char*>(tiles);
+    #pragma unroll 1
+    for (int i=tid;i<8*210;i+=128) buf[i]=src[i];
+    __syncthreads();
+    for (int t=0;t<32;t+=16) {
+        float values[16]={};
+        #pragma unroll 1
+        for (int k=warp;k<8;k+=4) {
+            const auto wt=Traits::wload(tiles+k,lane);
+            #pragma unroll
+            for (int j=0;j<16;++j) {
+                if (t+j<n) values[j]+=Traits::dot(wt,Traits::xload(x+(t+j)*64+k*8,lane));
+            }
+        }
+        if (warp) {
+            #pragma unroll
+            for (int j=0;j<16;++j) sums[warp-1][j][lane]=values[j];
+        }
+        __syncthreads();
+        if (!warp) {
+            #pragma unroll
+            for (int j=0;j<16;++j) {
+                #pragma unroll
+                for (int r=0;r<3;++r) values[j]+=sums[r][j][lane];
+                const float v=warp_sum(values[j]);
+                if (!lane && t+j<n) y[size_t(t+j)*248320+row]=v;
+            }
+        }
+        __syncthreads();
+    }
+}
+template<int HT> static bool q6Probe812() {
+    char label[48];
+    std::snprintf(label,sizeof label,"Q6_812_%d",HT);
+    if (!resource778(label,reinterpret_cast<const void*>(b6_mmvq_rows_kernel<Q6KTraits,HT,2>),
+                     128,768*HT,4,128,0,false,false,nullptr)) return false;
+    if constexpr (HT<8) return q6Probe812<HT+1>();
+    return true;
+}
+#endif
+static int dense_i8_tc_min_t();
+bool resources812(bool narrow,bool wide) {
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    if (!g_multi_exact || b6_rows_mode()!=1) return false;
+    if (wide && (MAX_NCOLS!=16 || !resource778("wideQ6812",reinterpret_cast<const void*>(wideQ6812),
+                                               96,16384,4,128,0,false,false,nullptr))) return false;
+    return !narrow || q6Probe812<2>();
+#else
+    (void)narrow;(void)wide;return false;
+#endif
+}
+bool trial812(int type,const void* w,const void* x,float* y,int k,int out,int n,void* stream) {
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    const bool ok=type==14 && k==2048 && out==248320 && w && x && y && stream &&
+        !(uintptr_t(w)&1u) && !((uintptr_t(x)|uintptr_t(y))&3u) && !q6_packed_registry().count(w) &&
+        n>=2 && n<=8 && n>=dense_i8_tc_min_t() && dense_i8_tc_type_ok(type) &&
+        dense_i8_tc_decode_enabled() && dense_i8_tc_supported() && g_multi_exact && b6_rows_mode()==1;
+    if (ok) native_q6_k_mmvq(w,x,y,k,out,n,stream);
+    haro::w9::witness(haro::w9::Head,n,stream,ok);
+    return ok;
+#else
+    (void)type;(void)w;(void)x;(void)y;(void)k;(void)out;(void)n;(void)stream;return false;
+#endif
+}
 void native_q6_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
     validate_shape(n_in, ncols, 256);
@@ -3871,8 +3952,199 @@ bool native_q8_is_packed(const void* weights) noexcept {
     return !registry.empty() && registry.find(weights) != registry.end();
 }
 
+bool match778(const Reg778& r) {
+    const auto& reg=q8_packed_registry();
+    const auto it=reg.find(r.w);
+    if (!r.qs) return it==reg.end();
+    return it!=reg.end() && it->second.qs==r.qs && it->second.d==r.d &&
+        it->second.n_in==r.ni && it->second.n_out==r.no;
+}
+bool kResources778() {
+#if !defined(__HIPCC__)
+    if (!resource778("K11",reinterpret_cast<const void*>(q8sm60::kStripe778<11>),
+            80,25344,2,256,25344,true,false,nullptr)) return false;
+    if (!resource778("K12",reinterpret_cast<const void*>(q8sm60::kStripe778<12>),
+            80,27648,2,256,27648,true,false,nullptr)) return false;
+    if (!resource778("K13",reinterpret_cast<const void*>(q8sm60::kStripe778<13>),
+            80,29952,2,256,29952,true,false,nullptr)) return false;
+    if (!resource778("K14",reinterpret_cast<const void*>(q8sm60::kStripe778<14>),
+            80,32256,2,256,32256,true,false,nullptr)) return false;
+    if (!resource778("K15",reinterpret_cast<const void*>(q8sm60::kStripe778<15>),
+            80,34560,2,256,34560,true,false,nullptr)) return false;
+    if (!resource778("K16",reinterpret_cast<const void*>(q8sm60::kStripe778<16>),
+            80,36864,2,256,36864,true,false,nullptr)) return false;
+    return true;
+#else
+    return false;
+#endif
+}
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+unsigned long long registry806() { return epoch806; }
+using Q80Trial806 = SmallTraits<Q80Block,8>;
+// HW_INVARIANT: 4 warps x 32 lanes, 8 Q8_1 columns, 2 Q5_K outputs.
+// W7 sm_89 emitted 142 registers for B6<8,2>. Keep only the two weight
+// fragments and one activation in scope. Preserve B6's k, partial and warp order.
+__global__ void __launch_bounds__(WARPS*WARP,4)
+b6_h8_806(const Q5KBlock* __restrict__ w,const Q81Block* __restrict__ x,
+          float* __restrict__ y,int n_in,int n_out) {
+    using F=Q5KTraits;
+    using XB=B6X<F>;
+    constexpr int NCOLS=8, ROWS=2;
+    const int tid=WARP*int(threadIdx.y)+int(threadIdx.x);
+    const int row0=ROWS*int(blockIdx.x);
+    const int blocks_per_row=n_in/F::DIV;
+    const int x_stride=n_in/Q8K;
+    const int kqs=F::kqs(tid);
+    float tmp[NCOLS][ROWS]={};
+    // All qualified shapes have an even row count. Only launch full pairs.
+    #pragma unroll 1
+    for (int kbx=tid/F::T;kbx<blocks_per_row;kbx+=F::BPI) {
+        const auto* wp=w+size_t(row0)*blocks_per_row+kbx;
+        const auto w0=XB::wload(wp,kqs);
+        const auto w1=XB::wload(wp+blocks_per_row,kqs);
+        #pragma unroll
+        for (int j=0;j<NCOLS;++j) {
+            const auto xv=XB::xload(x+size_t(j)*x_stride+kbx*F::KBY,kqs);
+            tmp[j][0]+=XB::dot(w0,xv);
+            tmp[j][1]+=XB::dot(w1,xv);
+        }
+    }
+    __shared__ float partial[WARPS - 1][NCOLS][ROWS][WARP];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+            for (int l = 0; l < WARPS - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
+            tmp[j][i] = warp_sum(tmp[j][i]);
+            if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+        }
+    }
+}
+
+// W8 typed overload. Keep every stock caller on the original entry point.
+static void native_q5_k_mmvq(const void* w,const void* x,float* y,int in,int out,int n,
+                             void* stream,const Limits806&) {
+    if (n!=8) { native_q5_k_mmvq(w,x,y,in,out,n,stream); return; }
+    b6_h8_806<<<unsigned(out/2),dim3(WARP,WARPS),0,static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const Q5KBlock*>(w),static_cast<const Q81Block*>(x),y,in,out);
+    launch_check();
+}
+static bool mode806(const Limits806& x) {
+    // Reject tuning that changes a qualified typed specialization.
+    return g_multi_exact && (!x.q8_out || (!v095::dense_on() && !s26_tsum_on() && !q8_v70_on())) &&
+        (!(x.q5_in || x.q5_out) || b6_rows_mode()==1) &&
+        (!x.q8_out || (q8_0_rows1<Q80Trial806>(4096,2048)==(x.arch==86) &&
+                       !std::getenv("HARO_NO_MMVQ_ROWS2")));
+}
+template<int H> static bool probePanel806(const Limits806& x) {
+    // HW_INVARIANT: compiled 32x4 CTA, 3 cross-warp partials per row.
+    char tag[32];
+    if (x.q8_out) {
+        const bool one=x.arch==86;
+        const void* fn=one ?
+            reinterpret_cast<const void*>(native_mmvq_multi_kernel<Q80Trial806,H,WARPS,1,false,false>) :
+            reinterpret_cast<const void*>(native_mmvq_multi_kernel<Q80Trial806,H,WARPS,2,false,false>);
+        std::snprintf(tag,sizeof(tag),"W8_Q8_h%d",H);
+        if (!resource778(tag,fn,128,one?3072:6144,4,128,0,false,false,nullptr)) return false;
+    }
+    if (x.q5_out || x.q5_in) {
+        std::snprintf(tag,sizeof(tag),"W8_Q5_h%d",H);
+        const void* fn=H==8 ? reinterpret_cast<const void*>(b6_h8_806) :
+            reinterpret_cast<const void*>(b6_mmvq_rows_kernel<Q5KTraits,H,2>);
+        if (!resource778(tag,fn,
+                         128,6144,4,128,0,false,false,nullptr)) return false;
+    }
+    if constexpr (H<8) return probePanel806<H+1>(x);
+    return true;
+}
+bool probe806(Limits806& x,int device,int arch) {
+    int active=-1;
+    if (x.qualified || (arch!=89 && arch!=86) ||
+        cudaGetDevice(&active)!=cudaSuccess || active!=device) return false;
+    x.arch=arch;
+    x.device=device;
+    if (x.dense() && (!mode806(x) || !probePanel806<2>(x))) return false;
+    x.qualified=true;
+    return true;
+}
+static bool try806(int type,const void* w,const void* x,float* y,int in,int out,int n,
+                   void* stream,Role806 role,const Limits806& opt,Result806& r) {
+    r.baseline="TC";
+    if (n<2 || n>opt.limit(role)) { r.reason="threshold"; return false; }
+    const bool q8=role==Role806::GdnOut;
+    const bool output=q8 || role==Role806::QsaOut;
+    int dev=-1;
+    if (!opt.qualified || !dense_i8_tc_supported() || cudaGetDevice(&dev)!=cudaSuccess || dev!=opt.device ||
+        (opt.arch!=86 && opt.arch!=89) || !mode806(opt)) { r.reason="mode"; return false; }
+    if (type!=(q8?8:13) || in!=(output?4096:2048) ||
+        out!=(output?2048:role==Role806::Z?4096:8192)) { r.reason="binding"; return false; }
+    if (r.packed || native_q8_is_packed(w)) { r.reason="registered"; return false; }
+    if (r.capacity<n || !stream || !w || !x || !y ||
+        ((uintptr_t(w)|uintptr_t(x)|uintptr_t(y))&3u)) { r.reason="span"; return false; }
+    // HW_INVARIANT: GGUF block layouts. Use checked group-local views of verifier storage.
+    static_assert(sizeof(Q81Block)==36 && sizeof(float)==4,"activation ABI");
+    const size_t stride=size_t(in/32)*sizeof(Q81Block), pitch=size_t(out)*sizeof(float);
+    const size_t wb=size_t(in/(q8?32:256))*size_t(out)*(q8?34u:176u);
+    const uintptr_t a=uintptr_t(x), b=uintptr_t(y), c=uintptr_t(w);
+    if (size_t(n)>(UINTPTR_MAX-a)/stride || size_t(n)>(UINTPTR_MAX-b)/pitch || wb>UINTPTR_MAX-c) {
+        r.reason="overflow"; return false;
+    }
+    const uintptr_t xe=a+size_t(n)*stride, ye=b+size_t(n)*pitch, we=c+wb;
+    if ((a<ye && b<xe) || (a<we && c<xe) || (b<we && c<ye)) { r.reason="alias"; return false; }
+    for (int at=0;at<n;) {
+        const int h=panel806(n-at);
+        if (h<2 || h>8 || h>n-at || h>r.capacity-at || in%(q8?32:256) ||
+            size_t(at+h)*stride>xe-a || size_t(at+h)*pitch>ye-b) {
+            r.reason="panel"; return false;
+        }
+        at+=h;
+    }
+    // No generic recursion, requantization, or fallback after the first launch.
+    for (int at=0;at<n;) {
+        const int h=panel806(n-at);
+        const auto* src=static_cast<const unsigned char*>(x)+size_t(at)*stride;
+        float* dst=y+size_t(at)*size_t(out);
+        if (q8) native_q8_0_mmvq(w,src,dst,in,out,h,stream);
+        else native_q5_k_mmvq(w,src,dst,in,out,h,stream,opt);
+        launch_check();
+        ++r.panels;
+        at+=h;
+    }
+    r.path=q8?(opt.arch==86?"Q8_R1":"Q8_R2"):"Q5_B6_R2";
+    r.reason=(!q8 && n>=8 && n!=9)?"trial_h8":"trial";
+    return true;
+}
+#endif
+static void dispatch806(int,const void*,const void*,float*,int,int,int,void*,
+                        Role806,const Limits806&,Result806*);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
+    dispatch806(ggml_type,weights,x_q8_1,y,n_in,n_out,ncols,stream,Role806::Other,Limits806{},nullptr);
+}
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+void native_role806(int type,const void* w,const void* x,float* y,int in,int out,int n,void* stream,
+                    Role806 role,const Limits806& opt,Result806& r) {
+    r.packed=native_q8_is_packed(w);
+    if (r.packed) { r.path=r.baseline="PACKED"; r.reason="registered"; }
+    else if (type==8 && v095::dense_on()) { r.path=r.baseline="PRIORITY"; r.reason="v095"; }
+    dispatch806(type,w,x,y,in,out,n,stream,role,opt,&r);
+}
+#endif
+static void dispatch806(int ggml_type,const void* weights,const void* x_q8_1,float* y,
+                        int n_in,int n_out,int ncols,void* stream,
+                        Role806 role806,const Limits806& limits806,Result806* result806) {
+#if defined(__HIPCC__) || defined(HARO_USE_HIP)
+    (void)role806; (void)limits806; (void)result806;
+#endif
 #if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
     if (ggml_type==8 && packed_tc_first(weights,x_q8_1,y,n_in,n_out,ncols,stream)) return;
     if (ggml_type == 8 && v095::project(weights, x_q8_1, y, ncols, n_out, n_in, stream)) { launch_check(); return; }
@@ -3889,9 +4161,41 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
             auto& reg = q8_packed_registry();
             const auto it = reg.find(weights);
             if (it != reg.end() && it->second.n_in == n_in && it->second.n_out == n_out) {
+                // 11 is the first measured layout crossing 48 KiB. n=10 remains the control.
+                // HW_INVARIANT: these are the n16 packed specializations, no change to other dispatches.
+                if (Scope770::active() && plan770().stripe() && where778().role==Role778::Output &&
+                    n_in==4096 && n_out==2048 && ncols>=11 && ncols<=16 &&
+                    it->second.qs && it->second.d && x_q8_1 && y &&
+                    !(uintptr_t(it->second.qs)&15) && !(uintptr_t(it->second.d)&1) &&
+                    !((uintptr_t(x_q8_1)|uintptr_t(y))&3) &&
+                    q8sm60::sm_count()*q8sm60::blocks_per_sm()>=256 &&
+                    q8sm60::smem_bytes(ncols,n_in)<=q8sm60::device_max_smem()) {
+                    const auto* xp=static_cast<const Q81Block*>(x_q8_1);
+                    const auto& pk=it->second;
+                    packing778({weights,pk.qs,pk.d,n_in,n_out});
+                    call778(16,ncols,29,{uintptr_t(weights),uintptr_t(pk.qs),uintptr_t(pk.d),
+                        uintptr_t(xp),uintptr_t(y),uintptr_t(stream),4096,2048,128,256,32,uintptr_t(ncols)*2304});
+                    switch (ncols) {
+                        case 11: q8sm60::kStripe778<11><<<256,256,25344,static_cast<cudaStream_t>(stream)>>>(pk.qs,pk.d,xp,y); break;
+                        case 12: q8sm60::kStripe778<12><<<256,256,27648,static_cast<cudaStream_t>(stream)>>>(pk.qs,pk.d,xp,y); break;
+                        case 13: q8sm60::kStripe778<13><<<256,256,29952,static_cast<cudaStream_t>(stream)>>>(pk.qs,pk.d,xp,y); break;
+                        case 14: q8sm60::kStripe778<14><<<256,256,32256,static_cast<cudaStream_t>(stream)>>>(pk.qs,pk.d,xp,y); break;
+                        case 15: q8sm60::kStripe778<15><<<256,256,34560,static_cast<cudaStream_t>(stream)>>>(pk.qs,pk.d,xp,y); break;
+                        case 16: q8sm60::kStripe778<16><<<256,256,36864,static_cast<cudaStream_t>(stream)>>>(pk.qs,pk.d,xp,y); break;
+                    }
+                    count_q8_n16(ncols,false);
+                    launch_check();
+                    haro::dispatch::kernel(haro::dispatch::kDense,29,ggml_type,n_in,n_out,ncols);
+                    return;
+                }
                 if (q8sm60::launch_n16(it->second.qs, it->second.d,
                                        static_cast<const Q81Block*>(x_q8_1), y, n_in, n_out, ncols,
                                        static_cast<cudaStream_t>(stream))) {
+                    if (ncols==10 && Scope770::active() && plan770().stripe() &&
+                        where778().role==Role778::Output && n_in==4096 && n_out==2048) {
+                        packing778({weights,it->second.qs,it->second.d,n_in,n_out});
+                        call778(0,ncols,29,{uintptr_t(weights),uintptr_t(x_q8_1),uintptr_t(y),uintptr_t(stream)});
+                    }
                     count_q8_n16(ncols,false);
                     launch_check();
                     haro::dispatch::kernel(haro::dispatch::kDense, 29, ggml_type, n_in, n_out, ncols);
@@ -3925,7 +4229,15 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     if (n_out >= 1024 && ncols >= dense_i8_tc_min_t() && ncols <= 48 &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled() &&
         !(ggml_type == 8 && native_q8_is_packed(weights))) {
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+        if (result806) {
+            if (try806(ggml_type,weights,x_q8_1,y,n_in,n_out,ncols,stream,
+                       role806,limits806,*result806)) return;
+            result806->baseline=result806->path="PLAIN";
+        }
+#endif
         if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+            if (result806) result806->baseline=result806->path="TC";
             haro::dispatch::kernel(haro::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);
             return;
         }
@@ -3934,6 +4246,25 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     // multi-column pass is bitwise the single-column result (bench/micro/native_mmvq_multi.cpp), so the split changes no
     // arithmetic.  Column j starts at activation block j * (n_in / Q8K) and writes y + j * n_out.  (Never reached by a
     // window of up to 16 rows in a wide build, nor of up to 8 in a narrow one: a guard for a caller that asks for more.)
+#if !defined(__HIPCC__) && !defined(HARO_USE_HIP)
+    if (haro::w9::policy().wide) {
+        const auto& h812=haro::w9::site;
+        if (h812.w==weights && h812.x==x_q8_1 && h812.y==y && h812.stream==stream && h812.n==ncols) {
+            const bool take812=MAX_NCOLS==16 && ncols>MAX_NCOLS && ncols<=2*MAX_NCOLS &&
+                ggml_type==14 && n_in==2048 && n_out==248320 && !q6_packed_registry().count(weights) &&
+                dense_i8_tc_decode_enabled() && dense_i8_tc_supported() && dense_i8_tc_type_ok(ggml_type) &&
+                ncols>=dense_i8_tc_min_t() && stream && weights && x_q8_1 && y &&
+                !(uintptr_t(weights)&1u) && !((uintptr_t(x_q8_1)|uintptr_t(y))&3u);
+            if (take812) {
+                wideQ6812<<<unsigned(n_out),128,0,static_cast<cudaStream_t>(stream)>>>(
+                    static_cast<const Q6KBlock*>(weights),static_cast<const Q81Block*>(x_q8_1),y,ncols);
+                launch_check();
+            }
+            haro::w9::witness(haro::w9::Wide,ncols,stream,take812);
+            if (take812) return;
+        }
+    }
+#endif
     if (ncols > MAX_NCOLS) {
         const std::size_t col_blocks = std::size_t(n_in / Q8K);
         for (int j = 0; j < ncols; j += MAX_NCOLS) {
@@ -4403,7 +4734,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
 }
 
 // =================================================================================================
-// DFlash2 v0.6 Indexed Shortlist Shared Head (0 B extra weight copy; Q6_K=14 & Q8_0=8)
+// Vortex-D v0.6 Indexed Shortlist Shared Head (0 B extra weight copy; Q6_K=14 & Q8_0=8)
 // =================================================================================================
 namespace {
 
